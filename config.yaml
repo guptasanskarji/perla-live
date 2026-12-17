@@ -166,5 +166,13 @@ cues:
   sending: "assets/send.wav"
   error: "assets/error.wav"
 
+memory:
+  # Local persistent personal memory (~/.perla/memory/ — Markdown + SQLite FTS5, 0 MB LLM RAM)
+  enabled: true
+  # Automatically prepend relevant personal facts (~1-3ms FTS5 lookup) to matching LLM prompts
+  auto_inject: true
+  max_context_items: 3
+  max_context_chars: 320
+
 logging:
   level: "WARNING"

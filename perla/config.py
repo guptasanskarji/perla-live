@@ -139,6 +139,14 @@ class LoggingConfig:
 
 
 @dataclass
+class MemoryConfig:
+    enabled: bool = True
+    auto_inject: bool = True
+    max_context_items: int = 3
+    max_context_chars: int = 320
+
+
+@dataclass
 class PerlaConfig:
     wake: WakeConfig = field(default_factory=WakeConfig)
     stt: STTConfig = field(default_factory=STTConfig)
@@ -149,6 +157,7 @@ class PerlaConfig:
     ui: UIConfig = field(default_factory=UIConfig)
     cues: CuesConfig = field(default_factory=CuesConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
+    memory: MemoryConfig = field(default_factory=MemoryConfig)
 
 
 def _build_section(cls: type[T], raw: Any) -> T:
@@ -202,5 +211,6 @@ def load_config(path: Optional[str | Path] = None) -> PerlaConfig:
         ui=_build_section(UIConfig, raw_data.get("ui")),
         cues=_build_section(CuesConfig, raw_data.get("cues")),
         logging=_build_section(LoggingConfig, raw_data.get("logging")),
+        memory=_build_section(MemoryConfig, raw_data.get("memory")),
     )
     return _apply_env_overrides(cfg)

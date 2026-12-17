@@ -102,6 +102,8 @@ class TestUserConfigContract:
         assert cfg.conversation.hot_reload is True
         assert cfg.audio.prefer_builtin_mic is True
         assert cfg.audio.hardware_aec is True
+        assert cfg.memory.enabled is True
+        assert cfg.memory.auto_inject is True
 
     def test_audio_cue_assets_are_valid_wav_files(self):
         for name in ("ding.wav", "send.wav", "error.wav"):
@@ -1267,6 +1269,7 @@ class TestHinglishListeningAndSpeakingUpgrades:
             "go to sleek",
             "good night",
             "so jao",
+            "So, Joe.",
             "bas karo",
             "go to sleeep",
             "sleep pearla",

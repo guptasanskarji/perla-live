@@ -20,6 +20,7 @@ A lightweight, hands-free, Gemini-Live style voice assistant for **macOS (Apple 
 - **Instant Selected-Text & Active-Tab Context (~30 ms)** — Say `"isko explain karo"`, `"clipboard padho"`, `"fix this error"`, or `"is tab mein kya hai"` to read the active macOS app, browser tab title/URL (Chrome/Arc/Safari/Brave), and selected text (or clipboard fallback) directly into your prompt without taking a screenshot.
 - **Voice Modes (`Normal` / `Brief` / `Study` / `Focus`)** — Switch live by voice (`"brief mode on"`, `"study mode on"`, `"focus mode on"`, `"normal mode"`) or from the Smart Menu Bar: Brief replies in 1–2 crisp coding lines, Study teaches interactively with check questions, and Focus disables follow-up listening so Perla stays quiet until `"Hey Perla"` or orb click.
 - **Hands-Free Voice Notes & Timers (~1 ms)** — Say `"note save karo..."` / `"read my notes"` to append/read timestamped Markdown notes (`~/.perla/notes.md`), or `"10 minute baad yaad dilana..."` / `"timers check karo"` / `"timer cancel karo"` for concurrent reminders with native macOS Notification banners + spoken alerts.
+- **Persistent Local Personal Memory (`~/.perla/memory/`)** — Say `"yaad rakhna ..."` / `"remember that ..."`, `"mere baare mein kya yaad hai"` / `"what do you remember about ..."`, or `"bhool jao ..."` / `"forget that"` to save, recall, and forget long-term facts stored as clean Markdown (`USER.md`, `MEMORY.md`, `daily/YYYY-MM-DD.md`) + a stdlib SQLite FTS5 index (`memory.db`) with secret/OTP/API-key guardrails and automatic `<3 ms` lean prompt context injection.
 - **`perla-doctor` & Latency Profiler** — One-command macOS permission/audio/model readiness check plus per-turn millisecond latency tracking (`~/.cache/perla/latency.jsonl`).
 - **Bluetooth & CoreAudio Bulletproof** — Uses native macOS `afplay` for speaker playback, `blocksize=0` native-rate capture, automatic `prefer_builtin_mic` routing (keeps AirPods/Bluetooth earbuds in crisp A2DP stereo without `PaMacCore AUHAL err='-50'`), and clean C-stderr logging (`~/.cache/perla/perla-live.log`).
 - **Free Pluggable TTS (Hinglish & English)** — **Edge Neural TTS** (`edge`, 0 MB RAM, `en-IN-NeerjaExpressiveNeural` with Hinglish phonetic normalization & automatic `hi-IN-SwaraNeural` routing for Devanagari chunks, plus `en-IN-NeerjaNeural` / `en-US-AvaMultilingualNeural`), **Qwen3-TTS MLX** (`qwen3`, 100% offline expressive VoiceDesign on Apple Silicon), **Kokoro ONNX** (`kokoro`), and macOS `say` fallback.
@@ -160,6 +161,7 @@ perla-doctor
 | `"Isko explain karo"` / `"Clipboard padho"` / `"Is tab mein kya hai"` | **Fast active context (~30 ms)** — reads active app, tab title/URL, and clipboard/selection |
 | `"Brief mode on"` / `"Study mode on"` / `"Focus mode on"` / `"Normal mode"` | Switch Perla's response style & follow-up behavior live |
 | `"Note save karo ..."` / `"Read my notes"` | Append or read Markdown voice notes (`~/.perla/notes.md`) |
+| `"Yaad rakhna ..."` / `"Remember that ..."` / `"Mere baare mein kya yaad hai"` / `"Forget that"` | **Personal Memory (~1 ms)** — save, recall, or forget long-term facts (`~/.perla/memory/`) with auto-context injection |
 | `"10 minute baad yaad dilana ..."` / `"Timers check karo"` / `"Timer cancel karo"` | Concurrent spoken & macOS Notification timers |
 | *(Speak while Perla is talking)* | **Barge-in** — stops playback immediately and listens |
 | `"Go to sleep"` / `"Stop"` / `"Ruko"` / `"Bye Perla"` | Exit follow-up loop and return to quiet standby |
@@ -222,6 +224,8 @@ perla/
 │   │   └── safety.py                 # Safety gate (risky action confirmation + dry-run mode)
 │   ├── wake/
 │   │   └── phrase_detector.py        # Custom wake phrase + phonetic alias matcher
+│   ├── memory/
+│   │   └── store.py                  # Persistent local Personal Memory (Markdown + SQLite FTS5 + voice router)
 │   ├── gateway/
 │   │   └── multi_cli.py              # Minimal AppleScript execution helper
 │   ├── ui/

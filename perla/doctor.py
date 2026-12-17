@@ -13,8 +13,9 @@ from typing import Any
 from perla.actions.commands import has_accessibility_permission
 from perla.audio.capture import AudioCapture
 from perla.audio.vad import find_silero_vad_model
-from perla.config import load_config
+from perla.config import PerlaConfig, load_config
 from perla.live_pty import is_using_builtin_speakers
+from perla.memory import PersonalMemoryManager
 from perla.stt.apple_speech import AppleSpeechSTTEngine
 from perla.stt.faster_whisper_engine import (
     map_mlx_model_to_faster_whisper,
@@ -22,6 +23,24 @@ from perla.stt.faster_whisper_engine import (
 )
 from perla.utils.latency import LatencyProfiler
 from perla.utils.screen import capture_screen
+
+
+def _check_personal_memory(cfg: PerlaConfig) -> dict[str, Any]:
+    if not cfg.memory.enabled:
+        return {
+            "name": "Personal Memory",
+            "ok": True,
+            "detail": "Disabled in config (memory.enabled=false)",
+            "fix": "",
+        }
+    mem = PersonalMemoryManager()
+    fact_count = mem.count_facts()
+    return {
+        "name": "Personal Memory",
+        "ok": True,
+        "detail": f"Ready (~/.perla/memory, {fact_count} facts)",
+        "fix": "",
+    }
 
 
 def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
@@ -202,6 +221,9 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
                 "fix": "" if (agy_path or claude_path) else "Install agy or claude CLI and add it to PATH",
             }
         )
+
+        # 10. Personal Memory
+        checks.append(_check_personal_memory(cfg))
 
         profiler = LatencyProfiler()
         latency = profiler.summarize(limit=20)
@@ -399,6 +421,9 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
             "fix": "" if (agy_path or claude_path) else "Install agy or claude CLI",
         }
     )
+
+    # 9. Personal Memory
+    checks.append(_check_personal_memory(cfg))
 
     profiler = LatencyProfiler()
     latency = profiler.summarize(limit=20)

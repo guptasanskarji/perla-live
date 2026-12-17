@@ -50,6 +50,7 @@ from perla.audio.playback import AudioPlayback
 from perla.audio.vad import SileroVAD
 from perla.config import PerlaConfig, load_config
 from perla.gateway.multi_cli import MultiCLIGateway
+from perla.memory import PersonalMemoryManager
 from perla.stt.apple_speech import AppleSpeechSTTEngine
 from perla.stt.whisper_mlx import WhisperMLXEngine
 from perla.tts.edge_tts_engine import EdgeTTSEngine
@@ -196,6 +197,7 @@ _SLEEP_EXACT_PHRASES: frozenset[str] = frozenset(
         "go to slip",
         "go to sleek",
         "so jao",
+        "so joe",
         "good night",
         "goodnight",
         "bas karo",
@@ -257,7 +259,8 @@ _CODING_STARTER_WORDS: frozenset[str] = frozenset(
 
 def match_sleep_command(text: str) -> bool:
     """Match sleep/standby commands including Whisper phonetic confusions without hijacking code prompts."""
-    lower = re.sub(r"\s+", " ", (text or "").lower().strip(" .,!?-—"))
+    lower = re.sub(r"[.,!?—-]+", " ", (text or "").lower())
+    lower = re.sub(r"\s+", " ", lower).strip()
     if not lower:
         return False
 
@@ -401,6 +404,7 @@ class PerlaLivePTY:
         self.commands = InstantCommandEngine(SafetyGate(dry_run=False))
         self.modes = VoiceModeManager(initial_mode="normal")
         self.notes_timers = NotesAndTimersManager(on_timer_fired=self._on_timer_fired)
+        self.memory = PersonalMemoryManager()
         self.profiler = LatencyProfiler()
 
         self._master_fd: Optional[int] = None
@@ -816,7 +820,16 @@ class PerlaLivePTY:
             self._turn_sent_ts = time.monotonic()
             self._hud("processing", "Perla · Thinking...", text)
             self.cues.play_send()
-            self._inject_prompt(self.modes.format_prompt(text))
+            outgoing = text
+            if self.config.memory.enabled and self.config.memory.auto_inject:
+                mem_ctx = self.memory.relevant_context(
+                    text,
+                    max_items=self.config.memory.max_context_items,
+                    max_chars=self.config.memory.max_context_chars,
+                )
+                if mem_ctx:
+                    outgoing = f"{mem_ctx} {outgoing}"
+            self._inject_prompt(self.modes.format_prompt(outgoing))
         finally:
             self.capture.drain_keep_tail(4)
 
@@ -1046,6 +1059,14 @@ class PerlaLivePTY:
             if nt_res.speak and nt_res.message and not self._muted_event.is_set():
                 self._speak_queue.put(nt_res.message)
             return True
+
+        if self.config.memory.enabled:
+            mem_res = self.memory.handle(text)
+            if mem_res.matched:
+                self._hud("action", mem_res.title or "Perla · Memory", mem_res.message)
+                if mem_res.speak and mem_res.message and not self._muted_event.is_set():
+                    self._speak_queue.put(mem_res.message)
+                return True
 
         lower = text.lower().strip(" .,!?")
         if match_sleep_command(text):
