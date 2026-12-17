@@ -195,6 +195,13 @@ class ProactiveConfig:
 
 
 @dataclass
+class MeetingsConfig:
+    enabled: bool = True
+    dir: str = "~/.perla/meetings"
+    chunk_seconds: int = 30
+
+
+@dataclass
 class PerlaConfig:
     wake: WakeConfig = field(default_factory=WakeConfig)
     stt: STTConfig = field(default_factory=STTConfig)
@@ -209,6 +216,7 @@ class PerlaConfig:
     weather: WeatherConfig = field(default_factory=WeatherConfig)
     brain: BrainConfig = field(default_factory=BrainConfig)
     proactive: ProactiveConfig = field(default_factory=ProactiveConfig)
+    meetings: MeetingsConfig = field(default_factory=MeetingsConfig)
 
 
 def _build_section(cls: type[T], raw: Any) -> T:
@@ -272,5 +280,6 @@ def load_config(path: Optional[str | Path] = None) -> PerlaConfig:
         weather=_build_section(WeatherConfig, raw_data.get("weather")),
         brain=_build_section(BrainConfig, raw_data.get("brain")),
         proactive=_build_section(ProactiveConfig, raw_data.get("proactive")),
+        meetings=_build_section(MeetingsConfig, raw_data.get("meetings")),
     )
     return _apply_env_overrides(cfg)

@@ -228,3 +228,9 @@ proactive:
   pre_meeting_minutes: 5
   break_interval_minutes: 90
   tick_seconds: 30
+
+meetings:
+  # Consent-first local Meeting Copilot (NEVER auto-records; only on explicit voice command)
+  enabled: true
+  dir: "~/.perla/meetings"
+  chunk_seconds: 30

@@ -62,6 +62,7 @@ from perla.brain import StandaloneBrain, is_standalone_backend
 from perla.config import PerlaConfig, load_config
 from perla.gateway.claude_watcher import ClaudeTranscriptWatcher
 from perla.gateway.multi_cli import MultiCLIGateway
+from perla.meetings import MeetingCopilot
 from perla.memory import PersonalMemoryManager
 from perla.proactive import SPEAK as PROACTIVE_SPEAK
 from perla.proactive import ProactiveNotification, ProactiveScheduler, is_dnd_active
@@ -507,6 +508,15 @@ class PerlaLivePTY:
             notes_timers=self.notes_timers,
             on_notify=self._on_proactive_notification,
             gate_context_fn=self._get_proactive_gate_context,
+        )
+        self.meetings: MeetingCopilot = MeetingCopilot(
+            meetings_dir=config.meetings.dir,
+            chunk_seconds=config.meetings.chunk_seconds,
+            transcriber=self._transcribe_meeting_chunk,
+            brain=self.brain,
+            notes_timers=self.notes_timers,
+            mac_audio_binary=base_dir / "ui" / "perla-meeting-audio",
+            enabled=config.meetings.enabled,
         )
 
         self._master_fd: Optional[int] = None
@@ -1673,6 +1683,15 @@ class PerlaLivePTY:
             "mic_busy": self._speaking_event.is_set() or self._stream_turn_active.is_set(),
         }
 
+    def _transcribe_meeting_chunk(self, audio_f32: np.ndarray) -> str:
+        """Transcribe a meeting audio chunk via the loaded local STT engine."""
+        if getattr(self, "stt", None) is None:
+            return ""
+        try:
+            return self.stt.transcribe(audio_f32)
+        except Exception:
+            return ""
+
     def _on_proactive_notification(self, note: ProactiveNotification) -> None:
         self._hud("action", note.title, note.message)
         if note.delivery == PROACTIVE_SPEAK and not self._muted_event.is_set():
@@ -1708,6 +1727,13 @@ class PerlaLivePTY:
             self._hud("action", pro_res.title or "Perla · Proactive", pro_res.message)
             if pro_res.speak and pro_res.message and not self._muted_event.is_set():
                 self._speak_queue.put(pro_res.message)
+            return True
+
+        mtg_res = self.meetings.handle_voice_command(text)
+        if mtg_res.matched:
+            self._hud("action", mtg_res.title or "Perla · Meeting Copilot", mtg_res.message)
+            if mtg_res.speak and mtg_res.message and not self._muted_event.is_set():
+                self._speak_queue.put(mtg_res.message)
             return True
 
         nt_res = self.notes_timers.handle(text)
@@ -2438,6 +2464,7 @@ class PerlaLivePTY:
         self._brain_cancel_event.set()
         self._cancel_backchannel()
         self.proactive.stop()
+        self.meetings.shutdown()
         if self.brain is not None and hasattr(self.brain, "close"):
             try:
                 self.brain.close()
