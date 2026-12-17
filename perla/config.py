@@ -37,6 +37,9 @@ class WakeConfig:
 
 @dataclass
 class STTConfig:
+    engine: str = "hybrid"
+    streaming_partials: bool = True
+    apple_locale: str = "en_IN"
     model: str = "mlx-community/whisper-large-v3-turbo"
     wake_model: Optional[str] = "mlx-community/whisper-small-mlx"
     batch_size: int = 12
@@ -159,6 +162,8 @@ def _build_section(cls: type[T], raw: Any) -> T:
 def _apply_env_overrides(cfg: PerlaConfig) -> PerlaConfig:
     if val := os.environ.get("PERLA_BACKEND"):
         cfg.gateway.active_backend = val
+    if val := os.environ.get("PERLA_STT_ENGINE"):
+        cfg.stt.engine = val
     if val := os.environ.get("PERLA_STT_MODEL"):
         cfg.stt.model = val
     if val := os.environ.get("PERLA_TTS_ENGINE"):

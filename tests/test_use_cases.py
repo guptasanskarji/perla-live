@@ -66,7 +66,10 @@ class TestUserConfigContract:
         assert 0.001 <= cfg.wake.speech_threshold <= 0.004
         assert cfg.conversation.vad_threshold <= 0.35
 
-        # Dual-model Whisper + single-pass English/Roman Hinglish contract
+        # Dual-model Whisper + native macOS 26 SpeechAnalyzer streaming STT contract
+        assert cfg.stt.engine == "hybrid"
+        assert cfg.stt.streaming_partials is True
+        assert cfg.stt.apple_locale == "en_IN"
         assert "whisper-large-v3-turbo" in cfg.stt.model
         assert cfg.stt.wake_model and "whisper-small" in cfg.stt.wake_model
         assert cfg.stt.language == "en"
@@ -775,6 +778,10 @@ class TestUIContracts:
         assert "panel.animator().setFrame" not in src
         # 5. User rule: NO emoji badge when idle
         assert "badgeEmoji = nil" in src
+        # 6. Stage 2 live streaming caption bubble during listening (excludes static placeholders)
+        assert "isLiveListeningTranscript" in src
+        assert "listeningPlaceholders" in src
+        assert "Perla · Listening" in src
 
     def test_python_hud_ipc_serialization_and_action_bridge(self, tmp_path: Path):
         sent: list[dict] = []
@@ -834,7 +841,9 @@ class TestUIContracts:
             sequence = [
                 {"state": "idle", "title": "Perla", "subtitle": "", "mode": "normal"},
                 {"state": "listening", "title": "Perla · Listening", "subtitle": "Sun rahi hoon...", "level": 0.6},
-                {"state": "processing", "title": "Perla · Thinking", "subtitle": "Checking tests...", "level": 0.2},
+                {"state": "listening", "title": "Perla · Listening", "subtitle": "Check my screen", "level": 0.7},
+                {"state": "listening", "title": "Perla · Listening", "subtitle": "Check my screen and explain this error", "level": 0.75},
+                {"state": "processing", "title": "Perla · Thinking", "subtitle": "Check my screen and explain this error", "level": 0.2},
                 {
                     "state": "speaking",
                     "title": "Perla · Speaking",
@@ -901,3 +910,293 @@ class TestLiveWakeAudioE2E:
         )
         assert matched is True, f"Live wake failed on transcript: {transcript!r}"
         assert "battery" in remainder.lower()
+
+    def test_live_apple_speech_streaming_end_to_end_latency(self):
+        import soundfile as sf
+
+        from perla.stt.apple_speech import AppleSpeechSTTEngine
+
+        engine = AppleSpeechSTTEngine(
+            binary_path=REPO_ROOT / "ui" / "perla-stt",
+            locale="en_IN",
+            engine_mode="apple",
+            streaming_partials=True,
+        )
+        avail, detail, installed = engine.check_available()
+        assert avail is True, f"Apple SpeechAnalyzer unavailable: {detail}"
+        assert installed
+
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
+            subprocess.run(
+                [
+                    "say",
+                    "-o",
+                    tmp.name,
+                    "--data-format=LEI16@16000",
+                    "Hey Perla, check my screen and explain this error",
+                ],
+                check=True,
+            )
+            audio, sr = sf.read(tmp.name, dtype="int16")
+
+        partials: list[str] = []
+        session = engine.start_stream(on_partial=partials.append, sample_rate=sr)
+        assert session is not None
+        # Stream 16kHz PCM in 80ms chunks (1280 samples) just like live AudioCapture
+        for i in range(0, len(audio), 1280):
+            session.feed(audio[i : i + 1280], sample_rate=sr)
+            time.sleep(0.015)
+
+        t_fin = time.monotonic()
+        final_text = session.finish(timeout=4.0)
+        fin_ms = (time.monotonic() - t_fin) * 1000.0
+
+        assert len(partials) >= 2, f"Expected progressive live partials, got {partials!r}"
+        assert "screen" in final_text.lower() and "error" in final_text.lower(), (
+            f"Unexpected Apple Speech final transcript: {final_text!r}"
+        )
+        assert fin_ms < 1500.0, f"Finalize took too long: {fin_ms:.1f}ms"
+
+
+# =============================================================================
+# 6. STAGE 2 STREAMING STT (NATIVE macOS 26 SpeechAnalyzer + HYBRID/FALLBACK)
+# =============================================================================
+
+
+class TestStreamingSTTStage2:
+    """Guards ui/PerlaSTT.swift, AppleSpeechSTTEngine modes/fallbacks, live HUD partials, and doctor."""
+
+    def test_perla_stt_source_binary_check_wav_and_stdin_contract(self, tmp_path: Path):
+        swift_src = REPO_ROOT / "ui" / "PerlaSTT.swift"
+        binary = REPO_ROOT / "ui" / "perla-stt"
+
+        assert swift_src.is_file(), "Missing ui/PerlaSTT.swift"
+        assert binary.is_file() and os.access(binary, os.X_OK), "Compiled ui/perla-stt missing or not executable"
+        assert binary.stat().st_mtime >= swift_src.stat().st_mtime - 2.0, (
+            "ui/perla-stt binary is older than ui/PerlaSTT.swift — recompile with swiftc!"
+        )
+
+        src = swift_src.read_text(encoding="utf-8")
+        assert "SpeechAnalyzer" in src
+        assert "SpeechTranscriber" in src
+        assert ".volatileResults" in src
+        assert ".fastResults" in src
+        assert "--test-wav" in src
+        assert "--check" in src
+
+        if sys.platform != "darwin":
+            return
+
+        # 1) --check probe
+        chk = subprocess.run([str(binary), "--check", "--locale", "en_IN"], capture_output=True, text=True, timeout=6.0)
+        assert chk.returncode == 0, f"perla-stt --check failed: {chk.stderr!r}"
+        info = json.loads(chk.stdout.strip().splitlines()[-1])
+        assert info["available"] is True
+        assert info["locale"]
+        assert len(info["installed_locales"]) >= 1
+
+        # 2) Empty stdin exits cleanly with empty final text (no hang/crash)
+        empty = subprocess.run(
+            [str(binary), "--locale", "en_IN"],
+            input=b"",
+            capture_output=True,
+            timeout=6.0,
+        )
+        assert empty.returncode == 0
+        empty_events = [json.loads(ln) for ln in empty.stdout.decode().splitlines() if ln.strip()]
+        assert any(ev.get("type") == "final" and ev.get("text") == "" for ev in empty_events)
+
+        # 3) Deterministic --test-wav smoke test with real spoken WAV
+        wav_path = tmp_path / "stage2_probe.wav"
+        subprocess.run(
+            ["say", "-o", str(wav_path), "--data-format=LEI16@16000", "Check my screen and explain this error"],
+            check=True,
+            timeout=8.0,
+        )
+        wav_proc = subprocess.run(
+            [str(binary), "--locale", "en_IN", "--test-wav", str(wav_path)],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        assert wav_proc.returncode == 0, f"perla-stt --test-wav failed: {wav_proc.stderr!r}"
+        events = [json.loads(ln) for ln in wav_proc.stdout.splitlines() if ln.strip()]
+        partials = [ev["text"] for ev in events if ev.get("type") == "partial"]
+        finals = [ev["text"] for ev in events if ev.get("type") == "final"]
+        assert len(partials) >= 2, f"Expected live partial updates, got {partials!r}"
+        assert finals and "screen" in finals[-1].lower() and "error" in finals[-1].lower()
+
+    def test_apple_speech_engine_modes_fallback_and_property_proxies(self, tmp_path: Path):
+        from perla.stt.apple_speech import AppleSpeechSTTEngine
+
+        calls: list[dict] = []
+
+        class FakeWhisper:
+            language = "en"
+            task = "transcribe"
+            romanize_devanagari = True
+            initial_prompt = "Hey Perla"
+            wake_prompt = "Hey Perla, Perla."
+
+            def load(self):
+                calls.append({"op": "load"})
+
+            def transcribe(self, audio, sample_rate=16000, fast_wake=False):
+                calls.append({"op": "transcribe", "fast_wake": fast_wake, "n": len(audio)})
+                return "Hey Perla Chrome khol do" if fast_wake else "screen dekho aur error fix karo"
+
+        missing_bin = tmp_path / "does-not-exist-stt"
+        fallback = FakeWhisper()
+        eng = AppleSpeechSTTEngine(
+            binary_path=missing_bin,
+            locale="en_IN",
+            engine_mode="apple",
+            streaming_partials=True,
+            fallback=fallback,  # type: ignore[arg-type]
+        )
+
+        # Missing binary -> unavailable, start_stream returns None, seamless fallback to Whisper!
+        avail, _, _ = eng.check_available()
+        assert avail is False
+        assert eng.start_stream() is None
+        eng.load()
+        assert calls[0] == {"op": "load"}
+
+        pcm = np.zeros(1600, dtype=np.int16)
+        assert eng.transcribe(pcm, fast_wake=False) == "screen dekho aur error fix karo"
+        assert eng.transcribe(pcm, fast_wake=True) == "Hey Perla Chrome khol do"
+
+        # Apple mode with stream_final already ready returns immediately without hitting Whisper
+        calls.clear()
+        assert eng.transcribe(pcm, fast_wake=False, stream_final="Check my battery.") == "Check my battery."
+        assert calls == []
+
+        # Apple mode drops silence phantoms from stream_final and falls back cleanly to Whisper
+        assert eng.transcribe(pcm, fast_wake=False, stream_final="Thank you for watching!") == "screen dekho aur error fix karo"
+        assert len(calls) == 1 and calls[0]["fast_wake"] is False
+
+        # Hybrid mode uses Whisper for Hinglish-accurate finalization, falling back to stream_final if Whisper returns ""
+        eng.engine_mode = "hybrid"
+        calls.clear()
+        assert eng.transcribe(pcm, fast_wake=False, stream_final="Scream decor.") == "screen dekho aur error fix karo"
+        assert len(calls) == 1
+
+        fallback_empty = MagicMock()
+        fallback_empty.transcribe.return_value = ""
+        eng_empty = AppleSpeechSTTEngine(
+            binary_path=missing_bin,
+            engine_mode="hybrid",
+            fallback=fallback_empty,
+        )
+        assert eng_empty.transcribe(pcm, fast_wake=False, stream_final="Check git status") == "Check git status"
+
+        # Whisper-only mode never opens streaming helper even when available
+        eng.engine_mode = "whisper"
+        eng._available = True
+        assert eng.start_stream() is None
+
+        # Dynamic config property proxies propagate to fallback Whisper engine
+        eng.language = "hi"
+        eng.task = "translate"
+        eng.romanize_devanagari = False
+        eng.initial_prompt = "Custom prompt"
+        eng.wake_prompt = "Hey Perla."
+        assert fallback.language == "hi"
+        assert fallback.task == "translate"
+        assert fallback.romanize_devanagari is False
+        assert fallback.initial_prompt == "Custom prompt"
+        assert fallback.wake_prompt == "Hey Perla."
+
+    def test_live_pty_streams_partials_to_hud_during_recording_and_hot_reloads(self, tmp_path: Path):
+        fake_stt = tmp_path / "fake-perla-stt"
+        fake_stt.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "if '--check' in sys.argv:\n"
+            "    print(json.dumps({'available': True, 'locale': 'en_IN', 'installed_locales': ['en_IN']}))\n"
+            "    sys.exit(0)\n"
+            "print(json.dumps({'type': 'ready', 'locale': 'en_IN', 'prepare_ms': 1}), flush=True)\n"
+            "total = 0\n"
+            "emitted = 0\n"
+            "while True:\n"
+            "    data = sys.stdin.buffer.read(2560)\n"
+            "    if not data:\n"
+            "        break\n"
+            "    total += len(data)\n"
+            "    if total >= 2560 and emitted < 1:\n"
+            "        print(json.dumps({'type': 'partial', 'text': 'Check'}), flush=True)\n"
+            "        emitted = 1\n"
+            "    elif total >= 5120 and emitted < 2:\n"
+            "        print(json.dumps({'type': 'partial', 'text': 'Check my screen'}), flush=True)\n"
+            "        emitted = 2\n"
+            "print(json.dumps({'type': 'final', 'text': 'Check my screen.', 'finalize_ms': 5}), flush=True)\n",
+            encoding="utf-8",
+        )
+        fake_stt.chmod(0o755)
+
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text(
+            "ui:\n  enabled: false\n"
+            "stt:\n  engine: apple\n  streaming_partials: true\n  apple_locale: en_IN\n"
+            "conversation:\n  vad_enabled: false\n  silence_threshold: 0.0025\n  silence_duration: 1.25\n",
+            encoding="utf-8",
+        )
+        app = PerlaLivePTY(load_config(cfg_path), tmp_path, backend="agy", config_path=cfg_path)
+        app.stt.binary_path = fake_stt
+        app.stt._available = True
+
+        hud_events: list[dict] = []
+        app.hud = MagicMock()
+        app.hud.update.side_effect = lambda **kw: hud_events.append(kw)
+
+        voice_chunk = np.full(1280, 4000, dtype=np.int16)
+        silent_chunk = np.zeros(1280, dtype=np.int16)
+        chunks = iter([voice_chunk, voice_chunk, voice_chunk] + [silent_chunk] * 12)
+        orig_start_stream = app.stt.start_stream
+        active_session: list = []
+
+        def _capture_stream(*args, **kwargs):
+            s = orig_start_stream(*args, **kwargs)
+            active_session.append(s)
+            return s
+
+        app.stt.start_stream = _capture_stream  # type: ignore[method-assign]
+
+        def _paced_read(timeout=0.0):
+            if active_session and active_session[0] is not None:
+                active_session[0]._ready_event.wait(timeout=2.0)
+            c = next(chunks, None)
+            time.sleep(0.025)
+            return c
+
+        app.capture.read_chunk = _paced_read  # type: ignore[method-assign]
+        audio = app._record_utterance(wait_timeout=2.0, silence_duration=1.25)
+        assert audio is not None
+        assert app._last_stream_final == "Check my screen."
+
+        listening_subs = [e.get("subtitle") for e in hud_events if e.get("state") == "listening"]
+        assert "Check" in listening_subs
+        assert "Check my screen" in listening_subs
+
+        # Hot-reload updates stt.engine, streaming_partials, and apple_locale live
+        cfg_path.write_text(
+            "ui:\n  enabled: false\n"
+            "stt:\n  engine: whisper\n  streaming_partials: false\n  apple_locale: en_US\n"
+            "conversation:\n  vad_enabled: false\n",
+            encoding="utf-8",
+        )
+        assert app.reload_config() is True
+        assert app.stt.engine_mode == "whisper"
+        assert app.stt.streaming_partials is False
+        assert app.stt.locale == "en_US"
+
+    def test_doctor_reports_streaming_stt_check(self):
+        from perla.doctor import run_doctor
+
+        report = run_doctor(REPO_ROOT / "config.yaml", check_screen=False)
+        by_name = {c["name"]: c for c in report["checks"]}
+        assert "Streaming STT (macOS SpeechAnalyzer)" in by_name
+        stt_check = by_name["Streaming STT (macOS SpeechAnalyzer)"]
+        if sys.platform == "darwin":
+            assert stt_check["ok"] is True
+            assert "SpeechAnalyzer ready" in stt_check["detail"]

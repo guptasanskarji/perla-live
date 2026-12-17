@@ -23,6 +23,13 @@ wake:
   inference_framework: "onnx"
 
 stt:
+  # Engine options:
+  #   "hybrid"  - Native macOS 26 SpeechAnalyzer live streaming words while speaking + Whisper MLX Hinglish final (recommended)
+  #   "apple"   - Native macOS 26 SpeechAnalyzer for BOTH live streaming words AND ~110-150ms ultra-fast finalization (Whisper fallback)
+  #   "whisper" - Pure Apple Silicon Metal Whisper MLX (no streaming helper)
+  engine: "hybrid"
+  streaming_partials: true
+  apple_locale: "en_IN"
   # Apple Silicon Metal Whisper — runs ONLY when you speak (0% CPU while idle)
   # Options:
   #   "mlx-community/whisper-small-mlx"           (~480 MB, fast & light)

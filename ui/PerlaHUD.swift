@@ -461,6 +461,9 @@ final class MiniWaveIndicatorView: NSView {
     }
 
     func configure(mode: Mode, color: NSColor) {
+        if self.mode == mode && self.accentColor == color && (mode == .hidden || animTimer != nil) {
+            return
+        }
         self.mode = mode
         self.accentColor = color
         CATransaction.begin()
@@ -1119,7 +1122,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             bubbleView.layer?.borderColor = primary.withAlphaComponent(0.55).cgColor
             bubbleView.layer?.borderWidth = 1.2
-            if bubbleActive && currentState != "speaking" && currentState != "processing" {
+            if bubbleActive && !isActiveBubbleState() {
                 scheduleBubbleAutoTuck(after: 1.5)
             }
         }
@@ -1629,6 +1632,29 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private static let listeningPlaceholders: Set<String> = [
+        "bolna shuru karo...",
+        "bolna shuru karo",
+        "sun rahi hoon...",
+        "sun rahi hoon",
+        "aage bolo ya 'go to sleep'",
+        "listening...",
+        "listening",
+    ]
+
+    private func isLiveListeningTranscript(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return !Self.listeningPlaceholders.contains(trimmed.lowercased())
+    }
+
+    private func isActiveBubbleState() -> Bool {
+        if currentState == "speaking" || currentState == "processing" {
+            return true
+        }
+        return currentState == "listening" && isLiveListeningTranscript(bubbleBodyLabel.stringValue)
+    }
+
     private func scheduleBubbleAutoTuck(after seconds: TimeInterval) {
         bubbleHideWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -1636,7 +1662,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if self.isBubbleHovered {
                 return
             }
-            if self.currentState != "speaking" && self.currentState != "processing" {
+            if !self.isActiveBubbleState() {
                 self.bubbleActive = false
                 self.bubbleWaveView.configure(mode: .hidden, color: .white)
                 self.refreshLayout(animated: true)
@@ -1745,9 +1771,19 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             lastSubtitle = sub
         }
 
+        let wasBubbleActive = bubbleActive
         if state == "speaking" && !sub.isEmpty {
             bubbleHideWork?.cancel()
             lastHeaderText = "Perla"
+            bubbleHeaderLabel.stringValue = lastHeaderText
+            bubbleHeaderLabel.textColor = primary
+            bubbleView.layer?.borderColor = primary.withAlphaComponent(isBubbleHovered ? 0.88 : 0.55).cgColor
+            bubbleBodyLabel.stringValue = sub
+            bubbleWaveView.configure(mode: .bars, color: primary)
+            bubbleActive = true
+        } else if state == "listening" && isLiveListeningTranscript(sub) {
+            bubbleHideWork?.cancel()
+            lastHeaderText = "Perla · Listening"
             bubbleHeaderLabel.stringValue = lastHeaderText
             bubbleHeaderLabel.textColor = primary
             bubbleView.layer?.borderColor = primary.withAlphaComponent(isBubbleHovered ? 0.88 : 0.55).cgColor
@@ -1772,13 +1808,24 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             bubbleWaveView.configure(mode: .hidden, color: primary)
             bubbleActive = true
             scheduleBubbleAutoTuck(after: 2.8)
-        } else if (prevState == "speaking" || prevState == "processing") && bubbleActive {
+        } else if (prevState == "speaking" || prevState == "processing" || prevState == "listening") && bubbleActive {
             bubbleWaveView.configure(mode: .hidden, color: primary)
-            scheduleBubbleAutoTuck(after: 2.5)
+            scheduleBubbleAutoTuck(after: prevState == "listening" ? 0.9 : 2.5)
         } else if state == "muted" {
             bubbleHideWork?.cancel()
             bubbleWaveView.configure(mode: .hidden, color: primary)
             bubbleActive = false
+        }
+
+        let liveCaptionTextOnly = (
+            prevState == "listening"
+            && state == "listening"
+            && wasBubbleActive
+            && bubbleActive
+            && !bubbleView.isHidden
+        )
+        if liveCaptionTextOnly {
+            return
         }
 
         let orbAnimState = (state == "screen" || state == "action") ? "processing" : state

@@ -41,6 +41,7 @@ from perla.audio.playback import AudioPlayback
 from perla.audio.vad import SileroVAD
 from perla.config import PerlaConfig, load_config
 from perla.gateway.multi_cli import MultiCLIGateway
+from perla.stt.apple_speech import AppleSpeechSTTEngine
 from perla.stt.whisper_mlx import WhisperMLXEngine
 from perla.tts.edge_tts_engine import EdgeTTSEngine
 from perla.tts.kokoro_tts import KokoroTTSEngine
@@ -223,6 +224,8 @@ class PerlaLivePTY:
         self._last_spoken_at: float = 0.0
         self._turn_stt_ms: Optional[float] = None
         self._turn_sent_ts: float = 0.0
+        self._last_stream_final: Optional[str] = None
+        self._last_stream_finalize_ms: Optional[float] = None
 
         self.commands = InstantCommandEngine(SafetyGate(dry_run=False))
         self.modes = VoiceModeManager(initial_mode="normal")
@@ -257,7 +260,7 @@ class PerlaLivePTY:
         )
         wake_tokens = config.wake.phrase.strip().split()
         wake_short = f"{config.wake.phrase.strip().title()}, {wake_tokens[-1].title()}." if wake_tokens else "Hey Perla, Perla."
-        self.stt = WhisperMLXEngine(
+        whisper_stt = WhisperMLXEngine(
             model=config.stt.model,
             wake_model=config.stt.wake_model,
             batch_size=config.stt.batch_size,
@@ -266,6 +269,13 @@ class PerlaLivePTY:
             romanize_devanagari=config.stt.romanize_devanagari,
             initial_prompt=config.stt.initial_prompt,
             wake_prompt=wake_short,
+        )
+        self.stt = AppleSpeechSTTEngine(
+            binary_path=base_dir / "ui" / "perla-stt",
+            locale=config.stt.apple_locale,
+            engine_mode=config.stt.engine,
+            streaming_partials=config.stt.streaming_partials,
+            fallback=whisper_stt,
         )
         self.tts = self._init_tts(config)
 
@@ -324,7 +334,18 @@ class PerlaLivePTY:
             with self._tts_lock:
                 self.tts = new_tts
 
-        # Update STT prompt/language/task dynamically
+        # Update STT engine/streaming/prompt/language/task dynamically
+        if isinstance(self.stt, AppleSpeechSTTEngine):
+            old_locale = self.stt.locale
+            old_mode = self.stt.engine_mode
+            self.stt.engine_mode = (new_cfg.stt.engine or "hybrid").strip().lower()
+            self.stt.streaming_partials = bool(new_cfg.stt.streaming_partials)
+            self.stt.locale = new_cfg.stt.apple_locale
+            if (
+                self.stt.engine_mode in ("apple", "hybrid")
+                and (old_locale != self.stt.locale or old_mode == "whisper")
+            ):
+                self.stt.check_available()
         self.stt.language = new_cfg.stt.language
         self.stt.task = new_cfg.stt.task
         self.stt.romanize_devanagari = new_cfg.stt.romanize_devanagari
@@ -874,19 +895,38 @@ class PerlaLivePTY:
             return True
         return False
 
+    def _transcribe_utterance(
+        self,
+        audio: np.ndarray,
+        sample_rate: int,
+        stream_final: Optional[str] = None,
+    ) -> str:
+        """Transcribe recorded audio, passing any live-streamed Apple Speech final when supported."""
+        if isinstance(self.stt, AppleSpeechSTTEngine):
+            return self.stt.transcribe(
+                audio,
+                sample_rate=sample_rate,
+                fast_wake=False,
+                stream_final=stream_final,
+            )
+        return self.stt.transcribe(audio, sample_rate=sample_rate)
+
     def _record_utterance(
         self,
         wait_timeout: float,
         silence_duration: float,
         initial_chunks: Optional[list[np.ndarray]] = None,
     ) -> Optional[np.ndarray]:
-        """Record speech until user pauses; returns int16 numpy array or None on timeout."""
+        """Record speech until user pauses; streams live partial words to HUD when enabled."""
         cfg = self.config
         sr = cfg.audio.sample_rate
         chunk_sec = cfg.audio.chunk_size / sr
         thresh = cfg.conversation.silence_threshold
         vad_thresh = cfg.conversation.vad_threshold
         max_sec = cfg.conversation.max_listen_seconds
+
+        self._last_stream_final = None
+        self._last_stream_finalize_ms = None
 
         self.vad.reset()
         speech_started = bool(initial_chunks)
@@ -898,71 +938,119 @@ class PerlaLivePTY:
         silence_elapsed = 0.0
         speech_elapsed = len(recorded) * chunk_sec
 
-        while (
-            not self._stop_event.is_set()
-            and not self._muted_event.is_set()
-            and (speech_started or not self._is_speaking.is_set())
-        ):
-            chunk = self.capture.read_chunk()
-            if chunk is None:
-                time.sleep(0.01)
-                continue
+        recording_active = [True]
+        last_partial_sent = [""]
 
-            # Stream real-time mic amplitude to HUD waveform bars (~16 Hz throttled)
-            f32_lvl = chunk.astype(np.float32) / 32768.0
-            rms_lvl = float(np.sqrt(np.mean(f32_lvl ** 2)))
-            self.hud.send_level(min(1.0, rms_lvl * 16.0))
+        def _on_live_partial(partial_text: str) -> None:
+            clean = (partial_text or "").strip()
+            if (
+                not clean
+                or not recording_active[0]
+                or self._stop_event.is_set()
+                or self._muted_event.is_set()
+                or clean == last_partial_sent[0]
+            ):
+                return
+            last_partial_sent[0] = clean
+            self._hud("listening", "Perla · Listening", clean)
 
-            is_voice = self._is_speech_chunk(
-                chunk,
-                rms_threshold=thresh,
-                vad_threshold=vad_thresh,
-                use_vad=True,
-            )
+        stream_session = None
+        if hasattr(self.stt, "start_stream"):
+            try:
+                stream_session = self.stt.start_stream(on_partial=_on_live_partial, sample_rate=sr)
+            except Exception as exc:
+                logger.debug("Streaming STT session start skipped: %s", exc)
+                stream_session = None
 
-            if not speech_started:
-                pre_roll.append(chunk)
-                if len(pre_roll) > max_pre_roll:
-                    pre_roll.pop(0)
-                if is_voice:
-                    onset_frames += 1
-                    # 1 speech chunk (~80ms) preserves crisp 1-word answers ("yes", "haan", "ok", "krdo")
-                    if onset_frames >= 1:
-                        speech_started = True
-                        recorded.extend(pre_roll)
+        if stream_session is not None and recorded:
+            for init_chunk in recorded:
+                stream_session.feed(init_chunk, sample_rate=sr)
+
+        completed_speech = False
+        try:
+            while (
+                not self._stop_event.is_set()
+                and not self._muted_event.is_set()
+                and (speech_started or not self._is_speaking.is_set())
+            ):
+                chunk = self.capture.read_chunk()
+                if chunk is None:
+                    time.sleep(0.01)
+                    continue
+
+                # Stream real-time mic amplitude to HUD waveform bars (~16 Hz throttled)
+                f32_lvl = chunk.astype(np.float32) / 32768.0
+                rms_lvl = float(np.sqrt(np.mean(f32_lvl ** 2)))
+                self.hud.send_level(min(1.0, rms_lvl * 16.0))
+
+                is_voice = self._is_speech_chunk(
+                    chunk,
+                    rms_threshold=thresh,
+                    vad_threshold=vad_thresh,
+                    use_vad=True,
+                )
+
+                if not speech_started:
+                    pre_roll.append(chunk)
+                    if len(pre_roll) > max_pre_roll:
+                        pre_roll.pop(0)
+                    if is_voice:
+                        onset_frames += 1
+                        # 1 speech chunk (~80ms) preserves crisp 1-word answers ("yes", "haan", "ok", "krdo")
+                        if onset_frames >= 1:
+                            speech_started = True
+                            recorded.extend(pre_roll)
+                            if stream_session is not None:
+                                for pr_chunk in pre_roll:
+                                    stream_session.feed(pr_chunk, sample_rate=sr)
+                            silence_elapsed = 0.0
+                            speech_elapsed = len(pre_roll) * chunk_sec
+                    else:
+                        onset_frames = 0
+                        wait_elapsed += chunk_sec
+                        if wait_elapsed >= wait_timeout:
+                            return None
+                else:
+                    recorded.append(chunk)
+                    if stream_session is not None:
+                        stream_session.feed(chunk, sample_rate=sr)
+                    speech_elapsed += chunk_sec
+                    if is_voice:
                         silence_elapsed = 0.0
-                        speech_elapsed = len(pre_roll) * chunk_sec
-                else:
-                    onset_frames = 0
-                    wait_elapsed += chunk_sec
-                    if wait_elapsed >= wait_timeout:
-                        return None
-            else:
-                recorded.append(chunk)
-                speech_elapsed += chunk_sec
-                if is_voice:
-                    silence_elapsed = 0.0
-                else:
-                    silence_elapsed += chunk_sec
-                effective_silence = (
-                    min(silence_duration, 0.80) if speech_elapsed < 3.5 else silence_duration
-                )
-                if (silence_elapsed + 1e-6) >= effective_silence or speech_elapsed >= max_sec:
-                    break
+                    else:
+                        silence_elapsed += chunk_sec
+                    effective_silence = (
+                        min(silence_duration, 0.80) if speech_elapsed < 3.5 else silence_duration
+                    )
+                    if (silence_elapsed + 1e-6) >= effective_silence or speech_elapsed >= max_sec:
+                        break
 
-        if not recorded:
-            return None
-
-        audio = np.concatenate(recorded)
-        # Final Silero VAD utterance check so non-speech noise never reaches Whisper
-        if cfg.conversation.vad_enabled and self.vad.is_loaded:
-            if not self.vad.has_speech(audio, threshold=vad_thresh, min_speech_ms=96, sample_rate=sr):
-                logger.warning(
-                    "Dropped utterance (%s)",
-                    f"record_vad_below_96ms audio_sec={len(audio) / sr:.2f}",
-                )
+            if not recorded:
                 return None
-        return audio
+
+            audio = np.concatenate(recorded)
+            # Final Silero VAD utterance check so non-speech noise never reaches STT
+            if cfg.conversation.vad_enabled and self.vad.is_loaded:
+                if not self.vad.has_speech(audio, threshold=vad_thresh, min_speech_ms=96, sample_rate=sr):
+                    logger.warning(
+                        "Dropped utterance (%s)",
+                        f"record_vad_below_96ms audio_sec={len(audio) / sr:.2f}",
+                    )
+                    return None
+            completed_speech = True
+            return audio
+        finally:
+            recording_active[0] = False
+            if stream_session is not None:
+                if completed_speech and (cfg.stt.engine or "hybrid").strip().lower() == "apple":
+                    t_fin = time.monotonic()
+                    self._last_stream_final = stream_session.finish(timeout=2.5) or None
+                    self._last_stream_finalize_ms = (time.monotonic() - t_fin) * 1000.0
+                else:
+                    # Hybrid mode: keep latest live partial as fallback & abort helper immediately (0ms delay)
+                    if completed_speech and stream_session.latest_partial:
+                        self._last_stream_final = stream_session.latest_partial
+                    stream_session.abort()
 
     def _build_barge_in_detector(self) -> AdaptiveBargeInDetector:
         conv = self.config.conversation
@@ -1085,10 +1173,12 @@ class PerlaLivePTY:
                         logger.warning("Dropped utterance (%s)", "ptt_no_speech_recorded")
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
                         continue
-                    self._hud("processing", "Perla · Transcribing...", "Typing your prompt...")
+                    preview = self._last_stream_final
+                    fin_ms = self._last_stream_finalize_ms or 0.0
+                    self._hud("processing", "Perla · Transcribing...", preview or "Typing your prompt...")
                     stt_t0 = time.monotonic()
-                    query = self.stt.transcribe(audio, sample_rate=sr)
-                    stt_ms = (time.monotonic() - stt_t0) * 1000.0
+                    query = self._transcribe_utterance(audio, sample_rate=sr, stream_final=preview)
+                    stt_ms = fin_ms + (time.monotonic() - stt_t0) * 1000.0
                     if not query:
                         logger.warning(
                             "Dropped utterance (%s)",
@@ -1119,10 +1209,12 @@ class PerlaLivePTY:
                     if audio is None:
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
                         continue
-                    self._hud("processing", "Perla · Transcribing...", "Typing your prompt...")
+                    preview = self._last_stream_final
+                    fin_ms = self._last_stream_finalize_ms or 0.0
+                    self._hud("processing", "Perla · Transcribing...", preview or "Typing your prompt...")
                     stt_t0 = time.monotonic()
-                    text = self.stt.transcribe(audio, sample_rate=sr)
-                    stt_ms = (time.monotonic() - stt_t0) * 1000.0
+                    text = self._transcribe_utterance(audio, sample_rate=sr, stream_final=preview)
+                    stt_ms = fin_ms + (time.monotonic() - stt_t0) * 1000.0
                     if not text:
                         logger.warning(
                             "Dropped utterance (%s)",
@@ -1252,10 +1344,12 @@ class PerlaLivePTY:
                         logger.warning("Dropped utterance (%s)", "post_wake_no_speech_recorded")
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
                         continue
-                    self._hud("processing", "Perla · Transcribing...", "Typing your prompt...")
+                    preview = self._last_stream_final
+                    fin_ms = self._last_stream_finalize_ms or 0.0
+                    self._hud("processing", "Perla · Transcribing...", preview or "Typing your prompt...")
                     stt_t0 = time.monotonic()
-                    query = self.stt.transcribe(audio, sample_rate=sr)
-                    query_stt_ms = (time.monotonic() - stt_t0) * 1000.0
+                    query = self._transcribe_utterance(audio, sample_rate=sr, stream_final=preview)
+                    query_stt_ms = fin_ms + (time.monotonic() - stt_t0) * 1000.0
                     if not query:
                         logger.warning(
                             "Dropped utterance (%s)",

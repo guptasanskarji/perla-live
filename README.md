@@ -9,7 +9,8 @@ A lightweight, hands-free, Gemini-Live style voice assistant for **macOS (Apple 
 - **True Live PTY Mode (`perla-live`)** — Runs the real interactive `agy` or `claude` terminal UI in your window. Type normally with your keyboard OR talk hands-free; spoken prompts inject straight into the live TUI and every reply (typed or spoken) is read aloud automatically.
 - **Ultra-Light Idle Footprint** — ~0.3%–1% idle CPU on Apple Silicon (M1/M2/M3/M4), zero local LLM RAM, and ~135 MB resident memory.
 - **Hands-Free `"Hey Perla"` + One-Breath Commands** — Say `"Hey Perla"` or speak directly in one breath (`"Hey Perla, check my laptop battery"`), with continuous Gemini-Live follow-up listening.
-- **Silero ONNX VAD + Whisper Hallucination Filter** — Two-stage RMS + local Silero VAD (~5 MB RAM) blocks fan noise and typing clicks before Whisper ever runs, and filters repetition loops, silence phantoms, and stray-script glitches.
+- **Real-Time Streaming Words + Ultra-Fast Finalization (macOS 26 `SpeechAnalyzer`)** — Streams live partial words straight into the floating HUD bubble as you speak via native on-device `SpeechTranscriber` (`ui/perla-stt`, zero TCC prompts), with `stt.engine: "hybrid"` (live Apple streaming captions + Hinglish-accurate MLX Whisper final), `"apple"` (~110–150 ms ultra-fast finalization with seamless Whisper fallback), or `"whisper"`.
+- **Silero ONNX VAD + Whisper Hallucination Filter** — Two-stage RMS + local Silero VAD (~5 MB RAM) blocks fan noise and typing clicks before STT ever runs, and filters per-segment repetition loops, silence phantoms, and stray-script glitches.
 - **Adaptive Voice Barge-In + Native macOS Hardware AEC** — Uses Apple's built-in CoreAudio `VoiceProcessingIO` (`ui/perla-aec`, ~3 MB RAM, automatic PortAudio fallback) plus adaptive speaker echo calibration so you can interrupt Perla mid-sentence in ~2 ms on both earbuds and MacBook Speakers while preserving your opening words in a pre-roll buffer.
 - **Hot Config Reload** — Edit `config.yaml` (TTS voice, speed, wake phrase, VAD/barge-in thresholds, Whisper prompt) and changes apply live without restarting `perla-live`.
 - **Native macOS Living Pearl Orb + Pop-Out AI Reply Bubble + Smart Menu Bar** — Compiled Cocoa/Carbon/QuartzCore floating circle orb (`ui/perla-hud`, ~0% idle CPU, zero square corners) that pulses and radiates sound ripples in real-time sync with every syllable Perla speaks, pops out a website-style glass speech bubble with live 4-bar voice waveform / thinking dots and a 3-line wrapped summary (auto-flipping left/right based on screen position, hover-to-pause auto-tuck, click-to-copy reply, clamping inside menu bar/Dock/multi-monitor bounds), supports direct single-click orb shortcut (Talk / Stop / Unmute), magnetic PiP edge snapping with saved position across restarts, Pearl/Midnight/Aurora theme presets in the Menu Bar, mirrored contextual emoji badges (`🎙️` listening, `✨` thinking, `🔊` speaking, `💻` screen watch, `⚡` instant action, `🔇` muted; badge-free when idle), hover mini buttons (Talk/Mute/Stop/Screen), and global **`⌥Space`** / **`⌥⇧M`** / **`⌥⇧S`** hotkeys.
@@ -93,8 +94,10 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 ln -sfn "$PWD/.venv/bin/perla-live" ~/.local/bin/perla-live
 ln -sfn "$PWD/.venv/bin/perla-doctor" ~/.local/bin/perla-doctor
 
-# 4. (Optional) Recompile the native macOS Floating HUD + Menu Bar + Global Hotkey
-swiftc ui/PerlaHUD.swift -o ui/perla-hud -framework Cocoa -framework Carbon -framework QuartzCore
+# 4. (Optional) Recompile native macOS Swift helpers (HUD, Hardware AEC, Streaming STT)
+swiftc -O ui/PerlaHUD.swift -o ui/perla-hud -framework Cocoa -framework Carbon -framework QuartzCore
+swiftc -O ui/PerlaAEC.swift -o ui/perla-aec -framework AudioToolbox -framework CoreAudio -framework Foundation
+swiftc -parse-as-library -O ui/PerlaSTT.swift -o ui/perla-stt -framework Speech -framework AVFAudio -framework Foundation
 
 # 5. Start Perla Live!
 perla-live
@@ -150,6 +153,7 @@ All settings live in `config.yaml` and **hot-reload automatically** while `perla
 | Variable | Overrides |
 |---|---|
 | `PERLA_BACKEND` | `gateway.active_backend` |
+| `PERLA_STT_ENGINE` | `stt.engine` (`hybrid` / `apple` / `whisper`) |
 | `PERLA_STT_MODEL` | `stt.model` |
 | `PERLA_TTS_ENGINE` | `tts.engine` |
 | `PERLA_TTS_VOICE` | `tts.edge_voice` / `tts.voice` |
@@ -165,8 +169,12 @@ perla/
 ├── config.yaml                       # Live hot-reloaded configuration
 ├── pyproject.toml                    # Package metadata & CLI entrypoints (perla-live, perla-doctor)
 ├── ui/
-│   ├── PerlaHUD.swift                # Native macOS Living Pearl Orb + Menu Bar + Hotkeys source
-│   └── perla-hud                     # Compiled macOS HUD binary
+│   ├── PerlaHUD.swift                # Native macOS Living Pearl Orb + Live Caption Bubble + Menu Bar + Hotkeys
+│   ├── perla-hud                     # Compiled macOS HUD binary
+│   ├── PerlaAEC.swift                # Native VoiceProcessingIO hardware AEC helper
+│   ├── perla-aec                     # Compiled macOS AEC binary
+│   ├── PerlaSTT.swift                # Native macOS 26 SpeechAnalyzer / SpeechTranscriber streaming helper
+│   └── perla-stt                     # Compiled macOS streaming STT binary
 ├── perla/
 │   ├── live_pty.py                   # Interactive PTY wrapper (perla-live) + barge-in + hot reload
 │   ├── config.py                     # Dataclass YAML + env config loader
@@ -177,6 +185,7 @@ perla/
 │   │   ├── vad.py                    # Local Silero ONNX VAD speech detector
 │   │   └── cues.py                   # Audio chime cues (ding, send, error)
 │   ├── stt/
+│   │   ├── apple_speech.py           # Native macOS 26 SpeechAnalyzer streaming STT + hybrid/Whisper fallback
 │   │   └── whisper_mlx.py            # Apple Silicon MLX Whisper + dual-model cache + hallucination filter
 │   ├── tts/
 │   │   ├── edge_tts_engine.py        # Free Microsoft Edge Neural TTS

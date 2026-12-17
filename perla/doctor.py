@@ -14,6 +14,7 @@ from perla.audio.capture import AudioCapture
 from perla.audio.vad import find_silero_vad_model
 from perla.config import load_config
 from perla.live_pty import is_using_builtin_speakers
+from perla.stt.apple_speech import AppleSpeechSTTEngine
 from perla.utils.latency import LatencyProfiler
 from perla.utils.screen import capture_screen
 
@@ -201,6 +202,40 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
             else "swiftc ui/PerlaAEC.swift -o ui/perla-aec -framework AudioToolbox -framework CoreAudio -framework Foundation",
         }
     )
+
+    stt_engine_mode = (cfg.stt.engine or "hybrid").strip().lower()
+    stt_bin = base_dir / "ui" / "perla-stt"
+    if stt_engine_mode == "whisper":
+        checks.append(
+            {
+                "name": "Streaming STT (macOS SpeechAnalyzer)",
+                "ok": True,
+                "detail": "Disabled in config (stt.engine=whisper; using MLX Whisper only)",
+                "fix": "",
+            }
+        )
+    else:
+        apple_probe = AppleSpeechSTTEngine(
+            binary_path=stt_bin,
+            locale=cfg.stt.apple_locale,
+            engine_mode=stt_engine_mode,
+            streaming_partials=cfg.stt.streaming_partials,
+        )
+        stt_ok, stt_detail, _ = apple_probe.check_available()
+        checks.append(
+            {
+                "name": "Streaming STT (macOS SpeechAnalyzer)",
+                "ok": stt_ok,
+                "detail": (
+                    f"{stt_detail} | engine={stt_engine_mode}, partials={'on' if cfg.stt.streaming_partials else 'off'}"
+                    if stt_ok
+                    else f"{stt_detail} (automatic Whisper MLX fallback active)"
+                ),
+                "fix": ""
+                if stt_ok
+                else "swiftc -parse-as-library -O ui/PerlaSTT.swift -o ui/perla-stt -framework Speech -framework AVFAudio -framework Foundation",
+            }
+        )
 
     # 8. CLI Backends
     agy_path = shutil.which("agy") or (
