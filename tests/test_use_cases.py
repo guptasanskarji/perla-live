@@ -72,8 +72,8 @@ class TestUserConfigContract:
         assert cfg.stt.apple_locale == "en_IN"
         assert "whisper-large-v3-turbo" in cfg.stt.model
         assert cfg.stt.wake_model and "whisper-small" in cfg.stt.wake_model
-        assert cfg.stt.language == "en"
         assert cfg.stt.task == "transcribe"
+        assert cfg.stt.language is None
         assert cfg.stt.romanize_devanagari is True
         assert cfg.stt.initial_prompt and "hey perla" in cfg.stt.initial_prompt.lower()
 

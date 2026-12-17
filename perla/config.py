@@ -43,7 +43,7 @@ class STTConfig:
     model: str = "mlx-community/whisper-large-v3-turbo"
     wake_model: Optional[str] = "mlx-community/whisper-small-mlx"
     batch_size: int = 12
-    language: Optional[str] = "en"
+    language: Optional[str] = None
     task: str = "transcribe"
     romanize_devanagari: bool = True
     initial_prompt: Optional[str] = (

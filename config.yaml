@@ -37,7 +37,8 @@ stt:
   model: "mlx-community/whisper-large-v3-turbo"
   # Fast lightweight model kept warm in memory solely for standby "Hey Perla" checks (~150ms)
   wake_model: "mlx-community/whisper-small-mlx"
-  language: "en"
+  # null = auto-detect English & Hindi accurately (Devanagari is automatically romanized to Hinglish)
+  language: null
   # "transcribe" with language="en" runs a single fast encoder pass for Roman English/Hinglish;
   # any leftover Devanagari is romanized automatically ("translate" still works if explicitly set)
   task: "transcribe"
