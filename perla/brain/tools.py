@@ -1,0 +1,285 @@
+"""Safe, bounded local tool registry for Perla's Standalone Streaming Brain."""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any, Optional
+
+from perla.actions.commands import fetch_weather, search_local_files
+from perla.memory.store import PersonalMemoryManager
+from perla.utils.context import (
+    extract_youtube_video_id,
+    fetch_webpage_text,
+    fetch_youtube_transcript,
+    is_sensitive_url,
+    read_clipboard,
+)
+from perla.utils.logging_manager import log_event, redact_secrets
+from perla.utils.notes_timers import MAX_TIMER_SECONDS, NotesAndTimersManager
+
+logger = logging.getLogger(__name__)
+
+_MAX_TOOL_OUTPUT_CHARS = 2400
+
+
+def _clip(text: str, limit: int = _MAX_TOOL_OUTPUT_CHARS) -> str:
+    clean = (text or "").strip()
+    if len(clean) <= limit:
+        return clean
+    return clean[: limit - 3].rstrip() + "..."
+
+
+class BrainToolRegistry:
+    """Exposes Perla's existing local modules as safe OpenAI function-calling tools."""
+
+    def __init__(
+        self,
+        *,
+        memory: Optional[PersonalMemoryManager] = None,
+        notes_timers: Optional[NotesAndTimersManager] = None,
+        default_city: str = "New Delhi",
+    ) -> None:
+        self.memory = memory or PersonalMemoryManager()
+        self.notes_timers = notes_timers or NotesAndTimersManager()
+        self.default_city = default_city
+
+    def schemas(self) -> list[dict[str, Any]]:
+        """Return OpenAI-compatible function tool definitions."""
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": "remember_fact",
+                    "description": "Save a long-term personal fact about the user into local memory (~/.perla/memory/). Never save secrets, passwords, OTPs, or API keys.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "fact": {"type": "string", "description": "Short personal fact to remember."}
+                        },
+                        "required": ["fact"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "recall_memory",
+                    "description": "Search the user's saved personal memory facts by topic or list recent facts.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Topic or keywords to search (empty to list recent facts)."},
+                            "limit": {"type": "integer", "description": "Maximum facts to return (1-10).", "default": 5},
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "add_todo",
+                    "description": "Add a persistent task/todo item to the user's local todo list.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "text": {"type": "string", "description": "Todo task description."}
+                        },
+                        "required": ["text"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "list_todos",
+                    "description": "List the user's current pending todos.",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "set_timer",
+                    "description": "Set a local hands-free countdown timer or reminder.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "seconds": {"type": "number", "description": "Duration in seconds (1 to 86400)."},
+                            "label": {"type": "string", "description": "Optional reminder label.", "default": ""},
+                        },
+                        "required": ["seconds"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get live current weather for a city using free Open-Meteo.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string", "description": "City name (defaults to user's configured city)."}
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "find_files",
+                    "description": "Search local files in the user's home/desktop/documents/downloads folders by filename.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Filename keyword to search for."},
+                            "max_results": {"type": "integer", "description": "Max matching files (1-10).", "default": 5},
+                        },
+                        "required": ["query"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_webpage_or_youtube",
+                    "description": "Read clean readable text from a public webpage URL or transcript from a YouTube URL (automatically blocks banking/auth/localhost URLs).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "url": {"type": "string", "description": "Public HTTP/HTTPS URL or YouTube link."}
+                        },
+                        "required": ["url"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_clipboard",
+                    "description": "Read the user's current system clipboard text.",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+        ]
+
+    @staticmethod
+    def _parse_args(arguments: Any) -> dict[str, Any]:
+        if isinstance(arguments, dict):
+            return arguments
+        if isinstance(arguments, str):
+            raw = arguments.strip()
+            if not raw:
+                return {}
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else {}
+            except json.JSONDecodeError:
+                return {}
+        return {}
+
+    def execute(self, name: str, arguments: Any = None) -> str:
+        """Execute a registered safe local tool and return a bounded string result."""
+        tool_name = (name or "").strip()
+        args = self._parse_args(arguments)
+        ok = True
+        try:
+            result = self._dispatch(tool_name, args)
+        except Exception as exc:
+            ok = False
+            result = f"Tool '{tool_name}' failed: {redact_secrets(str(exc))}"
+            logger.warning("Brain tool %s failed: %s", tool_name, exc)
+
+        log_event(
+            "brain_tool_call",
+            level="INFO" if ok else "WARNING",
+            tool=tool_name,
+            ok=ok,
+            arg_keys=sorted(args.keys()),
+        )
+        return _clip(redact_secrets(result))
+
+    def _dispatch(self, name: str, args: dict[str, Any]) -> str:
+        if name == "remember_fact":
+            fact = str(args.get("fact") or "").strip()
+            if not fact:
+                return "No fact provided."
+            res = self.memory.remember(fact)
+            return res.message or "Fact saved."
+
+        if name == "recall_memory":
+            query = str(args.get("query") or "").strip()
+            limit = max(1, min(10, int(args.get("limit") or 5)))
+            if query:
+                entries = self.memory.search_facts(query, limit=limit)
+                if not entries:
+                    return f"No saved memory found for '{query}'."
+                return "\n".join(f"- [{e.created_at[:10]}] {e.fact}" for e in entries)
+            entries = self.memory.list_facts(limit=limit)
+            if not entries:
+                return "No personal memories saved yet."
+            return "\n".join(f"- [{e.created_at[:10]}] {e.fact}" for e in entries)
+
+        if name == "add_todo":
+            text = str(args.get("text") or "").strip()
+            if not text:
+                return "No todo text provided."
+            res = self.notes_timers.add_todo(text)
+            return res.message
+
+        if name == "list_todos":
+            res = self.notes_timers.list_todos()
+            return res.message
+
+        if name == "set_timer":
+            raw_sec = args.get("seconds")
+            try:
+                sec = float(raw_sec)
+            except (TypeError, ValueError):
+                return "Invalid timer duration in seconds."
+            if sec <= 0 or sec > MAX_TIMER_SECONDS:
+                return f"Timer duration must be between 1 and {MAX_TIMER_SECONDS} seconds."
+            label = str(args.get("label") or "").strip()
+            res = self.notes_timers.set_timer(sec, label=label)
+            return res.message
+
+        if name == "get_weather":
+            city = str(args.get("city") or self.default_city).strip() or self.default_city
+            ok, summary = fetch_weather(city)
+            return summary if ok else f"Weather lookup failed: {summary}"
+
+        if name == "find_files":
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return "No search query provided."
+            max_results = max(1, min(10, int(args.get("max_results") or 5)))
+            matches = search_local_files(query, max_results=max_results)
+            if not matches:
+                return f"No local files found matching '{query}'."
+            return "Found files:\n" + "\n".join(f"- {p}" for p in matches)
+
+        if name == "read_webpage_or_youtube":
+            url = str(args.get("url") or "").strip()
+            if not url:
+                return "No URL provided."
+            if is_sensitive_url(url):
+                return "Blocked for privacy: banking, password-manager, auth, checkout, and localhost URLs are not read."
+            vid = extract_youtube_video_id(url)
+            if vid:
+                transcript = fetch_youtube_transcript(vid, max_chars=_MAX_TOOL_OUTPUT_CHARS)
+                if transcript:
+                    return f"YouTube transcript ({vid}):\n{transcript}"
+                return f"Could not fetch captions for YouTube video {vid}."
+            text = fetch_webpage_text(url, max_chars=_MAX_TOOL_OUTPUT_CHARS)
+            if text:
+                return f"Webpage text ({url}):\n{text}"
+            return f"Could not extract readable text from {url}."
+
+        if name == "read_clipboard":
+            clip = read_clipboard()
+            if not clip:
+                return "Clipboard is empty."
+            return _clip(clip, limit=2000)
+
+        return f"Unknown tool: {name}"

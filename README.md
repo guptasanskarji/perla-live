@@ -257,42 +257,42 @@ gateway:
       aliases: ["nvidia", "nim", "llama"]
 ```
 
-### Option 3 — Google Gemini AI Studio & Groq Free Tiers (Zero Local GPU RAM)
+### Option 3 — Standalone Streaming Brain (Groq, Google Gemini AI Studio, NVIDIA NIM, Ollama)
 
-If your laptop has limited RAM or no discrete GPU, use free cloud tiers with instant signup:
+Perla includes a built-in **Standalone Streaming Brain** (`perla/brain/`) — zero external CLI PTY needed, pure-stdlib SSE streaming directly into an incremental `ClauseSplitter` -> **zero-disk streaming Edge TTS** -> **zero-disk `sounddevice.OutputStream`** playback + instant 0 ms cached Roman-Hinglish backchannels (`"Ek second..."`, `"Hmm, dekh rahi hoon..."`) + safe local tools (memory, todos, timers, weather, file search, clipboard, webpage/YouTube reader).
 
-- **Google Gemini AI Studio** — Create a free API key at **[aistudio.google.com](https://aistudio.google.com)** (`GEMINI_API_KEY`, e.g., `gemini-2.5-flash`)
-- **Groq Cloud** — Create a free API key at **[console.groq.com](https://console.groq.com)** (`GROQ_API_KEY`, ultra-fast OpenAI-compatible `https://api.groq.com/openai/v1/chat/completions` with `llama-3.3-70b-versatile`)
+**Get free API keys (zero local GPU RAM required):**
+- **Groq Cloud** — **[console.groq.com](https://console.groq.com)** (`GROQ_API_KEY`, `llama-3.3-70b-versatile`)
+- **Google Gemini AI Studio** — **[aistudio.google.com](https://aistudio.google.com)** (`GEMINI_API_KEY`, `gemini-2.5-flash`)
+- **NVIDIA NIM** — **[build.nvidia.com](https://build.nvidia.com)** (`NVIDIA_API_KEY`, `meta/llama-3.3-70b-instruct`)
 
-**Set your key (macOS & Windows):**
+**1. Store free API keys safely in `~/.perla/secrets.env`** *(never store keys in `config.yaml`!)*:
 ```bash
-# macOS
-export GROQ_API_KEY="gsk_your_free_key"
-export GEMINI_API_KEY="AIza_your_free_key"
+mkdir -p ~/.perla
+cat <<'EOF' > ~/.perla/secrets.env
+GROQ_API_KEY="gsk_your_free_groq_key"
+GEMINI_API_KEY="AIza_your_free_gemini_key"
+NVIDIA_API_KEY="nvapi-your_free_nvidia_key"
+EOF
+chmod 600 ~/.perla/secrets.env
 ```
-```powershell
-# Windows (PowerShell)
-$env:GROQ_API_KEY = "gsk_your_free_key"
-$env:GEMINI_API_KEY = "AIza_your_free_key"
-```
+*(Or export `GROQ_API_KEY` / `GEMINI_API_KEY` / `NVIDIA_API_KEY` / `OPENAI_API_KEY` as normal environment variables on macOS or Windows PowerShell.)*
 
-**Example `config.yaml` custom CLI backend for Groq (works identically on macOS with `python3` or Windows with `python`):**
-```yaml
-gateway:
-  active_backend: "groq"
-  backends:
-    groq:
-      kind: "custom"
-      binary: "python3" # use "python" on Windows
-      command_template:
-        - "{bin}"
-        - "-c"
-        - "import json,os,sys,urllib.request; req=urllib.request.Request('https://api.groq.com/openai/v1/chat/completions', data=json.dumps({'model':'llama-3.3-70b-versatile','messages':[{'role':'user','content':sys.argv[1]}]}).encode(), headers={'Authorization':'Bearer '+os.environ['GROQ_API_KEY'],'Content-Type':'application/json'}); print(json.loads(urllib.request.urlopen(req).read())['choices'][0]['message']['content'])"
-        - "{prompt}"
-      aliases: ["groq", "fast"]
-```
+**2. Launch Standalone Streaming Mode:**
+```bash
+# Auto failover cascade (groq -> gemini -> nvidia -> local ollama)
+perla-live --backend auto
 
-*(For Gemini AI Studio, you can also wrap the official free Gemini CLI or point a similar stdlib `urllib` snippet at `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$GEMINI_API_KEY`.)*
+# Or pin a specific provider directly
+perla-live --backend groq
+perla-live --backend gemini
+perla-live --backend nvidia
+perla-live --backend ollama
+
+# PTY wrapper modes remain unchanged (including live Claude Code JSONL watcher!)
+perla-live --backend agy
+perla-live --backend claude
+```
 
 ### Option 4 — Zero-LLM Local-Only Mode
 
@@ -308,6 +308,35 @@ Even with **no LLM backend, no subscription, and no API key at all**, Perla's ~1
 
 ---
 
+## Diagnostic Logs & Automatic Background Cleanup
+
+Perla writes **100% non-blocking, async, write-only diagnostic logs** under `~/.perla/logs/` purely for troubleshooting issues later (never pulled into LLM prompts, memory, or runtime logic):
+
+- **`~/.perla/logs/perla.log`** — Human-readable rotating log (`QueueHandler` -> background `QueueListener` -> `RotatingFileHandler`, automatic API-key/token redaction).
+- **`~/.perla/logs/events.jsonl`** — Structured JSONL diagnostic events written asynchronously via a bounded background queue (drops silently if full so voice/STT/LLM/TTS never block).
+- **`LogMaintainer` background daemon** — Runs at startup and every `cleanup_interval_minutes` (default `60` min) to automatically delete logs and stale temp captures (`perla_screen_*`, `perla_tts_*`) older than `retention_days` (default `7` days), enforce `max_total_mb` (default `25` MB), and atomically trim `events.jsonl` and `~/.cache/perla/latency.jsonl`.
+
+```yaml
+logging:
+  enabled: true
+  dir: "~/.perla/logs"
+  level: "INFO"
+  retention_days: 7
+  max_file_mb: 5
+  backup_count: 3
+  max_total_mb: 25
+  cleanup_interval_minutes: 60
+```
+
+```bash
+# Quick log inspection when diagnosing an issue
+tail -n 40 ~/.perla/logs/perla.log
+tail -n 20 ~/.perla/logs/events.jsonl
+perla-doctor
+```
+
+---
+
 ## Configuration (`config.yaml`)
 
 All settings live in `config.yaml` and **hot-reload automatically** while `perla-live` is running.
@@ -317,12 +346,15 @@ All settings live in `config.yaml` and **hot-reload automatically** while `perla
 | Variable | Overrides |
 |---|---|
 | `PERLA_BACKEND` | `gateway.active_backend` |
+| `PERLA_BRAIN_PROVIDER` | `brain.provider` (`auto` / `groq` / `gemini` / `nvidia` / `ollama` / `openai-compat`) |
+| `PERLA_BRAIN_MODEL` | `brain.model` |
 | `PERLA_STT_ENGINE` | `stt.engine` (`hybrid` / `apple` / `whisper`) |
 | `PERLA_STT_MODEL` | `stt.model` |
 | `PERLA_TTS_ENGINE` | `tts.engine` |
 | `PERLA_TTS_VOICE` | `tts.edge_voice` / `tts.voice` |
 | `PERLA_WAKE_PHRASE` | `wake.phrase` |
 | `PERLA_LOG_LEVEL` | `logging.level` |
+| `PERLA_LOG_DIR` | `logging.dir` |
 
 ---
 
@@ -353,11 +385,19 @@ perla/
 │   │   ├── faster_whisper_engine.py  # Windows/Linux Faster-Whisper (CUDA float16 / CPU int8) + Hinglish filter
 │   │   └── whisper_mlx.py            # Apple Silicon MLX Whisper + dual-model cache + hallucination filter
 │   ├── tts/
-│   │   ├── edge_tts_engine.py        # Free Microsoft Edge Neural TTS
+│   │   ├── backchannels.py           # Instant 0 ms cached Roman-Hinglish backchannels + BackchannelTimer
+│   │   ├── edge_tts_engine.py        # Free Microsoft Edge Neural TTS (persistent loop + zero-disk streaming)
 │   │   ├── qwen3_tts.py              # Local Apple Silicon MLX Qwen3-TTS (VoiceDesign / CustomVoice)
 │   │   ├── kokoro_tts.py             # Optional 100% offline Kokoro ONNX TTS
 │   │   ├── macos_fallback.py         # Built-in macOS `say` fallback
 │   │   └── text_cleaner.py           # Strips markdown/code & splits sentences for pipelined TTS
+│   ├── brain/
+│   │   ├── providers.py              # Groq/Gemini/NVIDIA/Ollama/OpenAI-compat registry + ~/.perla/secrets.env
+│   │   ├── streaming_client.py       # Pure-stdlib OpenAI-compatible SSE client with instant barge-in cancel
+│   │   ├── clause_splitter.py        # Incremental token-to-clause splitter for minimum TTFA
+│   │   ├── tools.py                  # Safe local tool registry (memory, todos, timers, weather, files, web)
+│   │   ├── session.py                # Sliding-window sessions (~/.perla/sessions/) + USER.md/persona builder
+│   │   └── engine.py                 # StandaloneBrain with auto-failover cascade & tool-calling loop
 │   ├── actions/
 │   │   ├── commands.py               # Instant zero-LLM OS controls, weather, file finder, media, tiling (~1 ms)
 │   │   ├── routines.py               # Composable voice routines + optional ~/.perla/routines.yaml
@@ -367,12 +407,14 @@ perla/
 │   ├── memory/
 │   │   └── store.py                  # Persistent local Personal Memory (Markdown + SQLite FTS5 + voice router)
 │   ├── gateway/
+│   │   ├── claude_watcher.py         # Native Claude Code session JSONL watcher (~/.claude/projects/**/*.jsonl)
 │   │   └── multi_cli.py              # Minimal AppleScript execution helper
 │   ├── ui/
 │   │   ├── hud.py                    # Two-way IPC bridge to Perla HUD (macOS Swift / Windows Tkinter)
 │   │   └── windows_hud.py            # Lightweight pure-stdlib Tkinter Living Pearl Orb HUD for Windows
 │   └── utils/
 │       ├── context.py                # Fast active-app, browser tab, YouTube/webpage reader, privacy blocklist & rewrite
+│       ├── logging_manager.py        # Async non-blocking write-only logs (~/.perla/logs/) + LogMaintainer cleanup
 │       ├── modes.py                  # Normal / Brief / Study / Focus voice modes + Auto App-Aware Persona
 │       ├── notes_timers.py           # Markdown voice notes + concurrent macOS notification timers
 │       ├── latency.py                # Per-turn JSONL latency profiler

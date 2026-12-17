@@ -1,14 +1,17 @@
-"""Zero-RAM neural TTS using Microsoft Edge TTS (requires internet, decoded via ffmpeg)."""
+"""Zero-RAM, zero-disk streaming neural TTS using Microsoft Edge TTS (decoded in-memory via ffmpeg)."""
 
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
+from typing import Any, Iterator, Optional
 
 import numpy as np
 
@@ -18,10 +21,16 @@ logger = logging.getLogger(__name__)
 
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
 _DEVANAGARI_FALLBACK_VOICE = "hi-IN-SwaraNeural"
+_DEFAULT_SAMPLE_RATE = 24000
 
 
 class EdgeTTSEngine:
-    """Synthesizes natural neural speech using edge-tts with 0 MB local model RAM."""
+    """
+    Synthesizes natural neural speech using edge-tts with 0 MB local model RAM and zero disk I/O.
+
+    Uses a single persistent background asyncio event loop thread (eliminating per-sentence
+    `asyncio.run()` overhead) and pipes MP3 chunks directly into `ffmpeg` stdin -> float32 PCM stdout.
+    """
 
     def __init__(
         self,
@@ -31,15 +40,77 @@ class EdgeTTSEngine:
         self.voice = voice
         self.rate = rate
         self._loaded = False
+        self._loop_lock = threading.Lock()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._loop_thread: Optional[threading.Thread] = None
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        """Lazily start a single persistent background asyncio event-loop thread."""
+        with self._loop_lock:
+            if (
+                self._loop is not None
+                and not self._loop.is_closed()
+                and self._loop_thread is not None
+                and self._loop_thread.is_alive()
+            ):
+                return self._loop
+
+            ready = threading.Event()
+            holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+            def _run_loop() -> None:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                holder["loop"] = loop
+                ready.set()
+                try:
+                    loop.run_forever()
+                finally:
+                    try:
+                        pending = asyncio.all_tasks(loop)
+                        for task in pending:
+                            task.cancel()
+                        if pending:
+                            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                    except Exception:
+                        pass
+                    try:
+                        loop.close()
+                    except Exception:
+                        pass
+
+            thread = threading.Thread(target=_run_loop, name="perla-edge-tts-loop", daemon=True)
+            thread.start()
+            ready.wait(timeout=2.0)
+            self._loop = holder["loop"]
+            self._loop_thread = thread
+            return self._loop
+
+    def close(self) -> None:
+        """Cleanly stop the persistent background asyncio event-loop thread (idempotent)."""
+        with self._loop_lock:
+            loop = self._loop
+            thread = self._loop_thread
+            self._loop = None
+            self._loop_thread = None
+
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except RuntimeError:
+                pass
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
 
     def load(self) -> None:
-        """Verify edge-tts and ffmpeg are available."""
+        """Verify edge-tts and ffmpeg are available and warm the persistent event loop."""
         import edge_tts  # noqa: F401
 
         if not shutil.which("ffmpeg"):
             raise RuntimeError("ffmpeg is required for edge-tts playback")
+        self._ensure_loop()
         self._loaded = True
-        logger.info("Edge TTS ready: voice=%s, rate=%s", self.voice, self.rate)
+        logger.info("Edge TTS ready (zero-disk streaming): voice=%s, rate=%s", self.voice, self.rate)
 
     def resolve_voice_and_text(self, text: str) -> tuple[str, str]:
         """Route Devanagari chunks to hi-IN-SwaraNeural and phonetically normalize Roman Hinglish for en-IN."""
@@ -52,25 +123,21 @@ class EdgeTTSEngine:
                 spoken_text = normalize_hinglish_for_indian_english_tts(spoken_text)
         return voice, spoken_text
 
-    def synthesize(self, text: str) -> tuple[np.ndarray, int]:
-        """Convert text to (float32_samples, sample_rate) at 24kHz mono."""
-        import edge_tts
-
-        target_voice, spoken_text = self.resolve_voice_and_text(text)
-        sample_rate = 24000
+    def _synthesize_via_save_fallback(
+        self,
+        comm: Any,
+        ffmpeg_bin: str,
+        sample_rate: int = _DEFAULT_SAMPLE_RATE,
+    ) -> tuple[np.ndarray, int]:
+        """Fallback decode path when Communicate only provides `save()` (e.g. older mocks/wrappers)."""
+        loop = self._ensure_loop()
         with tempfile.TemporaryDirectory() as tmpdir:
             mp3_path = Path(tmpdir) / "speech.mp3"
-
-            async def _save() -> None:
-                comm = edge_tts.Communicate(spoken_text, voice=target_voice, rate=self.rate)
-                await comm.save(str(mp3_path))
-
-            asyncio.run(_save())
-
-            # Decode mp3 to raw float32 PCM via ffmpeg (fast, zero heavy Python audio libs)
+            fut = asyncio.run_coroutine_threadsafe(comm.save(str(mp3_path)), loop)
+            fut.result(timeout=30.0)
             proc = subprocess.run(
                 [
-                    "ffmpeg",
+                    ffmpeg_bin,
                     "-nostdin",
                     "-v",
                     "error",
@@ -89,6 +156,169 @@ class EdgeTTSEngine:
             )
             samples = np.frombuffer(proc.stdout, dtype=np.float32).copy()
             return samples, sample_rate
+
+    def synthesize_stream(
+        self,
+        text: str,
+        *,
+        chunk_bytes: int = 9600,
+    ) -> Iterator[tuple[np.ndarray, int]]:
+        """
+        Stream decoded float32 PCM chunks at 24kHz mono directly from edge-tts -> ffmpeg pipe.
+
+        Zero temp MP3 files are written to disk; closing the generator aborts ffmpeg immediately.
+        """
+        import edge_tts
+
+        clean_text = (text or "").strip()
+        if not clean_text:
+            return
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            raise RuntimeError("ffmpeg is required for edge-tts playback")
+
+        target_voice, spoken_text = self.resolve_voice_and_text(clean_text)
+        sample_rate = _DEFAULT_SAMPLE_RATE
+        comm = edge_tts.Communicate(spoken_text, voice=target_voice, rate=self.rate)
+        if not hasattr(comm, "stream"):
+            samples, sr = self._synthesize_via_save_fallback(comm, ffmpeg_bin, sample_rate)
+            if samples.size > 0:
+                yield samples, sr
+            return
+
+        # Ensure chunk_bytes is a multiple of 4 (float32 sample width)
+        read_size = max(1024, (int(chunk_bytes) // 4) * 4)
+
+        loop = self._ensure_loop()
+        proc = subprocess.Popen(
+            [
+                ffmpeg_bin,
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-f",
+                "mp3",
+                "-i",
+                "pipe:0",
+                "-f",
+                "f32le",
+                "-ac",
+                "1",
+                "-ar",
+                str(sample_rate),
+                "pipe:1",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        abort_flag = threading.Event()
+        producer_error: list[BaseException] = []
+
+        async def _stream_mp3_to_ffmpeg() -> None:
+            try:
+                assert proc.stdin is not None
+                async for item in comm.stream():
+                    if abort_flag.is_set():
+                        break
+                    if item.get("type") == "audio":
+                        data = item.get("data")
+                        if data:
+                            try:
+                                proc.stdin.write(data)
+                                proc.stdin.flush()
+                            except (BrokenPipeError, OSError, ValueError):
+                                break
+            except asyncio.CancelledError:
+                pass
+            except BaseException as exc:
+                producer_error.append(exc)
+            finally:
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+
+        fut: concurrent.futures.Future = asyncio.run_coroutine_threadsafe(_stream_mp3_to_ffmpeg(), loop)
+
+        yielded_any = False
+        remainder = b""
+        try:
+            assert proc.stdout is not None
+            while True:
+                raw = proc.stdout.read(read_size)
+                if not raw:
+                    break
+                buf = remainder + raw
+                aligned_len = (len(buf) // 4) * 4
+                remainder = buf[aligned_len:]
+                if aligned_len > 0:
+                    samples = np.frombuffer(buf[:aligned_len], dtype=np.float32).copy()
+                    if samples.size > 0:
+                        yielded_any = True
+                        yield samples, sample_rate
+
+            # Wait for producer and ffmpeg exit
+            try:
+                fut.result(timeout=5.0)
+            except Exception as exc:
+                if not yielded_any:
+                    raise RuntimeError(f"Edge TTS stream failed: {exc}") from exc
+
+            stderr_bytes = b""
+            if proc.stderr is not None:
+                try:
+                    stderr_bytes = proc.stderr.read() or b""
+                except OSError:
+                    pass
+            ret = proc.wait(timeout=5.0)
+
+            if producer_error and not yielded_any:
+                raise RuntimeError(f"Edge TTS stream error: {producer_error[0]}") from producer_error[0]
+            if ret != 0 and not yielded_any:
+                err_txt = stderr_bytes.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"ffmpeg decode failed (rc={ret}): {err_txt}")
+        finally:
+            abort_flag.set()
+            if not fut.done():
+                fut.cancel()
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+
+    def synthesize(self, text: str) -> tuple[np.ndarray, int]:
+        """Convert text to (float32_samples, sample_rate) at 24kHz mono with zero disk files."""
+        chunks: list[np.ndarray] = []
+        sample_rate = _DEFAULT_SAMPLE_RATE
+        for samples, sr in self.synthesize_stream(text):
+            sample_rate = sr
+            if samples.size > 0:
+                chunks.append(samples)
+        if not chunks:
+            return np.zeros(0, dtype=np.float32), sample_rate
+        if len(chunks) == 1:
+            return chunks[0], sample_rate
+        return np.concatenate(chunks), sample_rate
 
     @property
     def is_loaded(self) -> bool:

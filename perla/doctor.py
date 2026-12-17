@@ -23,6 +23,7 @@ from perla.stt.faster_whisper_engine import (
     select_device_and_compute_type,
 )
 from perla.utils.latency import LatencyProfiler
+from perla.utils.logging_manager import get_log_health
 from perla.utils.notes_timers import NotesAndTimersManager
 from perla.utils.screen import capture_screen
 
@@ -60,6 +61,35 @@ def _check_tasks_and_routines(cfg: PerlaConfig) -> dict[str, Any]:
             f"{len(routines)} routines [{custom_cnt} custom], weather={cfg.weather.default_city})"
         ),
         "fix": "",
+    }
+
+
+def _check_logging_and_cleanup(cfg: PerlaConfig) -> dict[str, Any]:
+    if not cfg.logging.enabled:
+        return {
+            "name": "Logging & Auto-Cleanup",
+            "ok": True,
+            "detail": "Disabled in config (logging.enabled=false)",
+            "fix": "",
+        }
+    log_dir = Path(cfg.logging.dir).expanduser()
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        writable = log_dir.is_dir()
+    except OSError:
+        writable = False
+
+    health = get_log_health(log_dir=log_dir)
+    detail = (
+        f"Ready (async write-only: {log_dir}, {health['file_count']} file(s), {health['total_mb']} MB | "
+        f"retention={cfg.logging.retention_days}d, max={cfg.logging.max_total_mb}MB, "
+        f"every={cfg.logging.cleanup_interval_minutes}m)"
+    )
+    return {
+        "name": "Logging & Auto-Cleanup",
+        "ok": writable,
+        "detail": detail if writable else f"Cannot write log directory: {log_dir}",
+        "fix": "" if writable else f"Check directory permissions for {log_dir}",
     }
 
 
@@ -242,9 +272,10 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
             }
         )
 
-        # 10. Personal Memory
+        # 10. Personal Memory, Tasks/Routines & Logging Auto-Cleanup
         checks.append(_check_personal_memory(cfg))
         checks.append(_check_tasks_and_routines(cfg))
+        checks.append(_check_logging_and_cleanup(cfg))
 
         profiler = LatencyProfiler()
         latency = profiler.summarize(limit=20)
@@ -443,9 +474,10 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
         }
     )
 
-    # 9. Personal Memory & Everyday Tasks/Routines
+    # 9. Personal Memory, Everyday Tasks/Routines & Logging Auto-Cleanup
     checks.append(_check_personal_memory(cfg))
     checks.append(_check_tasks_and_routines(cfg))
+    checks.append(_check_logging_and_cleanup(cfg))
 
     profiler = LatencyProfiler()
     latency = profiler.summarize(limit=20)

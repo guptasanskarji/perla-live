@@ -136,7 +136,33 @@ class CuesConfig:
 
 @dataclass
 class LoggingConfig:
-    level: str = "WARNING"
+    enabled: bool = True
+    dir: str = "~/.perla/logs"
+    level: str = "INFO"
+    retention_days: int = 7
+    max_file_mb: float = 5.0
+    backup_count: int = 3
+    max_total_mb: float = 25.0
+    cleanup_interval_minutes: int = 60
+    max_events_lines: int = 2000
+
+
+@dataclass
+class BrainConfig:
+    provider: str = "auto"
+    fallback_order: list[str] = field(default_factory=lambda: ["groq", "gemini", "nvidia", "ollama"])
+    model: Optional[str] = None
+    base_url: Optional[str] = None
+    api_key_env: str = "OPENAI_API_KEY"
+    temperature: float = 0.6
+    max_tokens: int = 512
+    timeout_seconds: float = 30.0
+    max_history_turns: int = 12
+    max_tool_rounds: int = 3
+    backchannels_enabled: bool = True
+    backchannel_delay_ms: int = 750
+    secrets_file: str = "~/.perla/secrets.env"
+    sessions_dir: str = "~/.perla/sessions"
 
 
 @dataclass
@@ -165,6 +191,7 @@ class PerlaConfig:
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     weather: WeatherConfig = field(default_factory=WeatherConfig)
+    brain: BrainConfig = field(default_factory=BrainConfig)
 
 
 def _build_section(cls: type[T], raw: Any) -> T:
@@ -191,6 +218,12 @@ def _apply_env_overrides(cfg: PerlaConfig) -> PerlaConfig:
         cfg.wake.phrase = val
     if val := os.environ.get("PERLA_LOG_LEVEL"):
         cfg.logging.level = val
+    if val := os.environ.get("PERLA_LOG_DIR"):
+        cfg.logging.dir = val
+    if val := os.environ.get("PERLA_BRAIN_PROVIDER"):
+        cfg.brain.provider = val
+    if val := os.environ.get("PERLA_BRAIN_MODEL"):
+        cfg.brain.model = val
     return cfg
 
 
@@ -220,5 +253,6 @@ def load_config(path: Optional[str | Path] = None) -> PerlaConfig:
         logging=_build_section(LoggingConfig, raw_data.get("logging")),
         memory=_build_section(MemoryConfig, raw_data.get("memory")),
         weather=_build_section(WeatherConfig, raw_data.get("weather")),
+        brain=_build_section(BrainConfig, raw_data.get("brain")),
     )
     return _apply_env_overrides(cfg)

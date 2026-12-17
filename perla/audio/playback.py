@@ -1,4 +1,4 @@
-"""Interruptible audio playback: native macOS `afplay` on Darwin, `sounddevice` on Windows/Linux."""
+"""Interruptible audio playback: zero-disk sounddevice streaming + afplay/sounddevice fallback."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import threading
 import time
 import wave
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Iterable, Optional
 
 import numpy as np
 
@@ -42,7 +42,13 @@ def _write_wav(path: str, samples: np.ndarray, sample_rate: int) -> None:
 
 
 class AudioPlayback:
-    """Non-blocking, immediately interruptible WAV playback (`afplay` on macOS, `sounddevice` elsewhere)."""
+    """
+    Non-blocking and zero-disk streaming audio playback with instant (<5ms) barge-in stop.
+
+    - `play_pcm_stream()` / `play_pcm()` stream float32 PCM directly via `sounddevice.OutputStream`
+      (zero temp WAV files on disk) with automatic fallback to `play_async()` (`afplay`) if needed.
+    - `play_async()` / `play()` / `play_file()` preserve native `afplay` on macOS and `sounddevice` on Windows/Linux.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -50,6 +56,9 @@ class AudioPlayback:
         self._temp_file: Optional[str] = None
         self._sd_playing: bool = False
         self._sd_end_time: float = 0.0
+        self._out_stream: Any = None
+        self._stream_playing: bool = False
+        self._stream_stop_event = threading.Event()
 
     def _cleanup_temp_locked(self) -> None:
         if self._temp_file:
@@ -61,6 +70,10 @@ class AudioPlayback:
 
     @property
     def is_playing(self) -> bool:
+        with self._lock:
+            if self._stream_playing:
+                return True
+
         if sys.platform == "darwin":
             with self._lock:
                 if self._proc is None:
@@ -91,6 +104,186 @@ class AudioPlayback:
                 self._sd_playing = False
                 return False
             return True
+
+    def play_pcm_stream(
+        self,
+        chunk_iter: Iterable[np.ndarray | tuple[np.ndarray, int]],
+        sample_rate: int = 24000,
+        *,
+        on_level: Optional[Callable[[float], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> bool:
+        """
+        Stream PCM chunks directly to `sounddevice.OutputStream` with zero disk files.
+
+        Returns True if playback finished uninterrupted, False if interrupted by `stop()` or `cancel_event`.
+        Falls back gracefully to `play_async` if `sounddevice.OutputStream` is unavailable.
+        """
+        self.stop()
+        sr = max(1, int(sample_rate))
+        self._stream_stop_event.clear()
+
+        def _aborted() -> bool:
+            return self._stream_stop_event.is_set() or (
+                cancel_event is not None and cancel_event.is_set()
+            )
+
+        if _aborted():
+            return False
+
+        try:
+            import sounddevice as sd
+
+            output_stream_cls = getattr(sd, "OutputStream", None)
+            if output_stream_cls is None:
+                raise RuntimeError("sounddevice.OutputStream unavailable")
+        except Exception:
+            output_stream_cls = None
+
+        if output_stream_cls is None:
+            return self._fallback_play_chunks(
+                chunk_iter, sr, on_level=on_level, cancel_event=cancel_event
+            )
+
+        # Write in ~40ms sub-blocks so stop()/barge-in responds in <5ms while driving orb RMS smoothly
+        sub_block = max(256, int(sr * 0.04))
+        stream = None
+        fallback_chunks: list[np.ndarray] = []
+        used_stream = False
+
+        try:
+            stream = output_stream_cls(samplerate=sr, channels=1, dtype="float32")
+            stream.start()
+            used_stream = True
+            with self._lock:
+                self._out_stream = stream
+                self._stream_playing = True
+
+            for item in chunk_iter:
+                if _aborted():
+                    return False
+                if isinstance(item, tuple):
+                    raw_samples = item[0]
+                else:
+                    raw_samples = item
+                f32 = _to_float32(raw_samples).reshape(-1)
+                if f32.size == 0:
+                    continue
+
+                for start in range(0, f32.size, sub_block):
+                    if _aborted():
+                        return False
+                    seg = f32[start : start + sub_block]
+                    if on_level is not None and seg.size > 0:
+                        rms = float(np.sqrt(np.mean(seg**2)))
+                        on_level(rms)
+                    stream.write(seg.reshape(-1, 1))
+
+            return not _aborted()
+        except Exception as exc:
+            if _aborted():
+                return False
+            if not used_stream:
+                logger.debug("OutputStream unavailable (%s), falling back to play_async", exc)
+                # Collect any remaining chunks for fallback playback
+                for item in chunk_iter:
+                    if _aborted():
+                        return False
+                    raw_samples = item[0] if isinstance(item, tuple) else item
+                    arr = _to_float32(raw_samples).reshape(-1)
+                    if arr.size > 0:
+                        fallback_chunks.append(arr)
+                if fallback_chunks:
+                    return self._fallback_play_chunks(
+                        fallback_chunks, sr, on_level=on_level, cancel_event=cancel_event
+                    )
+                return True
+            logger.warning("Streaming PCM playback error: %s", exc)
+            return False
+        finally:
+            if on_level is not None:
+                try:
+                    on_level(0.0)
+                except Exception:
+                    pass
+            with self._lock:
+                if self._out_stream is stream:
+                    self._out_stream = None
+                self._stream_playing = False
+            if stream is not None:
+                try:
+                    if _aborted():
+                        stream.abort()
+                    else:
+                        stream.stop()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+    def _fallback_play_chunks(
+        self,
+        chunk_iter: Iterable[np.ndarray | tuple[np.ndarray, int]],
+        sample_rate: int,
+        *,
+        on_level: Optional[Callable[[float], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> bool:
+        parts: list[np.ndarray] = []
+        sr = sample_rate
+        for item in chunk_iter:
+            if self._stream_stop_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                return False
+            if isinstance(item, tuple):
+                raw_samples, sr = item[0], int(item[1])
+            else:
+                raw_samples = item
+            arr = _to_float32(raw_samples).reshape(-1)
+            if arr.size > 0:
+                parts.append(arr)
+        if not parts:
+            return True
+        combined = parts[0] if len(parts) == 1 else np.concatenate(parts)
+        self.play_async(combined, sr)
+        win = max(1, int(sr * 0.05))
+        t_start = time.monotonic()
+        while self.is_playing:
+            if self._stream_stop_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                self.stop()
+                if on_level is not None:
+                    on_level(0.0)
+                return False
+            if on_level is not None and combined.size > 0:
+                idx = int((time.monotonic() - t_start) * sr)
+                if 0 <= idx < combined.size:
+                    seg = combined[idx : min(idx + win, combined.size)]
+                    if seg.size > 0:
+                        on_level(float(np.sqrt(np.mean(seg**2))))
+            time.sleep(0.025)
+        if on_level is not None:
+            on_level(0.0)
+        return not (self._stream_stop_event.is_set() or (cancel_event is not None and cancel_event.is_set()))
+
+    def play_pcm(
+        self,
+        samples: np.ndarray,
+        sample_rate: int = 24000,
+        *,
+        on_level: Optional[Callable[[float], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> bool:
+        """Play an in-memory PCM array directly via `play_pcm_stream` (zero temp WAV files)."""
+        arr = np.asarray(samples)
+        if arr.size == 0:
+            return True
+        return self.play_pcm_stream(
+            [(arr, sample_rate)],
+            sample_rate=sample_rate,
+            on_level=on_level,
+            cancel_event=cancel_event,
+        )
 
     def play_async(self, samples: np.ndarray, sample_rate: int) -> None:
         """Start audio playback asynchronously without blocking."""
@@ -199,6 +392,23 @@ class AudioPlayback:
 
     def stop(self) -> None:
         """Immediately halt active playback (~2 ms) and clean up any temporary WAV file."""
+        self._stream_stop_event.set()
+        out_stream = None
+        with self._lock:
+            out_stream = self._out_stream
+            self._out_stream = None
+            self._stream_playing = False
+
+        if out_stream is not None:
+            try:
+                out_stream.abort()
+            except Exception:
+                pass
+            try:
+                out_stream.close()
+            except Exception:
+                pass
+
         if sys.platform == "darwin":
             with self._lock:
                 proc = self._proc

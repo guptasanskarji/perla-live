@@ -1,0 +1,359 @@
+"""Standalone Streaming Brain engine with provider auto-failover, tool calling, and clause streaming."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
+
+from perla.brain.clause_splitter import ClauseSplitter
+from perla.brain.providers import (
+    ResolvedProvider,
+    resolve_provider_chain,
+)
+from perla.brain.session import BrainSession, build_system_prompt
+from perla.brain.streaming_client import (
+    AuthError,
+    BrainClientError,
+    OpenAICompatStreamingClient,
+    ProviderUnavailableError,
+    RateLimitError,
+)
+from perla.brain.tools import BrainToolRegistry
+from perla.config import BrainConfig
+from perla.memory.store import PersonalMemoryManager
+from perla.utils.logging_manager import log_event, redact_secrets
+from perla.utils.notes_timers import NotesAndTimersManager
+
+logger = logging.getLogger(__name__)
+
+NO_PROVIDER_MESSAGE = (
+    "Koi standalone AI provider ready nahi hai. "
+    "~/.perla/secrets.env mein free Groq ya Gemini API key set karo, ya Ollama start karo."
+)
+
+
+@dataclass
+class BrainTurnResult:
+    text: str = ""
+    provider: str = ""
+    model: str = ""
+    clauses: list[str] = field(default_factory=list)
+    tool_calls_used: list[str] = field(default_factory=list)
+    ttft_ms: Optional[float] = None
+    total_ms: float = 0.0
+    cancelled: bool = False
+    error: str = ""
+
+
+class StandaloneBrain:
+    """
+    Perla's built-in streaming LLM brain (no external CLI PTY required).
+
+    Orchestrates:
+    - Provider `auto` failover cascade (`groq` -> `gemini` -> `nvidia` -> `ollama`)
+    - Pure-stdlib SSE streaming directly into `ClauseSplitter` for minimum TTFA
+    - Safe local tool-calling loop (up to `max_tool_rounds`, default 3)
+    - Instant barge-in cancellation via `cancel_event`
+    - Sliding-window session persistence + `USER.md` + FTS5 personal memory injection
+    """
+
+    def __init__(
+        self,
+        config: Optional[BrainConfig] = None,
+        *,
+        client: Optional[OpenAICompatStreamingClient] = None,
+        tools: Optional[BrainToolRegistry] = None,
+        session: Optional[BrainSession] = None,
+        memory: Optional[PersonalMemoryManager] = None,
+        notes_timers: Optional[NotesAndTimersManager] = None,
+        default_city: str = "New Delhi",
+        memory_enabled: bool = True,
+        max_memory_items: int = 3,
+        max_memory_chars: int = 320,
+        environ: Optional[dict[str, str]] = None,
+        ollama_probe: Optional[Callable[[str], bool]] = None,
+    ) -> None:
+        self.config = config or BrainConfig()
+        self.memory = memory or PersonalMemoryManager()
+        self.notes_timers = notes_timers or NotesAndTimersManager()
+        self.client = client or OpenAICompatStreamingClient()
+        self.tools = tools or BrainToolRegistry(
+            memory=self.memory,
+            notes_timers=self.notes_timers,
+            default_city=default_city,
+        )
+        self.session = session or BrainSession(
+            sessions_dir=self.config.sessions_dir,
+            max_history_turns=self.config.max_history_turns,
+        )
+        self.memory_enabled = memory_enabled
+        self.max_memory_items = max_memory_items
+        self.max_memory_chars = max_memory_chars
+        self._environ = environ
+        self._ollama_probe = ollama_probe
+
+    def get_provider_chain(self, provider_override: Optional[str] = None) -> list[ResolvedProvider]:
+        return resolve_provider_chain(
+            self.config,
+            requested=provider_override,
+            secrets_path=self.config.secrets_file,
+            environ=self._environ,
+            ollama_probe=self._ollama_probe,
+        )
+
+    def _emit_fallback(
+        self,
+        message: str,
+        *,
+        on_token: Optional[Callable[[str], None]],
+        on_clause: Optional[Callable[[str], None]],
+        on_done: Optional[Callable[[BrainTurnResult], None]],
+        error: str,
+        start_ts: float,
+    ) -> BrainTurnResult:
+        if on_token is not None:
+            on_token(message)
+        if on_clause is not None:
+            on_clause(message)
+        res = BrainTurnResult(
+            text=message,
+            clauses=[message],
+            total_ms=round((time.monotonic() - start_ts) * 1000.0, 1),
+            error=redact_secrets(error),
+        )
+        if on_done is not None:
+            on_done(res)
+        return res
+
+    def respond(
+        self,
+        user_text: str,
+        *,
+        on_token: Optional[Callable[[str], None]] = None,
+        on_clause: Optional[Callable[[str], None]] = None,
+        on_done: Optional[Callable[[BrainTurnResult], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        mode_prefix: str = "",
+        app_name: str = "",
+        auto_persona: bool = True,
+        provider_override: Optional[str] = None,
+    ) -> BrainTurnResult:
+        """Stream a complete turn (with optional local tool calls and auto-failover)."""
+        t0 = time.monotonic()
+        clean_user = (user_text or "").strip()
+        if not clean_user:
+            empty = BrainTurnResult(total_ms=0.0)
+            if on_done is not None:
+                on_done(empty)
+            return empty
+
+        chain = self.get_provider_chain(provider_override=provider_override)
+        if not chain:
+            log_event(
+                "brain_no_provider",
+                level="WARNING",
+                requested=provider_override or self.config.provider,
+            )
+            return self._emit_fallback(
+                NO_PROVIDER_MESSAGE,
+                on_token=on_token,
+                on_clause=on_clause,
+                on_done=on_done,
+                error="no_provider_configured",
+                start_ts=t0,
+            )
+
+        system_prompt = build_system_prompt(
+            user_query=clean_user,
+            memory=self.memory,
+            memory_enabled=self.memory_enabled,
+            mode_prefix=mode_prefix,
+            app_name=app_name,
+            auto_persona=auto_persona,
+            max_memory_items=self.max_memory_items,
+            max_memory_chars=self.max_memory_chars,
+        )
+        tool_schemas = self.tools.schemas()
+        max_rounds = max(1, int(self.config.max_tool_rounds))
+
+        errors: list[str] = []
+        for idx, provider in enumerate(chain):
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled_res = BrainTurnResult(
+                    provider=provider.name,
+                    model=provider.model,
+                    cancelled=True,
+                    total_ms=round((time.monotonic() - t0) * 1000.0, 1),
+                )
+                if on_done is not None:
+                    on_done(cancelled_res)
+                return cancelled_res
+
+            messages = self.session.build_messages(system_prompt, clean_user)
+            emitted_clauses: list[str] = []
+            tools_used: list[str] = []
+            final_text_parts: list[str] = []
+            first_ttft: Optional[float] = None
+
+            try:
+                for _round in range(max_rounds):
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+
+                    splitter = ClauseSplitter()
+
+                    def _handle_token(tok: str, _splitter: ClauseSplitter = splitter) -> None:
+                        if cancel_event is not None and cancel_event.is_set():
+                            return
+                        if on_token is not None:
+                            on_token(tok)
+                        for clause in _splitter.feed(tok):
+                            emitted_clauses.append(clause)
+                            if on_clause is not None:
+                                on_clause(clause)
+
+                    stream_res = self.client.stream_chat(
+                        provider,
+                        messages,
+                        tools=tool_schemas,
+                        temperature=self.config.temperature,
+                        max_tokens=self.config.max_tokens,
+                        timeout=self.config.timeout_seconds,
+                        on_token=_handle_token,
+                        cancel_event=cancel_event,
+                    )
+
+                    if first_ttft is None and stream_res.ttft_ms is not None:
+                        first_ttft = stream_res.ttft_ms
+
+                    if stream_res.cancelled:
+                        cancelled_res = BrainTurnResult(
+                            text="".join(final_text_parts) + stream_res.content,
+                            provider=provider.name,
+                            model=provider.model,
+                            clauses=emitted_clauses,
+                            tool_calls_used=tools_used,
+                            ttft_ms=first_ttft,
+                            total_ms=round((time.monotonic() - t0) * 1000.0, 1),
+                            cancelled=True,
+                        )
+                        if on_done is not None:
+                            on_done(cancelled_res)
+                        return cancelled_res
+
+                    if stream_res.content:
+                        final_text_parts.append(stream_res.content)
+
+                    # Flush any remaining text from this round before tool execution or completion
+                    for clause in splitter.flush():
+                        emitted_clauses.append(clause)
+                        if on_clause is not None:
+                            on_clause(clause)
+
+                    if stream_res.tool_calls:
+                        assistant_msg: dict[str, Any] = {
+                            "role": "assistant",
+                            "content": stream_res.content or "",
+                            "tool_calls": stream_res.tool_calls,
+                        }
+                        messages.append(assistant_msg)
+                        for tc in stream_res.tool_calls:
+                            if cancel_event is not None and cancel_event.is_set():
+                                break
+                            fn = tc.get("function") or {}
+                            tool_name = str(fn.get("name") or "")
+                            tool_args = fn.get("arguments") or "{}"
+                            tools_used.append(tool_name)
+                            tool_output = self.tools.execute(tool_name, tool_args)
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": str(tc.get("id") or "call_1"),
+                                    "name": tool_name,
+                                    "content": tool_output,
+                                }
+                            )
+                        continue
+
+                    # Final assistant reply complete
+                    break
+
+                full_text = "".join(final_text_parts).strip()
+                cancelled_now = bool(cancel_event is not None and cancel_event.is_set())
+                if full_text and not cancelled_now:
+                    self.session.append_turn(clean_user, full_text)
+
+                result = BrainTurnResult(
+                    text=full_text,
+                    provider=provider.name,
+                    model=provider.model,
+                    clauses=emitted_clauses,
+                    tool_calls_used=tools_used,
+                    ttft_ms=first_ttft,
+                    total_ms=round((time.monotonic() - t0) * 1000.0, 1),
+                    cancelled=cancelled_now,
+                )
+                log_event(
+                    "brain_turn",
+                    provider=provider.name,
+                    model=provider.model,
+                    ttft_ms=first_ttft,
+                    total_ms=result.total_ms,
+                    clauses=len(emitted_clauses),
+                    tools=tools_used or None,
+                    cancelled=cancelled_now,
+                )
+                if on_done is not None:
+                    on_done(result)
+                return result
+
+            except (RateLimitError, ProviderUnavailableError, AuthError, BrainClientError) as exc:
+                err_msg = redact_secrets(str(exc))
+                errors.append(f"{provider.name}: {err_msg}")
+                has_next = (idx + 1) < len(chain)
+                logger.warning(
+                    "Brain provider %s failed (%s)%s",
+                    provider.name,
+                    err_msg,
+                    " — failing over to next provider" if has_next else "",
+                )
+                log_event(
+                    "brain_failover" if has_next else "brain_error",
+                    level="WARNING" if has_next else "ERROR",
+                    provider=provider.name,
+                    model=provider.model,
+                    status_code=exc.status_code,
+                    error=err_msg,
+                )
+                # Do not retry/failover if we already spoke part of the reply to the user
+                if emitted_clauses:
+                    partial = BrainTurnResult(
+                        text="".join(final_text_parts).strip(),
+                        provider=provider.name,
+                        model=provider.model,
+                        clauses=emitted_clauses,
+                        tool_calls_used=tools_used,
+                        ttft_ms=first_ttft,
+                        total_ms=round((time.monotonic() - t0) * 1000.0, 1),
+                        error=err_msg,
+                    )
+                    if on_done is not None:
+                        on_done(partial)
+                    return partial
+                continue
+
+        fallback_msg = (
+            "Abhi AI provider se connect nahi ho paya. "
+            "Internet ya API key check karo, ya local Ollama chalao."
+        )
+        return self._emit_fallback(
+            fallback_msg,
+            on_token=on_token,
+            on_clause=on_clause,
+            on_done=on_done,
+            error="; ".join(errors),
+            start_ts=t0,
+        )

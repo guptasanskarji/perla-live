@@ -176,5 +176,34 @@ memory:
   max_context_items: 3
   max_context_chars: 320
 
+brain:
+  # Standalone streaming brain engine (`perla-live --backend auto|groq|gemini|nvidia|ollama|openai-compat`)
+  # Keys are loaded from env vars (GROQ_API_KEY, GEMINI_API_KEY, NVIDIA_API_KEY, OPENAI_API_KEY)
+  # or ~/.perla/secrets.env (NEVER store API keys in config.yaml!)
+  provider: "auto"
+  fallback_order:
+    - "groq"
+    - "gemini"
+    - "nvidia"
+    - "ollama"
+  model: null
+  temperature: 0.6
+  max_tokens: 512
+  timeout_seconds: 30.0
+  max_history_turns: 12
+  max_tool_rounds: 3
+  backchannels_enabled: true
+  backchannel_delay_ms: 750
+  secrets_file: "~/.perla/secrets.env"
+  sessions_dir: "~/.perla/sessions"
+
 logging:
-  level: "WARNING"
+  # Rotating diagnostic logs (~/.perla/logs/perla.log + events.jsonl) with automatic background cleanup
+  enabled: true
+  dir: "~/.perla/logs"
+  level: "INFO"
+  retention_days: 7
+  max_file_mb: 5
+  backup_count: 3
+  max_total_mb: 25
+  cleanup_interval_minutes: 60
