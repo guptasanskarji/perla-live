@@ -63,6 +63,8 @@ from perla.config import PerlaConfig, load_config
 from perla.gateway.claude_watcher import ClaudeTranscriptWatcher
 from perla.gateway.multi_cli import MultiCLIGateway
 from perla.memory import PersonalMemoryManager
+from perla.proactive import SPEAK as PROACTIVE_SPEAK
+from perla.proactive import ProactiveNotification, ProactiveScheduler, is_dnd_active
 from perla.stt.apple_speech import AppleSpeechSTTEngine
 from perla.stt.endpointing import compute_adaptive_silence_timeout
 from perla.stt.whisper_mlx import WhisperMLXEngine
@@ -494,6 +496,18 @@ class PerlaLivePTY:
             else None
         )
         self.vision: VisionClient = VisionClient(config=config.brain)
+        self.proactive: ProactiveScheduler = ProactiveScheduler(
+            enabled=config.proactive.enabled,
+            morning_briefing=config.proactive.morning_briefing,
+            morning_start_hour=config.proactive.morning_start_hour,
+            pre_meeting_minutes=config.proactive.pre_meeting_minutes,
+            break_interval_minutes=config.proactive.break_interval_minutes,
+            tick_seconds=config.proactive.tick_seconds,
+            default_city=config.weather.default_city,
+            notes_timers=self.notes_timers,
+            on_notify=self._on_proactive_notification,
+            gate_context_fn=self._get_proactive_gate_context,
+        )
 
         self._master_fd: Optional[int] = None
         self._win_pty: Any = None
@@ -1090,6 +1104,8 @@ class PerlaLivePTY:
     def _dispatch_user_query(self, text: str, stt_ms: Optional[float] = None) -> None:
         """Route user speech: instant local commands (~1ms) -> screen -> fast context -> live LLM PTY."""
         try:
+            if self.proactive.is_running:
+                self.proactive.record_user_activity()
             t0 = time.monotonic()
             cmd_res = self.commands.handle(text)
             if cmd_res.matched:
@@ -1647,6 +1663,21 @@ class PerlaLivePTY:
                     pass
             time.sleep(0.25)
 
+    def _get_proactive_gate_context(self) -> dict[str, Any]:
+        return {
+            "is_muted": self._muted_event.is_set(),
+            "mode": self.modes.name,
+            "dnd_active": is_dnd_active(),
+            "active_app": get_frontmost_app(),
+            "active_title": "",
+            "mic_busy": self._speaking_event.is_set() or self._stream_turn_active.is_set(),
+        }
+
+    def _on_proactive_notification(self, note: ProactiveNotification) -> None:
+        self._hud("action", note.title, note.message)
+        if note.delivery == PROACTIVE_SPEAK and not self._muted_event.is_set():
+            self._speak_queue.put(note.message)
+
     def _handle_quick_command(self, text: str) -> bool:
         """Handle instant local sleep/volume/mode commands without cluttering agy."""
         if is_diagnostics_request(text):
@@ -1670,6 +1701,13 @@ class PerlaLivePTY:
             return True
         if target_mode is not None:
             self.set_voice_mode(target_mode, announce=True)
+            return True
+
+        pro_res = self.proactive.handle_voice_command(text)
+        if pro_res.matched:
+            self._hud("action", pro_res.title or "Perla · Proactive", pro_res.message)
+            if pro_res.speak and pro_res.message and not self._muted_event.is_set():
+                self._speak_queue.put(pro_res.message)
             return True
 
         nt_res = self.notes_timers.handle(text)
@@ -2377,6 +2415,9 @@ class PerlaLivePTY:
             if restored_timers > 0:
                 logger.info("Restored %d pending alarm(s)/timer(s) from disk", restored_timers)
 
+            if self.config.proactive.enabled:
+                self.proactive.start()
+
             self.capture.start()
 
             threads = [
@@ -2396,6 +2437,7 @@ class PerlaLivePTY:
         self._stop_event.set()
         self._brain_cancel_event.set()
         self._cancel_backchannel()
+        self.proactive.stop()
         if self.brain is not None and hasattr(self.brain, "close"):
             try:
                 self.brain.close()

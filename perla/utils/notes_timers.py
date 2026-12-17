@@ -849,6 +849,12 @@ class NotesAndTimersManager:
             self._ensure_todos_loaded_locked()
             return sum(1 for td in self._todos if not td.done)
 
+    def get_pending_todos(self, limit: int = 5) -> list[str]:
+        """Return text of pending todo items (oldest-first, up to `limit`)."""
+        with self._lock:
+            self._ensure_todos_loaded_locked()
+            return [td.text for td in self._todos if not td.done][: max(0, int(limit))]
+
     def add_todo(self, text: str) -> NoteTimerResult:
         clean = re.sub(r"\s+", " ", (text or "")).strip(" .,!?")
         if not clean:
@@ -1087,6 +1093,28 @@ class NotesAndTimersManager:
     def active_timer_count(self) -> int:
         with self._lock:
             return len(self._timers)
+
+    def get_upcoming_timers(self, within_seconds: Optional[float] = None) -> list[dict[str, Any]]:
+        """Return active timers/alarms sorted by soonest firing time."""
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        with self._lock:
+            entries = sorted(self._timers.values(), key=lambda t: t.fire_at)
+            out: list[dict[str, Any]] = []
+            for entry in entries:
+                rem = max(0.0, entry.fire_at - now_mono)
+                if within_seconds is not None and rem > within_seconds:
+                    continue
+                fire_epoch = getattr(entry, "fire_at_epoch", 0.0) or (now_wall + rem)
+                out.append(
+                    {
+                        "id": f"timer:{entry.timer_id}:{int(fire_epoch)}",
+                        "label": entry.label or "Reminder",
+                        "remaining_seconds": rem,
+                        "fire_epoch": fire_epoch,
+                    }
+                )
+            return out
 
     # ------------------------------------------------------------------
     # Unified Voice Command Router

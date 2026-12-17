@@ -1,0 +1,31 @@
+"""Respectful Proactive Companion for Perla (call/DND gates, briefings, nudges, follow-ups)."""
+
+from perla.proactive.gates import (
+    SILENT_PILL,
+    SPEAK,
+    SUPPRESS,
+    DeliveryMode,
+    evaluate_proactive_gate,
+    is_dnd_active,
+    is_in_active_call,
+)
+from perla.proactive.scheduler import (
+    DEFAULT_PROACTIVE_STATE_PATH,
+    ProactiveNotification,
+    ProactiveScheduler,
+    ProactiveVoiceResult,
+)
+
+__all__ = [
+    "DEFAULT_PROACTIVE_STATE_PATH",
+    "DeliveryMode",
+    "ProactiveNotification",
+    "ProactiveScheduler",
+    "ProactiveVoiceResult",
+    "SILENT_PILL",
+    "SPEAK",
+    "SUPPRESS",
+    "evaluate_proactive_gate",
+    "is_dnd_active",
+    "is_in_active_call",
+]

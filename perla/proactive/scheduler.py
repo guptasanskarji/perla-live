@@ -1,0 +1,603 @@
+"""Lightweight background proactive companion scheduler for Perla.
+
+Features (all strictly gated by call/DND/focus/mute respect rules):
+1. 30-Second Morning Briefing (once/day after configured hour or on voice command)
+2. 5-Minute Pre-Meeting / Upcoming Reminder Nudge (Google Calendar + local alarms)
+3. Deep-Work Break Coach (gentle break nudge after configured active work interval)
+4. Follow-Up Memory (persistent `"shaam ko yaad dilana ..."` / `"follow up later ..."`)
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import threading
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from perla.actions.calendar_sync import CalendarEvent, fetch_upcoming_google_calendar_events
+from perla.actions.commands import fetch_weather
+from perla.proactive.gates import (
+    SPEAK,
+    SUPPRESS,
+    DeliveryMode,
+    evaluate_proactive_gate,
+    is_dnd_active,
+)
+from perla.utils.context import get_frontmost_app
+from perla.utils.logging_manager import log_event
+from perla.utils.notes_timers import NotesAndTimersManager
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_PROACTIVE_STATE_PATH = Path.home() / ".perla" / "proactive_state.json"
+
+_MORNING_BRIEFING_RE = re.compile(
+    r"^(?:please\s+|perla\s+)?"
+    r"(?:"
+    r"(?:good\s+)?morning\s+briefing(?:\s+(?:batao|do|de\s+do|sunao))?"
+    r"|aaj\s+ka\s+(?:plan|briefing)\s+(?:batao|bata\s+do|kya\s+hai|sunao)"
+    r"|(?:daily|today'?s?)\s+briefing(?:\s+batao)?"
+    r"|brief\s+me\s+(?:on\s+)?(?:today|my\s+day)"
+    r")$",
+    re.IGNORECASE,
+)
+
+# Vague period follow-ups WITHOUT explicit clock digit/duration (exact clock times stay with NotesAndTimersManager)
+_FOLLOWUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "evening",
+        re.compile(
+            r"^(?:please\s+|perla\s+)?(?:aaj\s+)?sha+m\s+ko\s+yaad\s+dila(?:na|do|dena)?\s*(?:ki\s+|that\s+)?[:,-]?\s*(?P<task>.+)$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "night",
+        re.compile(
+            r"^(?:please\s+|perla\s+)?(?:aaj\s+)?ra+t\s+(?:ko|mein|me)\s+yaad\s+dila(?:na|do|dena)?\s*(?:ki\s+|that\s+)?[:,-]?\s*(?P<task>.+)$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "morning",
+        re.compile(
+            r"^(?:please\s+|perla\s+)?(?:kal\s+)?subah\s+(?:ko\s+)?yaad\s+dila(?:na|do|dena)?\s*(?:ki\s+|that\s+)?[:,-]?\s*(?P<task>.+)$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "later",
+        re.compile(
+            r"^(?:please\s+|perla\s+)?(?:follow\s+up\s+later(?:\s+(?:on|about|to))?|baad\s+me(?:in)?\s+yaad\s+dila(?:na|do|dena)?(?:\s+ki)?)\s*[:,-]?\s*(?P<task>.+)$",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_EXPLICIT_TIME_HINT_RE = re.compile(
+    r"\b(?:\d{1,2}\s*(?::\d{2}|a\.?m\.?|p\.?m\.?|baje)|\d+\s*(?:sec|min|hour|hr|ghant))\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class ProactiveNotification:
+    """Single proactive message dispatched through the respect gate."""
+
+    kind: str  # "morning_briefing" | "pre_meeting" | "break_coach" | "follow_up"
+    title: str
+    message: str
+    delivery: DeliveryMode
+
+
+@dataclass
+class ProactiveVoiceResult:
+    matched: bool
+    action: str = ""
+    title: str = ""
+    message: str = ""
+    speak: bool = True
+
+
+class ProactiveScheduler:
+    """Zero-idle-CPU background proactive companion with persistent dedup state."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        morning_briefing: bool = True,
+        morning_start_hour: int = 7,
+        pre_meeting_minutes: int = 5,
+        break_interval_minutes: int = 90,
+        tick_seconds: float = 30.0,
+        default_city: str = "New Delhi",
+        state_path: Optional[str | Path] = None,
+        notes_timers: Optional[NotesAndTimersManager] = None,
+        on_notify: Optional[Callable[[ProactiveNotification], None]] = None,
+        weather_fetcher: Optional[Callable[[str], tuple[bool, str]]] = None,
+        calendar_fetcher: Optional[Callable[[float, Optional[datetime]], tuple[bool, list[CalendarEvent], str]]] = None,
+        mcp_calendar_summary_fn: Optional[Callable[[], str]] = None,
+        gate_context_fn: Optional[Callable[[], dict[str, Any]]] = None,
+        clock_fn: Optional[Callable[[], datetime]] = None,
+    ) -> None:
+        self.enabled = bool(enabled)
+        self.morning_briefing = bool(morning_briefing)
+        self.morning_start_hour = max(0, min(23, int(morning_start_hour)))
+        self.pre_meeting_minutes = max(1, int(pre_meeting_minutes))
+        self.break_interval_minutes = max(1, int(break_interval_minutes))
+        self.tick_seconds = max(1.0, float(tick_seconds))
+        self.default_city = default_city
+        self.state_path = (
+            Path(state_path).expanduser() if state_path is not None else DEFAULT_PROACTIVE_STATE_PATH
+        )
+        self.notes_timers = notes_timers
+        self.on_notify = on_notify
+        self._weather_fetcher = weather_fetcher or fetch_weather
+        self._calendar_fetcher = calendar_fetcher
+        self._mcp_calendar_summary_fn = mcp_calendar_summary_fn
+        self._gate_context_fn = gate_context_fn
+        self._clock_fn = clock_fn or (lambda: datetime.now().astimezone())
+
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._session_start_epoch: float = self._now().timestamp()
+        self._last_activity_epoch: float = self._session_start_epoch
+        self._user_interacted_today: bool = False
+        self._state: dict[str, Any] = self._load_state()
+
+    def _now(self) -> datetime:
+        dt = self._clock_fn()
+        if dt.tzinfo is None:
+            return dt.astimezone()
+        return dt
+
+    # ------------------------------------------------------------------
+    # Persistent state helpers
+    # ------------------------------------------------------------------
+
+    def _default_state(self) -> dict[str, Any]:
+        return {
+            "last_morning_briefing_date": "",
+            "nudged_event_ids": [],
+            "last_break_nudge_epoch": 0.0,
+            "follow_ups": [],
+        }
+
+    def _load_state(self) -> dict[str, Any]:
+        base = self._default_state()
+        if not self.state_path.is_file():
+            return base
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                base.update(raw)
+                if not isinstance(base.get("nudged_event_ids"), list):
+                    base["nudged_event_ids"] = []
+                if not isinstance(base.get("follow_ups"), list):
+                    base["follow_ups"] = []
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.debug("Could not load proactive state %s: %s", self.state_path, exc)
+        return base
+
+    def _save_state_locked(self) -> None:
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            # Keep dedup list bounded
+            if len(self._state["nudged_event_ids"]) > 200:
+                self._state["nudged_event_ids"] = self._state["nudged_event_ids"][-200:]
+            if len(self._state["follow_ups"]) > 100:
+                self._state["follow_ups"] = self._state["follow_ups"][-100:]
+            tmp = self.state_path.with_name(f".{self.state_path.name}.tmp.{os.getpid()}")
+            tmp.write_text(json.dumps(self._state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp, self.state_path)
+        except OSError as exc:
+            logger.debug("Could not save proactive state %s: %s", self.state_path, exc)
+
+    # ------------------------------------------------------------------
+    # Gate evaluation & dispatch
+    # ------------------------------------------------------------------
+
+    def _current_delivery_mode(self) -> DeliveryMode:
+        ctx: dict[str, Any] = {}
+        if self._gate_context_fn is not None:
+            try:
+                ctx = self._gate_context_fn() or {}
+            except Exception:
+                ctx = {}
+        else:
+            ctx = {
+                "is_muted": False,
+                "mode": "normal",
+                "dnd_active": is_dnd_active(),
+                "active_app": get_frontmost_app(),
+                "active_title": "",
+                "mic_busy": False,
+            }
+        return evaluate_proactive_gate(
+            is_muted=bool(ctx.get("is_muted", False)),
+            mode=str(ctx.get("mode", "normal")),
+            dnd_active=bool(ctx.get("dnd_active", False)),
+            active_app=str(ctx.get("active_app", "")),
+            active_title=str(ctx.get("active_title", "")),
+            mic_busy=bool(ctx.get("mic_busy", False)),
+        )
+
+    def _dispatch(self, kind: str, title: str, message: str, *, force_speak: bool = False) -> Optional[ProactiveNotification]:
+        delivery: DeliveryMode = SPEAK if force_speak else self._current_delivery_mode()
+        if delivery == SUPPRESS:
+            log_event("proactive_suppressed", kind=kind)
+            return None
+        note = ProactiveNotification(kind=kind, title=title, message=message, delivery=delivery)
+        log_event("proactive_dispatched", kind=kind, delivery=delivery)
+        if self.on_notify is not None:
+            try:
+                self.on_notify(note)
+            except Exception as exc:
+                logger.debug("Proactive notification callback failed: %s", exc)
+        return note
+
+    # ------------------------------------------------------------------
+    # Calendar helper
+    # ------------------------------------------------------------------
+
+    def _get_upcoming_calendar_events(self, hours_ahead: float, now: datetime) -> list[CalendarEvent]:
+        try:
+            if self._calendar_fetcher is not None:
+                ok, events, _ = self._calendar_fetcher(hours_ahead, now)
+            else:
+                ok, events, _ = fetch_upcoming_google_calendar_events(
+                    hours_ahead=hours_ahead,
+                    now=now,
+                )
+            return events if ok else []
+        except Exception:
+            return []
+
+    # ------------------------------------------------------------------
+    # 1. Morning Briefing
+    # ------------------------------------------------------------------
+
+    def build_morning_briefing(self, *, now: Optional[datetime] = None) -> str:
+        """Compose a concise ~30-second spoken morning briefing."""
+        ref_now = now or self._now()
+        sections: list[str] = ["Good morning! Aaj ka quick briefing:"]
+
+        # Weather
+        try:
+            w_ok, w_text = self._weather_fetcher(self.default_city)
+            if w_ok and w_text:
+                sections.append(w_text.strip().rstrip(".") + ".")
+        except Exception:
+            pass
+
+        # Top 3 pending todos
+        todos: list[str] = []
+        if self.notes_timers is not None:
+            todos = self.notes_timers.get_pending_todos(limit=3)
+        if todos:
+            sections.append(f"Top tasks: {', '.join(todos)}.")
+        else:
+            sections.append("Koi pending todo nahi hai.")
+
+        # Today's alarms / reminders
+        alarms: list[dict[str, Any]] = []
+        if self.notes_timers is not None:
+            alarms = self.notes_timers.get_upcoming_timers(within_seconds=16 * 3600)
+        if alarms:
+            alarm_labels = [str(a.get("label") or "Reminder") for a in alarms[:3]]
+            sections.append(f"Aaj ke reminders: {', '.join(alarm_labels)}.")
+
+        # Google Calendar upcoming events
+        cal_events = self._get_upcoming_calendar_events(hours_ahead=16.0, now=ref_now)
+        if cal_events:
+            ev_parts: list[str] = []
+            for ev in cal_events[:3]:
+                when = "All day" if ev.all_day else ev.start.strftime("%I:%M %p").lstrip("0")
+                ev_parts.append(f"{when} {ev.summary}")
+            sections.append(f"Calendar meetings: {', '.join(ev_parts)}.")
+        elif self._mcp_calendar_summary_fn is not None:
+            try:
+                mcp_sum = (self._mcp_calendar_summary_fn() or "").strip()
+                if mcp_sum:
+                    sections.append(mcp_sum)
+            except Exception:
+                pass
+
+        return " ".join(sections)
+
+    def trigger_morning_briefing(
+        self,
+        *,
+        force: bool = False,
+        now: Optional[datetime] = None,
+    ) -> Optional[ProactiveNotification]:
+        """Fire the Morning Briefing once per calendar day (or immediately when `force=True`)."""
+        ref_now = now or self._now()
+        today_str = ref_now.strftime("%Y-%m-%d")
+        with self._lock:
+            if not force:
+                if not self.morning_briefing:
+                    return None
+                if ref_now.hour < self.morning_start_hour:
+                    return None
+                if self._state.get("last_morning_briefing_date") == today_str:
+                    return None
+
+        msg = self.build_morning_briefing(now=ref_now)
+        note = self._dispatch(
+            "morning_briefing",
+            "Perla · Morning Briefing",
+            msg,
+            force_speak=force,
+        )
+        if note is not None or force:
+            with self._lock:
+                self._state["last_morning_briefing_date"] = today_str
+                self._save_state_locked()
+        return note
+
+    # ------------------------------------------------------------------
+    # 2. 5-Minute Pre-Meeting / Upcoming Reminder Nudge
+    # ------------------------------------------------------------------
+
+    def check_pre_meeting_nudges(self, *, now: Optional[datetime] = None) -> list[ProactiveNotification]:
+        """Check local alarms + Google Calendar for events starting in ~pre_meeting_minutes."""
+        ref_now = now or self._now()
+        window_sec = float(self.pre_meeting_minutes) * 60.0 + 45.0
+        min_sec = 20.0  # avoid duplicating the exact firing moment
+        candidates: list[tuple[str, str, float]] = []
+
+        # Local upcoming alarms/timers
+        if self.notes_timers is not None:
+            for item in self.notes_timers.get_upcoming_timers(within_seconds=window_sec):
+                rem = float(item.get("remaining_seconds", 0.0))
+                if min_sec <= rem <= window_sec:
+                    candidates.append((str(item["id"]), str(item.get("label") or "Reminder"), rem))
+
+        # Google Calendar upcoming events
+        for ev in self._get_upcoming_calendar_events(hours_ahead=1.0, now=ref_now):
+            if ev.all_day:
+                continue
+            rem = (ev.start - ref_now).total_seconds()
+            if min_sec <= rem <= window_sec:
+                ev_key = f"gcal:{ev.uid}:{ev.start.strftime('%Y%m%dT%H%M')}"
+                candidates.append((ev_key, ev.summary, rem))
+
+        fired: list[ProactiveNotification] = []
+        for event_id, title, rem_sec in candidates:
+            with self._lock:
+                if event_id in self._state["nudged_event_ids"]:
+                    continue
+            mins = max(1, int(round(rem_sec / 60.0)))
+            msg = f"Heads up: {mins} minute mein tumhara event hai — {title}."
+            note = self._dispatch("pre_meeting", "Perla · Upcoming Event", msg)
+            if note is not None:
+                with self._lock:
+                    if event_id not in self._state["nudged_event_ids"]:
+                        self._state["nudged_event_ids"].append(event_id)
+                        self._save_state_locked()
+                fired.append(note)
+        return fired
+
+    # ------------------------------------------------------------------
+    # 3. Deep-Work Break Coach
+    # ------------------------------------------------------------------
+
+    def record_user_activity(self, *, now: Optional[datetime] = None) -> Optional[ProactiveNotification]:
+        """Record active user interaction; triggers first-of-day Morning Briefing when eligible."""
+        ref_now = now or self._now()
+        now_ts = ref_now.timestamp()
+        with self._lock:
+            # If user was idle > 20 min, treat as a fresh deep-work stretch
+            if (now_ts - self._last_activity_epoch) > (20 * 60):
+                self._session_start_epoch = now_ts
+            self._last_activity_epoch = now_ts
+            self._user_interacted_today = True
+        if self.enabled and self.morning_briefing:
+            return self.trigger_morning_briefing(force=False, now=ref_now)
+        return None
+
+    def check_break_coach(self, *, now: Optional[datetime] = None) -> Optional[ProactiveNotification]:
+        """Offer one gentle break nudge after `break_interval_minutes` of active work with cooldown."""
+        ref_now = now or self._now()
+        now_ts = ref_now.timestamp()
+        threshold_sec = float(self.break_interval_minutes) * 60.0
+
+        with self._lock:
+            worked_sec = now_ts - self._session_start_epoch
+            last_break = float(self._state.get("last_break_nudge_epoch", 0.0) or 0.0)
+            since_last_break = now_ts - last_break if last_break > 0 else threshold_sec + 1.0
+            if worked_sec < threshold_sec or since_last_break < threshold_sec:
+                return None
+
+        mins = int(round(worked_sec / 60.0))
+        msg = (
+            f"{mins} minute se lagatar kaam chal raha hai — "
+            "ek chhota 2 minute ka paani aur eyes-rest break le lo."
+        )
+        note = self._dispatch("break_coach", "Perla · Break Coach", msg)
+        if note is not None:
+            with self._lock:
+                self._state["last_break_nudge_epoch"] = now_ts
+                self._session_start_epoch = now_ts
+                self._save_state_locked()
+        return note
+
+    # ------------------------------------------------------------------
+    # 4. Persistent Follow-Up Memory
+    # ------------------------------------------------------------------
+
+    def add_follow_up(
+        self,
+        task: str,
+        *,
+        period: str = "later",
+        due_at: Optional[datetime] = None,
+        now: Optional[datetime] = None,
+    ) -> dict[str, Any]:
+        """Persist a follow-up reminder in `proactive_state.json`."""
+        ref_now = now or self._now()
+        clean_task = re.sub(r"\s+", " ", (task or "")).strip(" .,!?")
+        if due_at is None:
+            if period == "evening":
+                target = ref_now.replace(hour=18, minute=0, second=0, microsecond=0)
+                if target <= ref_now + timedelta(minutes=5):
+                    target = target + timedelta(days=1)
+            elif period == "night":
+                target = ref_now.replace(hour=21, minute=0, second=0, microsecond=0)
+                if target <= ref_now + timedelta(minutes=5):
+                    target = target + timedelta(days=1)
+            elif period == "morning":
+                target = ref_now.replace(hour=9, minute=0, second=0, microsecond=0)
+                if target <= ref_now + timedelta(minutes=5):
+                    target = target + timedelta(days=1)
+            else:
+                target = ref_now + timedelta(hours=2)
+        else:
+            target = due_at if due_at.tzinfo is not None else due_at.replace(tzinfo=ref_now.tzinfo)
+
+        entry = {
+            "id": f"fu-{uuid.uuid4().hex[:8]}",
+            "text": clean_task,
+            "period": period,
+            "due_epoch": round(target.timestamp(), 1),
+            "due_iso": target.isoformat(timespec="minutes"),
+            "delivered": False,
+        }
+        with self._lock:
+            self._state["follow_ups"].append(entry)
+            self._save_state_locked()
+        return entry
+
+    def pending_follow_ups(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(f) for f in self._state["follow_ups"] if not f.get("delivered")]
+
+    def check_follow_ups(self, *, now: Optional[datetime] = None) -> list[ProactiveNotification]:
+        """Deliver any due follow-ups cleanly once."""
+        ref_now = now or self._now()
+        now_ts = ref_now.timestamp()
+        due_items: list[dict[str, Any]] = []
+        with self._lock:
+            for item in self._state["follow_ups"]:
+                if not item.get("delivered") and float(item.get("due_epoch", 0.0)) <= now_ts:
+                    due_items.append(dict(item))
+
+        fired: list[ProactiveNotification] = []
+        for item in due_items:
+            msg = f"Follow-up reminder: {item['text']}."
+            note = self._dispatch("follow_up", "Perla · Follow-Up", msg)
+            if note is not None:
+                with self._lock:
+                    for raw in self._state["follow_ups"]:
+                        if raw.get("id") == item["id"]:
+                            raw["delivered"] = True
+                            break
+                    self._save_state_locked()
+                fired.append(note)
+        return fired
+
+    # ------------------------------------------------------------------
+    # Voice Command Routing
+    # ------------------------------------------------------------------
+
+    def handle_voice_command(self, text: str, *, now: Optional[datetime] = None) -> ProactiveVoiceResult:
+        """Handle Morning Briefing and Follow-Up voice commands locally (~1ms)."""
+        cleaned = (text or "").strip().strip(" .,!?-—")
+        if not cleaned:
+            return ProactiveVoiceResult(matched=False)
+
+        if _MORNING_BRIEFING_RE.match(cleaned):
+            ref_now = now or self._now()
+            msg = self.build_morning_briefing(now=ref_now)
+            with self._lock:
+                self._state["last_morning_briefing_date"] = ref_now.strftime("%Y-%m-%d")
+                self._save_state_locked()
+            return ProactiveVoiceResult(
+                matched=True,
+                action="morning_briefing",
+                title="Perla · Morning Briefing",
+                message=msg,
+                speak=True,
+            )
+
+        # Skip utterances with explicit numeric clock/duration (let NotesAndTimersManager handle those)
+        if not _EXPLICIT_TIME_HINT_RE.search(cleaned):
+            for period, pat in _FOLLOWUP_PATTERNS:
+                m = pat.match(cleaned)
+                if m:
+                    task = (m.group("task") or "").strip(" .,!?")
+                    if not task:
+                        return ProactiveVoiceResult(matched=False)
+                    entry = self.add_follow_up(task, period=period, now=now)
+                    due_dt = datetime.fromtimestamp(float(entry["due_epoch"])).astimezone()
+                    when_str = due_dt.strftime("%I:%M %p").lstrip("0")
+                    return ProactiveVoiceResult(
+                        matched=True,
+                        action="follow_up",
+                        title="Perla · Follow-Up Saved",
+                        message=f"Done! Main {when_str} par yaad dila dungi: {task}.",
+                        speak=True,
+                    )
+
+        return ProactiveVoiceResult(matched=False)
+
+    # ------------------------------------------------------------------
+    # Tick & Background Daemon Lifecycle
+    # ------------------------------------------------------------------
+
+    def tick(self, *, now: Optional[datetime] = None) -> list[ProactiveNotification]:
+        """Run one proactive check cycle (safe to call directly in tests)."""
+        if not self.enabled:
+            return []
+        ref_now = now or self._now()
+        emitted: list[ProactiveNotification] = []
+        emitted.extend(self.check_pre_meeting_nudges(now=ref_now))
+        emitted.extend(self.check_follow_ups(now=ref_now))
+        brk = self.check_break_coach(now=ref_now)
+        if brk is not None:
+            emitted.append(brk)
+        return emitted
+
+    def _loop(self) -> None:
+        while not self._stop_event.wait(timeout=self.tick_seconds):
+            try:
+                self.tick()
+            except Exception as exc:
+                logger.debug("ProactiveScheduler tick error: %s", exc)
+
+    def start(self) -> None:
+        """Start the lightweight background scheduler daemon thread (idempotent)."""
+        if not self.enabled:
+            return
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._loop,
+                name="perla-proactive",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """Stop the background scheduler thread cleanly."""
+        self._stop_event.set()
+        with self._lock:
+            t = self._thread
+            self._thread = None
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()

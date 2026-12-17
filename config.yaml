@@ -219,3 +219,12 @@ logging:
   backup_count: 3
   max_total_mb: 25
   cleanup_interval_minutes: 60
+
+proactive:
+  # Respectful proactive companion (never interrupts calls, DND/Focus Assist, or Focus mode)
+  enabled: true
+  morning_briefing: true
+  morning_start_hour: 7
+  pre_meeting_minutes: 5
+  break_interval_minutes: 90
+  tick_seconds: 30
