@@ -43,7 +43,7 @@ stt:
   # any leftover Devanagari is romanized automatically ("translate" still works if explicitly set)
   task: "transcribe"
   romanize_devanagari: true
-  initial_prompt: "Hey Perla, Perla, agy, Antigravity, Claude Code, terminal, GitHub, repo, Python, git, macOS, Hinglish, batao, kar do, rehne do, switch to Claude, switch to AGY, new chat."
+  initial_prompt: "Hey Perla, ye code check kar do aur batao kya error hai. Switch to Claude, switch to AGY, brief mode on, study mode on, focus mode on, go to sleep."
 
 tts:
   # Engine options:

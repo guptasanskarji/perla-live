@@ -47,8 +47,8 @@ class STTConfig:
     task: str = "transcribe"
     romanize_devanagari: bool = True
     initial_prompt: Optional[str] = (
-        "Hey Perla, Perla, agy, Antigravity, Claude Code, terminal, GitHub, repo, "
-        "Python, git, macOS, Hinglish, batao, kar do, rehne do."
+        "Hey Perla, ye code check kar do aur batao kya error hai. "
+        "Switch to Claude, switch to AGY, brief mode on, study mode on, focus mode on, go to sleep."
     )
 
 

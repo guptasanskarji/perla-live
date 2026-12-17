@@ -139,6 +139,38 @@ _SILENCE_PHANTOMS: set[str] = {
 }
 
 
+def normalize_speech_audio(audio_f32: np.ndarray, sample_rate: int = 16000) -> np.ndarray:
+    """Pre-condition mono float32 speech audio for Whisper: DC removal, ~80 Hz HPF, clamped gain."""
+    x = np.asarray(audio_f32, dtype=np.float32).reshape(-1)
+    if x.size == 0:
+        return x
+
+    # 1. Remove DC offset
+    x = x - float(np.mean(x))
+
+    # 2. Light zero-phase ~80 Hz high-pass filter (moving-average subtraction) to cut desk rumble
+    #    Boxcar half-power cutoff ≈ 0.443 * sr / win -> ~89 samples (~5.5 ms) at 16 kHz
+    target_win = max(3, int(round(0.443 * float(sample_rate) / 80.0)))
+    if target_win % 2 == 0:
+        target_win += 1
+    if x.size > target_win:
+        half = target_win // 2
+        padded = np.pad(x, (half, half), mode="edge")
+        csum = np.empty(padded.size + 1, dtype=np.float64)
+        csum[0] = 0.0
+        np.cumsum(padded, dtype=np.float64, out=csum[1:])
+        low_freq = ((csum[target_win:] - csum[:-target_win]) / float(target_win)).astype(np.float32)
+        x = x - low_freq
+
+    # 3. Peak normalization toward 0.80 with gain clamped to [0.5, 6.0] (max +15.5 dB)
+    peak = float(np.max(np.abs(x)))
+    if peak > 1e-3:
+        gain = float(np.clip(0.80 / peak, 0.5, 6.0))
+        x = np.clip(x * gain, -1.0, 1.0)
+
+    return x.astype(np.float32, copy=False)
+
+
 def devanagari_to_roman(text: str) -> str:
     """Transliterate any Devanagari characters to readable Roman Hinglish while preserving ASCII."""
     if not text or not _DEVANAGARI_RE.search(text):
@@ -477,6 +509,8 @@ class WhisperMLXEngine:
             audio_f32 = arr.astype(np.float32) / 32768.0
         else:
             audio_f32 = arr.astype(np.float32)
+
+        audio_f32 = normalize_speech_audio(audio_f32, sample_rate=sample_rate)
 
         if fast_wake:
             kwargs: dict[str, Any] = {

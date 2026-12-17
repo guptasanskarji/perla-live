@@ -19,6 +19,43 @@ _WHITESPACE_RE = re.compile(r"\s+")
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+")
 
+_HINGLISH_TTS_RESPELL: dict[str, str] = {
+    "achchha": "achha",
+    "accha": "achha",
+    "achha": "achha",
+    "samajh": "samujh",
+    "samjhao": "samjhaao",
+    "khayal": "khayaal",
+    "zyada": "zyaada",
+    "jyada": "zyaada",
+    "chahiye": "chaahiye",
+    "khatam": "khutam",
+    "thoda": "thodaa",
+    "batao": "bataao",
+}
+_HINGLISH_TTS_RE = re.compile(
+    r"\b(" + "|".join(sorted(_HINGLISH_TTS_RESPELL.keys(), key=len, reverse=True)) + r")\b",
+    flags=re.IGNORECASE,
+)
+_ABRUPT_DASH_RE = re.compile(r"\s+[—–-]\s+")
+
+
+def normalize_hinglish_for_indian_english_tts(text: str) -> str:
+    """Respell tricky Roman Hindi words & smooth abrupt dashes for natural en-IN neural TTS."""
+    if not text:
+        return ""
+
+    def _replace(match: re.Match[str]) -> str:
+        word = match.group(0)
+        target = _HINGLISH_TTS_RESPELL[word.lower()]
+        if word[0].isupper():
+            return target.capitalize()
+        return target
+
+    out = _HINGLISH_TTS_RE.sub(_replace, text)
+    out = _ABRUPT_DASH_RE.sub(", ", out)
+    return out
+
 
 def clean_for_speech(text: str) -> str:
     """Strip markdown formatting, code blocks, and URLs so TTS reads cleanly."""

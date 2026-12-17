@@ -29,14 +29,25 @@ from perla.actions.commands import InstantCommandEngine
 from perla.actions.safety import RiskLevel, SafetyGate
 from perla.audio.capture import AudioCapture
 from perla.config import load_config
-from perla.live_pty import PerlaLivePTY, _sanitize_pty_prompt, is_self_echo
+from perla.live_pty import (
+    PerlaLivePTY,
+    _sanitize_pty_prompt,
+    is_self_echo,
+    match_sleep_command,
+)
 from perla.stt.whisper_mlx import (
     WhisperMLXEngine,
     devanagari_to_roman,
     filter_segments,
     is_hallucination,
+    normalize_speech_audio,
 )
-from perla.tts.text_cleaner import clean_for_speech, split_sentences
+from perla.tts.edge_tts_engine import EdgeTTSEngine
+from perla.tts.text_cleaner import (
+    clean_for_speech,
+    normalize_hinglish_for_indian_english_tts,
+    split_sentences,
+)
 from perla.ui.hud import PerlaHUD
 from perla.utils.context import ActiveContext, build_context_prompt, detect_context_kind
 from perla.utils.modes import VoiceModeManager, parse_mode_command
@@ -1200,3 +1211,210 @@ class TestStreamingSTTStage2:
         if sys.platform == "darwin":
             assert stt_check["ok"] is True
             assert "SpeechAnalyzer ready" in stt_check["detail"]
+
+
+# =============================================================================
+# 7. HINGLISH LISTENING & SPEAKING ACCURACY UPGRADES (OPTION 1)
+# =============================================================================
+
+
+class TestHinglishListeningAndSpeakingUpgrades:
+    """Guards audio pre-conditioning, fuzzy sleep matching, one-breath re-decode, and Hinglish TTS."""
+
+    def test_normalize_speech_audio_dc_hpf_soft_voice_and_silence_cap(self):
+        sr = 16000
+        t = np.arange(sr // 2, dtype=np.float32) / sr  # 0.5s
+
+        # 1) Pure digital silence stays silent
+        zeros = np.zeros(1600, dtype=np.float32)
+        out_zero = normalize_speech_audio(zeros, sample_rate=sr)
+        assert out_zero.dtype == np.float32
+        assert float(np.max(np.abs(out_zero))) == 0.0
+
+        # 2) Pure DC offset collapses to zero
+        dc_only = np.full(1600, 0.35, dtype=np.float32)
+        out_dc = normalize_speech_audio(dc_only, sample_rate=sr)
+        assert float(np.max(np.abs(out_dc))) < 1e-5
+
+        # 3) Very quiet noise (peak <= 1e-3) is never amplified; small noise (peak=0.002) is capped at 6.0x
+        tiny_noise = 0.0005 * np.sin(2.0 * np.pi * 440.0 * t)
+        assert float(np.max(np.abs(normalize_speech_audio(tiny_noise, sample_rate=sr)))) <= 0.0006
+
+        low_noise = 0.002 * np.sin(2.0 * np.pi * 440.0 * t)
+        out_low = normalize_speech_audio(low_noise, sample_rate=sr)
+        assert float(np.max(np.abs(out_low))) <= 0.013  # max 6x gain -> ~0.012, never blown up to 0.80
+
+        # 4) Soft voice with DC offset + 25Hz desk rumble: removes DC, cuts rumble, boosts soft speech cleanly
+        voice = 0.08 * np.sin(2.0 * np.pi * 440.0 * t)
+        rumble = 0.08 * np.sin(2.0 * np.pi * 25.0 * t)
+        soft_with_dc = 0.25 + voice + rumble
+        out_voice = normalize_speech_audio(soft_with_dc, sample_rate=sr)
+        assert abs(float(np.mean(out_voice))) < 1e-3
+        assert 0.40 <= float(np.max(np.abs(out_voice))) <= 0.85
+
+        # 5) Normal soft speech (peak=0.15) scales cleanly to target peak ~0.80 without clipping
+        soft_mid = 0.15 * np.sin(2.0 * np.pi * 440.0 * t)
+        out_mid = normalize_speech_audio(soft_mid, sample_rate=sr)
+        assert 0.75 <= float(np.max(np.abs(out_mid))) <= 0.81
+
+    def test_match_sleep_command_and_quick_command_wiring(self, tmp_path: Path):
+        # Exact + phonetic confusions + Hinglish + fuzzy near-misses match cleanly
+        for phrase in (
+            "Go to sleep",
+            "Go to Select",
+            "go to select.",
+            "go to slip",
+            "go to sleek",
+            "good night",
+            "so jao",
+            "bas karo",
+            "go to sleeep",
+            "sleep pearla",
+            "stop listenin",
+        ):
+            assert match_sleep_command(phrase) is True, f"Expected sleep match for {phrase!r}"
+
+        # Coding / SQL / longer prompts are NEVER hijacked
+        for non_sleep in (
+            "Select all rows from users",
+            "select * from orders where id = 1",
+            "select user_id",
+            "Go to settings and check",
+            "Go to settings",
+            "Go to definition",
+            "Stop the server",
+            "Stop my docker container",
+            "Explain this error",
+            "Check git status",
+            "",
+        ):
+            assert match_sleep_command(non_sleep) is False, f"False sleep match on {non_sleep!r}"
+
+        # Wired into PerlaLivePTY._handle_quick_command
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text("ui:\n  enabled: false\nconversation:\n  vad_enabled: false\n", encoding="utf-8")
+        app = PerlaLivePTY(load_config(cfg_path), tmp_path, backend="agy", config_path=cfg_path)
+        app.hud = MagicMock()
+        app._follow_up_event.set()
+
+        assert app._handle_quick_command("Go to Select") is True
+        assert app._follow_up_event.is_set() is False
+        assert app._handle_quick_command("Select all rows from users") is False
+
+    def test_hinglish_tts_phonetic_normalizer(self):
+        # Respellings + capitalization + dash smoothing
+        src = "Accha — thoda zyada samajh aaya, khayal rakhna, chahiye toh batao aur code khatam karo."
+        out = normalize_hinglish_for_indian_english_tts(src)
+        assert out == "Achha, thodaa zyaada samujh aaya, khayaal rakhna, chaahiye toh bataao aur code khutam karo."
+
+        # Additional variants (achchha, jyada, samjhao, hyphen spacing)
+        out2 = normalize_hinglish_for_indian_english_tts("Achchha - jyada detail mein samjhao.")
+        assert out2 == "Achha, zyaada detail mein samjhaao."
+
+        # English coding terms & hyphenated identifiers remain completely untouched
+        code_text = "Run pytest on whisper-large-v3-turbo with --mode accept-edits and check async TypeError."
+        assert normalize_hinglish_for_indian_english_tts(code_text) == code_text
+
+    def test_edge_tts_script_aware_routing_and_normalization(self, monkeypatch):
+        import types
+
+        # 1) Direct routing check for en-IN-* voices
+        eng = EdgeTTSEngine(voice="en-IN-NeerjaExpressiveNeural", rate="+2%")
+        v_dev, t_dev = eng.resolve_voice_and_text("ये code explain करो")
+        assert v_dev == "hi-IN-SwaraNeural"
+        assert t_dev == "ये code explain करो"
+
+        v_rom, t_rom = eng.resolve_voice_and_text("Accha — thoda samajh aaya, batao.")
+        assert v_rom == "en-IN-NeerjaExpressiveNeural"
+        assert t_rom == "Achha, thodaa samujh aaya, bataao."
+
+        # 2) Non en-IN voices are left completely untouched
+        eng_us = EdgeTTSEngine(voice="en-US-AvaMultilingualNeural", rate="+0%")
+        assert eng_us.resolve_voice_and_text("ये samajh aaya") == ("en-US-AvaMultilingualNeural", "ये samajh aaya")
+
+        # 3) End-to-end synthesize() passes routed voice + normalized text into edge_tts.Communicate
+        comm_calls: list[dict] = []
+
+        class FakeCommunicate:
+            def __init__(self, text: str, voice: str, rate: str) -> None:
+                comm_calls.append({"text": text, "voice": voice, "rate": rate})
+
+            async def save(self, path: str) -> None:
+                Path(path).write_bytes(b"FAKE_MP3")
+
+        fake_edge_mod = types.SimpleNamespace(Communicate=FakeCommunicate)
+        monkeypatch.setitem(sys.modules, "edge_tts", fake_edge_mod)
+        fake_pcm = np.zeros(240, dtype=np.float32).tobytes()
+        monkeypatch.setattr(
+            "perla.tts.edge_tts_engine.subprocess.run",
+            lambda *a, **kw: types.SimpleNamespace(stdout=fake_pcm, returncode=0),
+        )
+
+        samples1, sr1 = eng.synthesize("ये code explain करो")
+        assert sr1 == 24000 and samples1.size == 240
+        assert comm_calls[-1] == {
+            "text": "ये code explain करो",
+            "voice": "hi-IN-SwaraNeural",
+            "rate": "+2%",
+        }
+
+        samples2, sr2 = eng.synthesize("Thoda zyada samajh chahiye")
+        assert sr2 == 24000 and samples2.size == 240
+        assert comm_calls[-1] == {
+            "text": "Thodaa zyaada samujh chaahiye",
+            "voice": "en-IN-NeerjaExpressiveNeural",
+            "rate": "+2%",
+        }
+
+    def test_one_breath_remainder_primary_redecode(self, tmp_path: Path):
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text(
+            "ui:\n  enabled: false\n"
+            "conversation:\n  vad_enabled: false\n"
+            "stt:\n  model: mlx-community/whisper-large-v3-turbo\n"
+            "  wake_model: mlx-community/whisper-small-mlx\n",
+            encoding="utf-8",
+        )
+        app = PerlaLivePTY(load_config(cfg_path), tmp_path, backend="agy", config_path=cfg_path)
+        audio = np.zeros(16000, dtype=np.int16)
+
+        calls: list[dict] = []
+
+        class FakePrimarySTT:
+            model = "mlx-community/whisper-large-v3-turbo"
+            wake_model = "mlx-community/whisper-small-mlx"
+            response = "Hey Perla, mera code explain karo"
+
+            def transcribe(self, audio_in, sample_rate=16000, fast_wake=False):
+                calls.append({"fast_wake": fast_wake, "sr": sample_rate})
+                return self.response
+
+        fake_stt = FakePrimarySTT()
+        app.stt = fake_stt  # type: ignore[assignment]
+
+        # 1) Non-instant Hinglish one-breath remainder triggers primary re-decode (fast_wake=False)
+        refined, _ = app._resolve_one_breath_remainder(audio, sample_rate=16000, fast_remainder="mayra code explain")
+        assert refined == "mera code explain karo"
+        assert len(calls) == 1 and calls[0]["fast_wake"] is False
+
+        # 2) Instant local commands skip primary re-decode for ~1ms latency
+        calls.clear()
+        refined_instant, _ = app._resolve_one_breath_remainder(audio, sample_rate=16000, fast_remainder="open Chrome")
+        assert refined_instant == "open Chrome"
+        assert calls == []
+
+        # 3) Fallback to fast_remainder when primary returns empty or misses wake phrase
+        fake_stt.response = ""
+        refined_empty, _ = app._resolve_one_breath_remainder(audio, sample_rate=16000, fast_remainder="check my battery")
+        assert refined_empty == "check my battery"
+
+        fake_stt.response = "completely unrelated without wake word"
+        refined_no_wake, _ = app._resolve_one_breath_remainder(audio, sample_rate=16000, fast_remainder="check my battery")
+        assert refined_no_wake == "check my battery"
+
+        # 4) Same wake_model and primary model skips redundant re-decode
+        calls.clear()
+        fake_stt.wake_model = fake_stt.model
+        refined_same, _ = app._resolve_one_breath_remainder(audio, sample_rate=16000, fast_remainder="mera code explain karo")
+        assert refined_same == "mera code explain karo"
+        assert calls == []

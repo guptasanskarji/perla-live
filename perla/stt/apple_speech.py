@@ -258,6 +258,14 @@ class AppleSpeechSTTEngine:
 
     # Proxy dynamic Whisper properties so PerlaLivePTY.reload_config() stays drop-in compatible
     @property
+    def model(self) -> Optional[str]:
+        return self.fallback.model if self.fallback is not None else None
+
+    @property
+    def wake_model(self) -> Optional[str]:
+        return self.fallback.wake_model if self.fallback is not None else None
+
+    @property
     def language(self) -> Optional[str]:
         return self.fallback.language if self.fallback is not None else "en"
 

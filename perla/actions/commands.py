@@ -97,6 +97,62 @@ class InstantCommandEngine:
     def has_pending_confirmation(self) -> bool:
         return self._pending_confirmation is not None
 
+    def is_instant_command(self, text: str) -> bool:
+        """Pure read-only check whether ``text`` matches an instant local command (zero side effects)."""
+        cleaned = (text or "").strip().strip(".,!?")
+        lower = cleaned.lower()
+        if not lower:
+            return False
+        if self._pending_confirmation is not None and lower in (
+            "confirm",
+            "yes confirm",
+            "haan confirm",
+            "proceed",
+            "yes do it",
+            "cancel",
+            "no",
+            "nahi",
+            "abort",
+            "rehne do",
+        ):
+            return True
+        if lower in (
+            "dry run on",
+            "enable dry run",
+            "dry run off",
+            "disable dry run",
+            "scroll down",
+            "neeche scroll karo",
+            "scroll niche",
+            "scroll down more",
+            "aur neeche",
+            "scroll up",
+            "upar scroll karo",
+            "scroll up more",
+            "aur upar",
+            "next tab",
+            "agla tab",
+            "previous tab",
+            "prev tab",
+            "pichla tab",
+            "new tab",
+            "naya tab",
+            "zoom in",
+            "bada karo",
+            "zoom out",
+            "chhota karo",
+            "reset zoom",
+        ):
+            return True
+        if lower in _REPEAT_PHRASES and self._last_repeatable is not None:
+            return True
+        m = _OPEN_APP_RE.match(cleaned) or _HINGLISH_OPEN_RE.match(cleaned)
+        if m and m.group(1).strip().lower() in APP_ALIASES:
+            return True
+        if _PRESS_RE.match(lower) or _CLICK_AT_RE.match(lower) or _TYPE_RE.match(cleaned):
+            return True
+        return False
+
     def _run_osascript(self, script: str) -> tuple[bool, str]:
         try:
             proc = subprocess.run(

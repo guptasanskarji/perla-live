@@ -11,6 +11,7 @@ perla-live: True two-way live PTY wrapper around real interactive `agy` (or `cla
 from __future__ import annotations
 
 import argparse
+import difflib
 import fcntl
 import json
 import logging
@@ -156,6 +157,115 @@ def _sanitize_pty_prompt(text: str) -> str:
     """Collapse to a clean single line and strip leading '!' so agy never executes it as zsh."""
     clean = " ".join((text or "").strip().splitlines()).strip()
     return clean.lstrip("!¡.,;:- \t").strip()
+
+
+_SLEEP_EXACT_PHRASES: frozenset[str] = frozenset(
+    {
+        "go to sleep",
+        "go to sleep perla",
+        "sleep perla",
+        "perla sleep",
+        "that's all",
+        "thats all",
+        "stop listening",
+        "thank you perla",
+        "thanks perla",
+        "bye perla",
+        "stop",
+        "stop speaking",
+        "ruko",
+        "wait",
+        "ek minute",
+        "chup",
+        "be quiet",
+        # Known Whisper phonetic confusions & natural Hinglish sleep phrases
+        "go to select",
+        "go to slip",
+        "go to sleek",
+        "so jao",
+        "good night",
+        "goodnight",
+        "bas karo",
+    }
+)
+
+# Multi-word canonical targets for fuzzy SequenceMatcher (never single short words like "stop"/"wait")
+_SLEEP_FUZZY_TARGETS: tuple[str, ...] = (
+    "go to sleep",
+    "sleep perla",
+    "perla sleep",
+    "stop listening",
+    "stop speaking",
+    "thank you perla",
+    "thanks perla",
+    "bye perla",
+    "that's all",
+    "be quiet",
+    "good night",
+    "so jao",
+    "bas karo",
+    "ek minute",
+)
+
+_CODING_STARTER_WORDS: frozenset[str] = frozenset(
+    {
+        "select",
+        "from",
+        "where",
+        "insert",
+        "update",
+        "delete",
+        "create",
+        "drop",
+        "alter",
+        "import",
+        "def",
+        "class",
+        "return",
+        "git",
+        "npm",
+        "pytest",
+        "python",
+        "pip",
+        "docker",
+        "curl",
+        "open",
+        "run",
+        "build",
+        "test",
+        "fix",
+        "check",
+        "debug",
+        "explain",
+        "print",
+    }
+)
+
+
+def match_sleep_command(text: str) -> bool:
+    """Match sleep/standby commands including Whisper phonetic confusions without hijacking code prompts."""
+    lower = re.sub(r"\s+", " ", (text or "").lower().strip(" .,!?-—"))
+    if not lower:
+        return False
+
+    if lower in _SLEEP_EXACT_PHRASES:
+        return True
+
+    words = lower.split()
+    if len(words) > 4:
+        return False
+
+    if words[0] in _CODING_STARTER_WORDS:
+        return False
+
+    if lower.startswith(("stop the ", "stop my ", "stop a ", "stop this ")):
+        return False
+
+    for target in _SLEEP_FUZZY_TARGETS:
+        if difflib.SequenceMatcher(None, lower, target).ratio() >= 0.80:
+            return True
+
+    return False
 
 
 def is_using_builtin_speakers() -> bool:
@@ -853,24 +963,7 @@ class PerlaLivePTY:
             return True
 
         lower = text.lower().strip(" .,!?")
-        if lower in (
-            "go to sleep",
-            "sleep perla",
-            "perla sleep",
-            "that's all",
-            "thats all",
-            "stop listening",
-            "thank you perla",
-            "thanks perla",
-            "bye perla",
-            "stop",
-            "stop speaking",
-            "ruko",
-            "wait",
-            "ek minute",
-            "chup",
-            "be quiet",
-        ):
+        if match_sleep_command(text):
             self._follow_up_event.clear()
             self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}"')
             return True
@@ -894,6 +987,39 @@ class PerlaLivePTY:
             MultiCLIGateway._osascript("set volume without output muted")
             return True
         return False
+
+    def _resolve_one_breath_remainder(
+        self,
+        audio: np.ndarray,
+        sample_rate: int,
+        fast_remainder: str,
+    ) -> tuple[str, float]:
+        """Re-decode non-instant one-breath remainders on the primary Hinglish model when wake_model differs."""
+        if not fast_remainder or self.commands.is_instant_command(fast_remainder):
+            return fast_remainder, 0.0
+
+        primary_model = getattr(self.stt, "model", None)
+        wake_model = getattr(self.stt, "wake_model", None)
+        if not wake_model or not primary_model or wake_model == primary_model:
+            return fast_remainder, 0.0
+
+        wake_cfg = self.config.wake
+        t0 = time.monotonic()
+        try:
+            primary_text = self.stt.transcribe(audio, sample_rate=sample_rate, fast_wake=False)
+        except Exception as exc:
+            logger.debug("One-breath primary re-decode skipped: %s", exc)
+            return fast_remainder, 0.0
+        extra_ms = (time.monotonic() - t0) * 1000.0
+        if not primary_text:
+            return fast_remainder, extra_ms
+
+        p_matched, p_remainder = match_wake_phrase(
+            primary_text, phrase=wake_cfg.phrase, aliases=wake_cfg.aliases
+        )
+        if p_matched and p_remainder:
+            return p_remainder, extra_ms
+        return fast_remainder, extra_ms
 
     def _transcribe_utterance(
         self,
@@ -1328,7 +1454,13 @@ class PerlaLivePTY:
                         self.cues.play_wake(blocking=False)
                     if self._handle_quick_command(remainder):
                         continue
-                    self._dispatch_user_query(remainder, stt_ms=wake_stt_ms)
+                    refined_remainder, extra_ms = self._resolve_one_breath_remainder(
+                        audio, sample_rate=sr, fast_remainder=remainder
+                    )
+                    wake_stt_ms += extra_ms
+                    if refined_remainder != remainder and self._handle_quick_command(refined_remainder):
+                        continue
+                    self._dispatch_user_query(refined_remainder, stt_ms=wake_stt_ms)
                 else:
                     # On MacBook Speakers (no chime played), DO NOT drain capture buffer so words
                     # spoken right after "Hey Perla" during the ~180ms wake check are preserved!
