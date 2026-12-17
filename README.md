@@ -17,7 +17,10 @@ A lightweight, hands-free, Gemini-Live style voice assistant for **macOS (Apple 
 - **Instant Zero-LLM Everyday OS Mastery (~1 ms)** — `"open Chrome"`, `"kitne baje hain"`, `"aaj kya date hai"`, `"battery kitni bachi hai"`, `"weather batao"` / `"Bengaluru ka weather"` (zero-key Open-Meteo), `"mera resume dhundo"` (Spotlight `mdfind` / Windows search), Spotify/Apple Music controls (`"play music"`, `"next song"`, `"kaunsa gaana chal raha hai"`), dark/light mode, brightness, Do Not Disturb, window tiling (`"window left half"`, `"maximize window"`), `"next tab"`, `"scroll down"`, `"zoom in"`, and `"again"` / `"thoda aur"` execute locally with zero LLM wait.
 - **Safety Gate + Dry-Run Desktop Control** — Coordinate clicks (`"click at 500 300"`), typing, shortcuts, and `"lock screen"` pass through a safety gate requiring explicit `"confirm"` before risky actions (lock screen, send, delete, pay, password, sudo), plus `"dry run on/off"` preview mode.
 - **Composable Voice Routines (`~/.perla/routines.yaml`)** — Trigger multi-step local workflows with one phrase: `"study time"` / `"padhai shuru karo"` (Study mode + 25-min Pomodoro), `"work start"` / `"kaam shuru karo"` (Brief mode + VS Code & Chrome + battery & pending todos report), `"break time"` / `"relax mode"` (Normal mode + 5-min break timer), `"routines batao"`, plus optional custom YAML routines.
-- **Screen Awareness (`"screen dekho"` / `"check my screen"`)** — Captures a silent macOS screenshot into `~/.cache/perla/screenshots/` (auto-pruning older files) and passes it directly into the active session so Perla can inspect errors or UI live.
+- **Screen Awareness & Privacy-Guarded Multimodal Vision (`"screen dekho"` / `"is error ko samjhao"` / `"what is on my screen"`)** — Runs a strict Vision Privacy Guard BEFORE capturing any pixel (refusing password managers like 1Password/Bitwarden/Keychain Access, sensitive URLs, and banking/OTP/incognito titles). In Standalone Brain mode, captures the active window downscaled to ≤1280px JPEG q82 and streams multimodal answers directly via Gemini (`gemini-2.5-flash`), NVIDIA (`qwen2.5-vl-72b`), Groq (`llama-4-scout`), or Ollama (`qwen2.5vl`); in PTY mode, preserves the safe file-path flow.
+- **Zero-Heavy-Dep Local Document Q&A (`"is pdf ko summarize karo"` / `"is slide ko samjhao"` / `"is sheet ka total batao"` / `"summarize this document"`)** — Instantly reads CSV/TSV (with automatic numeric min/max/sum/mean stats), Excel `.xlsx` & PowerPoint `.pptx` (pure-stdlib XML fallback or `openpyxl`/`python-pptx`), PDF (optional `pypdf`/`pypdfium2`/`fitz`/Quartz/`pdftotext`), and text/code files directly from Preview, Finder, Office, or clipboard paths.
+- **Streaming KWS (`openWakeWord`), Smart Hybrid STT, Adaptive Endpointing & Lazy Idle Unload** — Supports 80ms/1280-sample streaming ONNX wake-word detection (`wake.kws_model_path`) with rolling pre-roll handoff and optional ~480 MB RAM savings (`skip_wake_model_when_kws_ready`), smart hybrid Apple `SpeechAnalyzer` fast-path (~120ms for clean English, auto-escalating Hinglish/ambiguous speech to Whisper large-v3-turbo), partial-aware adaptive endpointing (~0.50s crisp commands vs ~1.35s mid-thought extensions), and configurable `stt.idle_unload_seconds` to reclaim Whisper RAM when idle.
+- **Headless Menu-Bar / Tray Mode (`--headless`), Opt-In Autostart & Full Windows Parity** — Run `perla-live --headless` without attaching a terminal PTY (defaults to Standalone Brain + HUD/tray), install/remove opt-in login startup via `perla-doctor --install-autostart` / `--uninstall-autostart`, trigger voice self-diagnostics (`"diagnostics chalao"` / `"audio check karo"` / `"run diagnostics"`), and enjoy Windows UIA active browser URL extraction, low-CPU persistent Tkinter HUD (~8 FPS idle), zero-dep Win32 global hotkeys (`Ctrl+Shift+Space` / `Ctrl+Shift+M`), and optional `pystray` tray integration.
 - **Instant Selected-Text & Active-Tab Context (~30 ms)** — Say `"isko explain karo"`, `"clipboard padho"`, `"fix this error"`, or `"is tab mein kya hai"` to read the active macOS/Windows app, browser tab title/URL (Chrome/Arc/Safari/Brave/Edge), and selected text (or clipboard fallback) directly into your prompt without taking a screenshot.
 - **Deep Webpage & YouTube Reader (Pure Stdlib + Privacy Blocklist)** — Say `"is video ko summarize karo"` / `"summarize this video"` / `"is video ke key points"` to extract YouTube captions (`watch?v=`, `youtu.be/`, `shorts/`) with graceful title/URL fallback, or `"is page ko summarize karo"` / `"summarize this article"` / `"read this page"` to strip scripts/nav/footer boilerplate and summarize readable article text — automatically refusing banking, password-manager, auth, checkout, and `localhost` domains (`1password`, `bitwarden`, `paypal`, `stripe`, `hdfcbank`, `accounts.google`, `/login`, `/checkout`, etc.).
 - **Draft-First Rewrite (`"isko polite banao"` / `"rewrite this formally"`)** — Reads selected text or clipboard and returns ONLY copy-ready polished text (`"polish this message"`, `"improve this draft"`, `"grammar fix karo"`) while never auto-sending.
@@ -379,11 +382,18 @@ perla/
 │   │   ├── capture.py                # Native-rate blocksize=0 capture + linear resampling + prefer_builtin_mic
 │   │   ├── playback.py               # Native macOS afplay interruptible playback
 │   │   ├── vad.py                    # Local Silero ONNX VAD speech detector
+│   │   ├── wake_word.py              # Streaming openWakeWord ONNX detector + Silero/Whisper fallback
 │   │   └── cues.py                   # Audio chime cues (ding, send, error)
 │   ├── stt/
-│   │   ├── apple_speech.py           # Native macOS 26 SpeechAnalyzer streaming STT + hybrid/Whisper fallback
-│   │   ├── faster_whisper_engine.py  # Windows/Linux Faster-Whisper (CUDA float16 / CPU int8) + Hinglish filter
-│   │   └── whisper_mlx.py            # Apple Silicon MLX Whisper + dual-model cache + hallucination filter
+│   │   ├── apple_speech.py           # Native macOS 26 SpeechAnalyzer streaming STT + smart hybrid routing
+│   │   ├── endpointing.py            # Partial-aware adaptive end-of-turn silence timeout
+│   │   ├── faster_whisper_engine.py  # Windows/Linux Faster-Whisper + Hinglish filter + idle unload
+│   │   └── whisper_mlx.py            # Apple Silicon MLX Whisper + dual-model cache + idle unload
+│   ├── vision/
+│   │   ├── privacy.py                # Strict pre-capture Vision Privacy Guard (password/banking/OTP blocker)
+│   │   ├── capture.py                # Active-window capture + max-1280px JPEG q82 resize + temp cleanup
+│   │   ├── vision_client.py          # Multimodal Vision cascade (Gemini/NVIDIA/Groq/Ollama/mlx-vlm)
+│   │   └── documents.py              # Zero-heavy-dep CSV/TSV/XLSX/PPTX/PDF/Text reader + active doc finder
 │   ├── tts/
 │   │   ├── backchannels.py           # Instant 0 ms cached Roman-Hinglish backchannels + BackchannelTimer
 │   │   ├── edge_tts_engine.py        # Free Microsoft Edge Neural TTS (persistent loop + zero-disk streaming)
@@ -400,6 +410,7 @@ perla/
 │   │   └── engine.py                 # StandaloneBrain with auto-failover cascade & tool-calling loop
 │   ├── actions/
 │   │   ├── commands.py               # Instant zero-LLM OS controls, weather, file finder, media, tiling (~1 ms)
+│   │   ├── diagnostics.py            # Voice-driven self-diagnostics ("diagnostics chalao" / "run diagnostics")
 │   │   ├── routines.py               # Composable voice routines + optional ~/.perla/routines.yaml
 │   │   └── safety.py                 # Safety gate (risky action confirmation + dry-run mode)
 │   ├── wake/
@@ -413,7 +424,8 @@ perla/
 │   │   ├── hud.py                    # Two-way IPC bridge to Perla HUD (macOS Swift / Windows Tkinter)
 │   │   └── windows_hud.py            # Lightweight pure-stdlib Tkinter Living Pearl Orb HUD for Windows
 │   └── utils/
-│       ├── context.py                # Fast active-app, browser tab, YouTube/webpage reader, privacy blocklist & rewrite
+│       ├── autostart.py              # Opt-in macOS LaunchAgent & Windows Startup headless launcher helpers
+│       ├── context.py                # Fast active-app, browser tab/Windows UIA URL, YouTube/webpage & rewrite
 │       ├── logging_manager.py        # Async non-blocking write-only logs (~/.perla/logs/) + LogMaintainer cleanup
 │       ├── modes.py                  # Normal / Brief / Study / Focus voice modes + Auto App-Aware Persona
 │       ├── notes_timers.py           # Markdown voice notes + concurrent macOS notification timers

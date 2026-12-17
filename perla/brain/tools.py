@@ -162,6 +162,44 @@ class BrainToolRegistry:
                     "parameters": {"type": "object", "properties": {}},
                 },
             },
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_local_document",
+                    "description": (
+                        "Read and summarize a local CSV, TSV, Excel (.xlsx), PowerPoint (.pptx), "
+                        "PDF, or text/code file with automatic numeric stats. Refuses secret/key files."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Optional file path; omit to inspect the frontmost/clipboard document.",
+                            }
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "inspect_active_screen",
+                    "description": (
+                        "Capture and visually inspect the active screen window using multimodal vision. "
+                        "Automatically blocked on password managers, banking, OTP, and private windows."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "question": {
+                                "type": "string",
+                                "description": "What to inspect or explain on the screen.",
+                            }
+                        },
+                    },
+                },
+            },
         ]
 
     @staticmethod
@@ -281,5 +319,33 @@ class BrainToolRegistry:
             if not clip:
                 return "Clipboard is empty."
             return _clip(clip, limit=2000)
+
+        if name == "read_local_document":
+            from perla.vision.documents import find_active_document_path, read_local_document
+
+            raw_path = str(args.get("path") or "").strip()
+            target = raw_path or find_active_document_path()
+            if not target:
+                return "No active local document found. Provide a file path or copy a file path to clipboard."
+            doc = read_local_document(target, max_chars=_MAX_TOOL_OUTPUT_CHARS)
+            if doc.error:
+                return doc.error
+            return f"Document {doc.file_name} ({doc.kind}):\n{doc.text}"
+
+        if name == "inspect_active_screen":
+            from perla.vision.capture import capture_vision_image
+            from perla.vision.privacy import check_active_screen_privacy
+            from perla.vision.vision_client import VisionClient
+
+            decision, _meta = check_active_screen_privacy()
+            if not decision.allowed:
+                return f"Blocked for privacy: {decision.reason}"
+            img_bytes, mime_type, meta = capture_vision_image()
+            if not img_bytes:
+                return f"Screen capture failed: {meta.get('error', 'unknown error')}"
+            question = str(args.get("question") or "Describe what is on my screen and highlight key details.").strip()
+            vclient = VisionClient()
+            vres = vclient.analyze_image(img_bytes, question, mime_type=mime_type)
+            return vres.text or vres.error or "No visual response returned."
 
         return f"Unknown tool: {name}"

@@ -402,6 +402,7 @@ def detect_context_kind(text: str) -> Optional[str]:
     Detect if spoken text asks for fast local/web context instead of a full screenshot.
 
     Returns:
+        "document"  - local PDF/PPTX/XLSX/CSV/text document Q&A
         "video"     - active YouTube video tab + transcript
         "page"      - active browser webpage + readable article body
         "rewrite"   - selected text or clipboard draft-first rewrite
@@ -411,6 +412,10 @@ def detect_context_kind(text: str) -> Optional[str]:
     """
     if not text or not text.strip():
         return None
+    from perla.vision.documents import is_document_request
+
+    if is_document_request(text):
+        return "document"
     if _VIDEO_RE.search(text):
         return "video"
     if _PAGE_RE.search(text):

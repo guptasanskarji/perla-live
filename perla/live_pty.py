@@ -81,6 +81,14 @@ from perla.utils.logging_manager import LogMaintainer, init_logging, log_event, 
 from perla.utils.modes import VoiceModeManager, parse_mode_command
 from perla.utils.notes_timers import NotesAndTimersManager
 from perla.utils.screen import build_screen_prompt, capture_screen, is_screen_request
+from perla.vision import (
+    VisionClient,
+    build_document_prompt,
+    capture_vision_image,
+    check_active_screen_privacy,
+    find_active_document_path,
+    read_local_document,
+)
 from perla.wake.phrase_detector import match_wake_phrase
 
 logger = logging.getLogger("perla_live")
@@ -482,6 +490,7 @@ class PerlaLivePTY:
             if self.is_standalone
             else None
         )
+        self.vision: VisionClient = VisionClient(config=config.brain)
 
         self._master_fd: Optional[int] = None
         self._win_pty: Any = None
@@ -659,6 +668,7 @@ class PerlaLivePTY:
         if self.brain is not None:
             self.brain.config = new_cfg.brain
             self.brain.tools.default_city = new_cfg.weather.default_city
+        self.vision.config = new_cfg.brain
 
         self._config_mtime_ns = self._stat_config_mtime()
         logger.info("Hot-reloaded config from %s", self.config_path)
@@ -955,9 +965,111 @@ class PerlaLivePTY:
         self._turn_sent_ts = time.monotonic()
         self._inject_prompt(prompt)
 
+    def _handle_document_request(self, user_text: str) -> None:
+        """Read active local PDF/PPTX/XLSX/CSV/text document locally and dispatch bounded prompt."""
+        self._hud("processing", "Perla · Reading Document...", user_text)
+        doc_path = find_active_document_path(user_text=user_text)
+        if doc_path is None:
+            msg = (
+                "Koi active local document nahi mila — PDF, Excel, ya slide Preview/Finder mein khol lo "
+                "ya file ka path copy karke dobara bolo."
+            )
+            self._hud("action", "Perla · No Active Document", msg)
+            if not self._muted_event.is_set():
+                self._speak_queue.put(msg)
+            return
+
+        doc = read_local_document(doc_path)
+        if doc.error:
+            self._hud("action", "Perla · Document Info", doc.error)
+            if not self._muted_event.is_set():
+                self._speak_queue.put(doc.error)
+            return
+
+        log_event("document_read", file=doc.file_name, kind=doc.kind, truncated=doc.truncated)
+        prompt = self.modes.format_prompt(build_document_prompt(user_text, doc))
+        self._hud("processing", f"Perla · Analyzing {doc.file_name}...", user_text)
+        self.cues.play_send()
+        self._turn_sent_ts = time.monotonic()
+        self._inject_prompt(prompt)
+
+    def _start_standalone_vision_turn(
+        self,
+        user_text: str,
+        image_bytes: bytes,
+        mime_type: str = "image/jpeg",
+    ) -> None:
+        """Stream a multimodal vision answer directly into the clause-by-clause TTS queue."""
+        self._brain_cancel_event.set()
+        self._cancel_backchannel()
+        cancel_event = threading.Event()
+        self._brain_cancel_event = cancel_event
+        self._barge_in_event.clear()
+        self._stream_turn_active.set()
+
+        def _worker() -> None:
+            first_clause_seen = False
+
+            def _on_clause(clause: str) -> None:
+                nonlocal first_clause_seen
+                if cancel_event.is_set() or self._stop_event.is_set() or self._muted_event.is_set():
+                    return
+                first_clause_seen = True
+                self._speak_queue.put(("__clause__", clause))
+
+            try:
+                res = self.vision.analyze_image(
+                    image_bytes,
+                    user_text,
+                    mime_type=mime_type,
+                    on_clause=_on_clause,
+                    cancel_event=cancel_event,
+                    provider_override=self.backend if self.is_standalone else "auto",
+                )
+                if res.error:
+                    logger.warning("Standalone vision finished with error: %s", res.error)
+            except Exception as exc:
+                logger.exception("Standalone vision turn crashed: %s", exc)
+                log_event("vision_turn_crash", level="ERROR", error=str(exc))
+            finally:
+                self._stream_turn_active.clear()
+                if first_clause_seen and not cancel_event.is_set() and not self._stop_event.is_set():
+                    self._speak_queue.put(("__turn_end__", ""))
+                elif not first_clause_seen and not self._muted_event.is_set() and not self._stop_event.is_set():
+                    self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}"')
+
+        threading.Thread(target=_worker, name="perla-vision-turn", daemon=True).start()
+
     def _handle_screen_request(self, user_text: str) -> None:
-        """Capture macOS screen silently and inject screenshot path into live PTY."""
+        """Run Vision Privacy Guard first, then inspect screen via multimodal VisionClient or PTY file-path."""
+        decision, meta = check_active_screen_privacy()
+        if not decision.allowed:
+            log_event(
+                "vision_privacy_blocked",
+                category=decision.blocked_category,
+                app=meta.get("app_name", ""),
+            )
+            self._hud("action", "Perla · Privacy Protected", decision.reason)
+            if decision.reason and not self._muted_event.is_set():
+                self._speak_queue.put(decision.reason)
+            return
+
         self._hud("screen", "Perla · Watching Screen...", "Looking at your screen...")
+
+        if self.is_standalone:
+            img_bytes, mime_type, cap_meta = capture_vision_image()
+            if not img_bytes:
+                msg = str(cap_meta.get("error") or "Screen capture failed.")
+                self._hud("error", "Perla · Screen Error", msg)
+                if not self._muted_event.is_set():
+                    self._speak_queue.put(msg)
+                return
+            self._hud("screen", "Perla · Inspecting Screen...", user_text or "Inspecting screen...")
+            self.cues.play_send()
+            self._turn_sent_ts = time.monotonic()
+            self._start_standalone_vision_turn(user_text, img_bytes, mime_type=mime_type)
+            return
+
         image_path, err = capture_screen()
         if err or image_path is None:
             msg = err or "Screen capture failed."
@@ -1008,6 +1120,10 @@ class PerlaLivePTY:
                 return
 
             ctx_kind = detect_context_kind(text)
+            if ctx_kind == "document":
+                self._turn_stt_ms = stt_ms
+                self._handle_document_request(text)
+                return
             if ctx_kind is not None:
                 self._turn_stt_ms = stt_ms
                 self._handle_context_request(text, ctx_kind)

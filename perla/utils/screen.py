@@ -24,6 +24,7 @@ _SCREEN_TRIGGER_PATTERNS = (
     r"\bread\s+(?:my\s+|the\s+)?screen\b",
     r"\bwhat(?:'s|s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen\b",
     r"\b(?:yeh|ye|is|this)\s+error\s+dekho\b",
+    r"\b(?:yeh|ye|is)\s+error\s+ko\s+(?:samjhao|samjha\s+do|explain\s+karo|batao)\b",
     r"\b(?:take|capture)\s+(?:a\s+)?screenshot\b",
     r"\bscreenshot\s+(?:le|lo|dekho|lekar)\b",
 )
