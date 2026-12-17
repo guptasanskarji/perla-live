@@ -45,7 +45,7 @@ class AudioCapture:
         prefer_builtin_mic: bool = True,
         hardware_aec: bool = True,
         aec_binary: Optional[Path] = None,
-        max_queue_chunks: int = 200,
+        max_queue_chunks: int = 30,
     ) -> None:
         self.sample_rate = int(sample_rate)
         self.channels = int(channels)
@@ -54,10 +54,11 @@ class AudioCapture:
         self.prefer_builtin_mic = bool(prefer_builtin_mic)
         self.hardware_aec = bool(hardware_aec)
         self.aec_binary = Path(aec_binary) if aec_binary is not None else _DEFAULT_AEC_BINARY
+        self.max_queue_chunks = int(max_queue_chunks)
 
         self._hw_sample_rate: int = self.sample_rate
         self._pending: np.ndarray = np.empty(0, dtype=np.int16)
-        self._queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=max_queue_chunks)
+        self._queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=self.max_queue_chunks)
         self._lock = threading.Lock()
         self._stream: Optional[sd.InputStream] = None
         self._aec_proc: Optional[subprocess.Popen[bytes]] = None
@@ -244,6 +245,21 @@ class AudioCapture:
                 self._queue.get_nowait()
             except queue.Empty:
                 break
+
+    def drain_keep_tail(self, keep_chunks: int = 4) -> None:
+        """Drain stale queued chunks while keeping only the latest ``keep_chunks`` chunks."""
+        keep = max(0, int(keep_chunks))
+        if keep == 0:
+            self.drain()
+            return
+        chunks: list[np.ndarray] = []
+        while True:
+            try:
+                chunks.append(self._queue.get_nowait())
+            except queue.Empty:
+                break
+        for chunk in chunks[-keep:]:
+            self._enqueue_chunk(chunk)
 
     def stop(self) -> None:
         """Stop and close the active AEC subprocess or PortAudio input stream cleanly."""

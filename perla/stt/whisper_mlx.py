@@ -227,6 +227,78 @@ def has_repetition_loop(text: str) -> bool:
     return False
 
 
+def _clean_stray_scripts(text: str) -> str:
+    """Strip minor stray-script artifacts (<40% of non-space chars); reject utterances with >=40%."""
+    non_space = [ch for ch in text if not ch.isspace()]
+    if not non_space:
+        return ""
+    stray_count = len(_STRAY_SCRIPT_RE.findall(text))
+    if stray_count == 0:
+        return text
+    if (stray_count / len(non_space)) >= 0.40:
+        return ""
+    stripped = _STRAY_SCRIPT_RE.sub("", text)
+    return re.sub(r"\s{2,}", " ", stripped).strip()
+
+
+def filter_segments(
+    text: str,
+    segments: Optional[list[dict[str, Any]]] = None,
+    strict_segments: bool = True,
+) -> str:
+    """Filter Whisper output per-segment so one noisy tail segment never nukes a clean sentence.
+
+    Returns cleaned text or ``""`` when the entire utterance is silence/hallucination.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+
+    if strict_segments and segments:
+        dict_segs = [seg for seg in segments if isinstance(seg, dict)]
+        if dict_segs:
+            kept: list[dict[str, Any]] = []
+            for seg in dict_segs:
+                no_speech = seg.get("no_speech_prob")
+                comp_ratio = seg.get("compression_ratio")
+                avg_logprob = seg.get("avg_logprob")
+
+                drop = False
+                if (
+                    no_speech is not None
+                    and avg_logprob is not None
+                    and float(no_speech) > 0.85
+                    and float(avg_logprob) < -1.0
+                ):
+                    drop = True
+                elif comp_ratio is not None and float(comp_ratio) > 2.8:
+                    drop = True
+                elif avg_logprob is not None and float(avg_logprob) < -1.5:
+                    drop = True
+
+                if not drop:
+                    kept.append(seg)
+
+            if not kept:
+                return ""
+
+            seg_texts = [str(seg.get("text", "")).strip() for seg in kept if str(seg.get("text", "")).strip()]
+            if seg_texts:
+                cleaned = " ".join(seg_texts).strip()
+
+    cleaned = _clean_stray_scripts(cleaned)
+    if not cleaned:
+        return ""
+
+    if cleaned.lower().strip() in _SILENCE_PHANTOMS:
+        return ""
+
+    if has_repetition_loop(cleaned):
+        return ""
+
+    return cleaned
+
+
 def is_hallucination(
     text: str,
     segments: Optional[list[dict[str, Any]]] = None,
@@ -313,7 +385,7 @@ class WhisperMLXEngine:
         wake_model: Optional[str] = None,
         batch_size: int = 12,
         language: Optional[str] = "en",
-        task: str = "translate",
+        task: str = "transcribe",
         romanize_devanagari: bool = True,
         initial_prompt: Optional[str] = None,
         wake_prompt: Optional[str] = "Hey Perla, Perla.",
@@ -358,9 +430,11 @@ class WhisperMLXEngine:
         silent = np.zeros(8000, dtype=np.float32)
         warm_kwargs: dict[str, Any] = {
             "path_or_hf_repo": self._model_path,
+            "task": self.task,
+            "temperature": 0.0,
             "condition_on_previous_text": False,
         }
-        if self.language:
+        if self.task != "translate" and self.language:
             warm_kwargs["language"] = self.language
         try:
             mlx_whisper.transcribe(silent, **warm_kwargs)
@@ -375,6 +449,7 @@ class WhisperMLXEngine:
                     path_or_hf_repo=self._wake_model_path,
                     language="en",
                     task="transcribe",
+                    temperature=0.0,
                     condition_on_previous_text=False,
                 )
             except Exception as exc:
@@ -408,6 +483,7 @@ class WhisperMLXEngine:
                 "path_or_hf_repo": self._wake_model_path or self._model_path or self.wake_model or self.model,
                 "language": "en",
                 "task": "transcribe",
+                "temperature": 0.0,
                 "condition_on_previous_text": False,
                 "no_speech_threshold": 0.85,
                 "compression_ratio_threshold": 2.4,
@@ -420,6 +496,7 @@ class WhisperMLXEngine:
             kwargs = {
                 "path_or_hf_repo": self._model_path or self.model,
                 "task": self.task,
+                "temperature": 0.0,
                 "condition_on_previous_text": False,
                 "no_speech_threshold": 0.6,
                 "compression_ratio_threshold": 2.4,
@@ -431,11 +508,13 @@ class WhisperMLXEngine:
                 kwargs["initial_prompt"] = self.initial_prompt
 
         result = self._mlx_whisper.transcribe(audio_f32, **kwargs)
-        text = str(result.get("text", "")).strip() if isinstance(result, dict) else str(result).strip()
+        raw_text = str(result.get("text", "")).strip() if isinstance(result, dict) else str(result).strip()
         segments = result.get("segments") if isinstance(result, dict) else None
 
-        if is_hallucination(text, segments=segments, strict_segments=not fast_wake):
-            logger.debug("Filtered Whisper hallucination: %r", text)
+        text = filter_segments(raw_text, segments=segments, strict_segments=not fast_wake)
+        if not text:
+            if raw_text:
+                logger.debug("Filtered Whisper hallucination: %r", raw_text)
             return ""
 
         if self.romanize_devanagari and _DEVANAGARI_RE.search(text):

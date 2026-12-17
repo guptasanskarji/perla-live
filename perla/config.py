@@ -41,7 +41,7 @@ class STTConfig:
     wake_model: Optional[str] = "mlx-community/whisper-small-mlx"
     batch_size: int = 12
     language: Optional[str] = "en"
-    task: str = "translate"
+    task: str = "transcribe"
     romanize_devanagari: bool = True
     initial_prompt: Optional[str] = (
         "Hey Perla, Perla, agy, Antigravity, Claude Code, terminal, GitHub, repo, "

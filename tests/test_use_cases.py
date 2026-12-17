@@ -30,7 +30,12 @@ from perla.actions.safety import RiskLevel, SafetyGate
 from perla.audio.capture import AudioCapture
 from perla.config import load_config
 from perla.live_pty import PerlaLivePTY, _sanitize_pty_prompt, is_self_echo
-from perla.stt.whisper_mlx import WhisperMLXEngine, devanagari_to_roman, is_hallucination
+from perla.stt.whisper_mlx import (
+    WhisperMLXEngine,
+    devanagari_to_roman,
+    filter_segments,
+    is_hallucination,
+)
 from perla.tts.text_cleaner import clean_for_speech, split_sentences
 from perla.ui.hud import PerlaHUD
 from perla.utils.context import ActiveContext, build_context_prompt, detect_context_kind
@@ -61,10 +66,11 @@ class TestUserConfigContract:
         assert 0.001 <= cfg.wake.speech_threshold <= 0.004
         assert cfg.conversation.vad_threshold <= 0.35
 
-        # Dual-model Whisper + English/Roman Hinglish contract
+        # Dual-model Whisper + single-pass English/Roman Hinglish contract
         assert "whisper-large-v3-turbo" in cfg.stt.model
         assert cfg.stt.wake_model and "whisper-small" in cfg.stt.wake_model
-        assert cfg.stt.task == "translate"
+        assert cfg.stt.language == "en"
+        assert cfg.stt.task == "transcribe"
         assert cfg.stt.romanize_devanagari is True
         assert cfg.stt.initial_prompt and "hey perla" in cfg.stt.initial_prompt.lower()
 
@@ -146,6 +152,7 @@ class TestCoreVoicePipelineUseCases:
         assert captured["path_or_hf_repo"] == "mlx-community/whisper-small-mlx"
         assert captured["language"] == "en"
         assert captured["task"] == "transcribe"
+        assert captured["temperature"] == 0.0
         # fast_wake uses ONLY the focused short wake_prompt (never leaks "batao"/"Hinglish")
         assert captured["initial_prompt"] == "Hey Perla, Perla."
         assert "batao" not in captured["initial_prompt"].lower()
@@ -153,23 +160,24 @@ class TestCoreVoicePipelineUseCases:
         assert captured["no_speech_threshold"] == 0.85
         assert captured["logprob_threshold"] == -1.5
 
-        # Soft wake speech with borderline avg_logprob is NOT discarded during fast_wake
+        # Soft wake speech with low avg_logprob is NOT discarded during fast_wake
         class SoftWakeMLX:
             @staticmethod
             def transcribe(audio, **kwargs):
-                return {"text": "Hey Perla", "segments": [{"avg_logprob": -1.35, "no_speech_prob": 0.72}]}
+                return {"text": "Hey Perla", "segments": [{"avg_logprob": -1.6, "no_speech_prob": 0.72}]}
 
         stt._mlx_whisper = SoftWakeMLX()
         assert stt.transcribe(np.zeros(1600, dtype=np.int16), fast_wake=True) == "Hey Perla"
-        # Same borderline segment is still filtered in strict primary mode
+        # Same low-confidence segment is still filtered in strict primary mode
         assert stt.transcribe(np.zeros(1600, dtype=np.int16), fast_wake=False) == ""
 
-        # Primary query mode uses large-v3-turbo + translate + full initial_prompt
+        # Primary query mode uses large-v3-turbo + single-pass temperature=0.0 + full initial_prompt
         stt._mlx_whisper = FakeMLX()
         captured.clear()
         stt.transcribe(np.zeros(1600, dtype=np.int16), fast_wake=False)
         assert captured["path_or_hf_repo"] == "mlx-community/whisper-large-v3-turbo"
         assert captured["task"] == "translate"
+        assert captured["temperature"] == 0.0
         assert "language" not in captured
         assert captured["initial_prompt"] == "Hey Perla, Perla, agy, Antigravity, Hinglish, batao"
         assert captured["no_speech_threshold"] == 0.6
@@ -210,6 +218,191 @@ class TestCoreVoicePipelineUseCases:
         assert c1 is not None and c1.shape == (1280,) and c1.dtype == np.int16
         assert c2 is not None and c2.shape == (1280,) and c2.dtype == np.int16
         assert cap.read_chunk() is None
+
+    def test_single_pass_temperature_zero_and_per_segment_filtering(self):
+        captured: list[dict] = []
+
+        class FakeMLX:
+            @staticmethod
+            def transcribe(audio, **kwargs):
+                captured.append(dict(kwargs))
+                return {
+                    "text": "Hey Perla check my screen and explain this error ... uh",
+                    "segments": [
+                        {
+                            "text": "Hey Perla check my screen and explain this error",
+                            "no_speech_prob": 0.08,
+                            "avg_logprob": -0.25,
+                            "compression_ratio": 1.3,
+                        },
+                        {
+                            "text": "... uh",
+                            "no_speech_prob": 0.92,
+                            "avg_logprob": -1.6,
+                            "compression_ratio": 1.1,
+                        },
+                    ],
+                }
+
+        # Default task="transcribe" + language="en" + temperature=0.0 on BOTH primary & fast_wake
+        stt = WhisperMLXEngine(
+            model="mlx-community/whisper-large-v3-turbo",
+            wake_model="mlx-community/whisper-small-mlx",
+            initial_prompt="Hey Perla, Perla, agy",
+        )
+        stt._mlx_whisper = FakeMLX()
+        stt._loaded = True
+
+        out_primary = stt.transcribe(np.zeros(1600, dtype=np.int16), fast_wake=False)
+        assert out_primary == "Hey Perla check my screen and explain this error"
+        assert captured[-1]["task"] == "transcribe"
+        assert captured[-1]["language"] == "en"
+        assert captured[-1]["temperature"] == 0.0
+
+        out_wake = stt.transcribe(np.zeros(1600, dtype=np.int16), fast_wake=True)
+        assert "Hey Perla" in out_wake
+        assert captured[-1]["task"] == "transcribe"
+        assert captured[-1]["language"] == "en"
+        assert captured[-1]["temperature"] == 0.0
+
+        # Direct filter_segments checks: keeps clean segments, drops noisy tail or high compression_ratio
+        kept = filter_segments(
+            "Check git status and run pytest trailing noise",
+            segments=[
+                {"text": "Check git status and run pytest", "no_speech_prob": 0.12, "avg_logprob": -0.35, "compression_ratio": 1.2},
+                {"text": "trailing noise", "no_speech_prob": 0.92, "avg_logprob": -1.6, "compression_ratio": 1.0},
+            ],
+            strict_segments=True,
+        )
+        assert kept == "Check git status and run pytest"
+
+        # High no_speech_prob alone with confident avg_logprob (-0.5) is NOT falsely dropped
+        assert (
+            filter_segments(
+                "Haan kar do",
+                segments=[{"text": "Haan kar do", "no_speech_prob": 0.88, "avg_logprob": -0.5, "compression_ratio": 1.1}],
+                strict_segments=True,
+            )
+            == "Haan kar do"
+        )
+        # All segments noisy -> dropped cleanly
+        assert (
+            filter_segments(
+                "garbled noise",
+                segments=[{"text": "garbled noise", "no_speech_prob": 0.91, "avg_logprob": -1.2, "compression_ratio": 1.1}],
+                strict_segments=True,
+            )
+            == ""
+        )
+        assert (
+            filter_segments(
+                "looped junk",
+                segments=[{"text": "looped junk", "no_speech_prob": 0.1, "avg_logprob": -0.3, "compression_ratio": 3.1}],
+                strict_segments=True,
+            )
+            == ""
+        )
+
+    def test_filter_segments_stray_script_strip_vs_full_reject(self):
+        # Minor stray script (<40% of non-space chars) is stripped while keeping clean English/Hinglish
+        cleaned = filter_segments("Check my screen 대다 and fix the bug please")
+        assert cleaned == "Check my screen and fix the bug please"
+
+        # Majority stray script (>=40% of non-space chars) rejects the entire utterance
+        assert filter_segments("감사합니다 정말 고맙습니다") == ""
+        assert filter_segments("ok 감사합니다") == ""
+
+    def test_audio_capture_bounded_ring_and_drain_keep_tail(self):
+        cap = AudioCapture(sample_rate=16000, chunk_size=1280)
+        assert cap.max_queue_chunks == 30
+        assert cap._queue.maxsize == 30
+
+        # Push 45 tagged chunks -> bounded ring retains ONLY the newest 30 (indices 15..44)
+        for i in range(45):
+            cap._enqueue_chunk(np.full(1280, i, dtype=np.int16))
+        assert cap._queue.qsize() == 30
+
+        # drain_keep_tail(4) discards stale chunks and keeps ONLY the newest 4 in exact order (41..44)
+        cap.drain_keep_tail(4)
+        remaining = []
+        while (c := cap.read_chunk()) is not None:
+            remaining.append(int(c[0]))
+        assert remaining == [41, 42, 43, 44]
+
+    def test_record_utterance_adaptive_endpointing_one_word_and_no_mid_utterance_abort(self, tmp_path: Path):
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text(
+            "ui:\n  enabled: false\nconversation:\n  vad_enabled: true\n"
+            "  silence_threshold: 0.0025\n  silence_duration: 1.25\n  vad_threshold: 0.30\n"
+        )
+        app = PerlaLivePTY(load_config(cfg_path), tmp_path, backend="agy", config_path=cfg_path)
+        app.hud = MagicMock()
+
+        voice_chunk = np.full(1280, 4000, dtype=np.int16)   # ~0.12 RMS (80ms)
+        silent_chunk = np.zeros(1280, dtype=np.int16)       # 0.0 RMS (80ms)
+
+        # Fake Silero VAD tracking calls (proves continuous feed even on silent chunks + min_speech_ms=96)
+        vad_calls: list[float] = []
+        has_speech_kwargs: list[dict] = []
+
+        class FakeVAD:
+            is_loaded = True
+
+            def reset(self):
+                pass
+
+            def speech_prob(self, chunk, sample_rate=16000):
+                rms = float(np.sqrt(np.mean((chunk.astype(np.float32) / 32768.0) ** 2)))
+                vad_calls.append(rms)
+                return 0.9 if rms > 0.01 else 0.05
+
+            def has_speech(self, audio, threshold=0.3, min_speech_ms=160, sample_rate=16000):
+                has_speech_kwargs.append({"threshold": threshold, "min_speech_ms": min_speech_ms})
+                return True
+
+        app.vad = FakeVAD()  # type: ignore[assignment]
+
+        # 1) Continuous VAD: silent chunk (rms < threshold) STILL feeds vad.speech_prob!
+        assert app._is_speech_chunk(silent_chunk, rms_threshold=0.0025, vad_threshold=0.30, use_vad=True) is False
+        assert len(vad_calls) == 1 and vad_calls[0] == 0.0
+
+        # 2) Crisp 1-word utterance ("haan" = 1 voice chunk = 80ms) is captured (onset_frames=1, min_speech_ms=96)
+        #    and submits via adaptive endpointing after <=0.80s silence (10 silent chunks = 0.80s), NOT 1.25s!
+        short_stream = [silent_chunk, voice_chunk] + [silent_chunk] * 20
+        for c in short_stream:
+            app.capture._enqueue_chunk(c)
+        short_audio = app._record_utterance(wait_timeout=3.0, silence_duration=1.25)
+        assert short_audio is not None
+        # 2 pre_roll chunks (silent+voice) + 10 silent chunks = 12 chunks (0.96s) — ended at 0.80s silence!
+        assert len(short_audio) == 12 * 1280
+        assert has_speech_kwargs[-1]["min_speech_ms"] == 96
+
+        # 3) Longer utterance (speech_elapsed >= 3.5s) gets full 1.25s breathing pause (16 silent chunks = 1.28s)
+        app.capture.drain()
+        # 46 voice chunks (~3.68s) + 20 silent chunks; with adaptive threshold, should wait 16 silent chunks (>=1.25s)
+        long_chunks = iter([voice_chunk] * 46 + [silent_chunk] * 20)
+        app.capture.read_chunk = lambda timeout=0.0: next(long_chunks, None)  # type: ignore[method-assign]
+        long_audio = app._record_utterance(wait_timeout=3.0, silence_duration=1.25)
+        assert long_audio is not None
+        # 46 voice + 16 silent = 62 chunks (4.96s; 16 * 0.08s = 1.28s >= 1.25s)
+        assert len(long_audio) == 62 * 1280
+
+        # 4) Prevent mid-utterance abort: if _is_speaking flips True AFTER speech_started, keep recording until pause
+        mid_chunks = iter([voice_chunk, voice_chunk, voice_chunk] + [silent_chunk] * 12)
+        chunk_idx = {"n": 0}
+
+        def _read_and_flip(timeout=0.0):
+            c = next(mid_chunks, None)
+            chunk_idx["n"] += 1
+            if chunk_idx["n"] == 2:
+                app._is_speaking.set()
+            return c
+
+        app.capture.read_chunk = _read_and_flip  # type: ignore[method-assign]
+        mid_audio = app._record_utterance(wait_timeout=3.0, silence_duration=1.25)
+        app._is_speaking.clear()
+        assert mid_audio is not None
+        assert len(mid_audio) == 13 * 1280  # All 3 voice chunks + 10 silence chunks captured cleanly!
 
 
 # =============================================================================

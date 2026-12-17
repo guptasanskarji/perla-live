@@ -31,8 +31,9 @@ stt:
   # Fast lightweight model kept warm in memory solely for standby "Hey Perla" checks (~150ms)
   wake_model: "mlx-community/whisper-small-mlx"
   language: "en"
-  # "translate" outputs clean English most of the time; any leftover Devanagari is romanized to Hinglish
-  task: "translate"
+  # "transcribe" with language="en" runs a single fast encoder pass for Roman English/Hinglish;
+  # any leftover Devanagari is romanized automatically ("translate" still works if explicitly set)
+  task: "transcribe"
   romanize_devanagari: true
   initial_prompt: "Hey Perla, Perla, agy, Antigravity, Claude Code, terminal, GitHub, repo, Python, git, macOS, Hinglish, batao, kar do, rehne do, switch to Claude, switch to AGY, new chat."
 

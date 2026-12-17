@@ -367,14 +367,13 @@ class PerlaLivePTY:
         vad_threshold: float,
         use_vad: bool = True,
     ) -> bool:
-        """Two-stage gate: ultra-fast RMS floor first, then Silero ONNX human-speech VAD."""
+        """Two-stage gate: continuously feed Silero ONNX VAD so LSTM state stays fresh, gated by RMS floor."""
         f32 = chunk.astype(np.float32) / 32768.0
         rms = float(np.sqrt(np.mean(f32 ** 2)))
-        if rms < rms_threshold:
-            return False
         if use_vad and self.config.conversation.vad_enabled and self.vad.is_loaded:
-            return self.vad.speech_prob(chunk, sample_rate=self.config.audio.sample_rate) >= vad_threshold
-        return True
+            prob = self.vad.speech_prob(chunk, sample_rate=self.config.audio.sample_rate)
+            return (rms >= rms_threshold) and (prob >= vad_threshold)
+        return rms >= rms_threshold
 
     def _drain_speak_queue(self) -> None:
         while True:
@@ -573,43 +572,46 @@ class PerlaLivePTY:
 
     def _dispatch_user_query(self, text: str, stt_ms: Optional[float] = None) -> None:
         """Route user speech: instant local commands (~1ms) -> screen -> fast context -> live LLM PTY."""
-        t0 = time.monotonic()
-        cmd_res = self.commands.handle(text)
-        if cmd_res.matched:
-            exec_ms = (time.monotonic() - t0) * 1000.0
-            self.profiler.record(
-                mode="instant",
-                backend=self.backend,
-                stt_ms=stt_ms,
-                total_ms=(stt_ms or 0.0) + exec_ms,
-                action=cmd_res.action_desc or text[:40],
-            )
-            if cmd_res.needs_confirmation or cmd_res.dry_run or not cmd_res.executed:
-                self._hud("action", "Perla · Action", cmd_res.message)
-                if cmd_res.message and not self._muted_event.is_set():
-                    self._speak_queue.put(cmd_res.message)
-            else:
-                self._hud("action", "Perla · Done", cmd_res.action_desc or cmd_res.message)
-                if self.config.conversation.continuous_mode and self.modes.allow_follow_up:
-                    self._follow_up_event.set()
-            return
+        try:
+            t0 = time.monotonic()
+            cmd_res = self.commands.handle(text)
+            if cmd_res.matched:
+                exec_ms = (time.monotonic() - t0) * 1000.0
+                self.profiler.record(
+                    mode="instant",
+                    backend=self.backend,
+                    stt_ms=stt_ms,
+                    total_ms=(stt_ms or 0.0) + exec_ms,
+                    action=cmd_res.action_desc or text[:40],
+                )
+                if cmd_res.needs_confirmation or cmd_res.dry_run or not cmd_res.executed:
+                    self._hud("action", "Perla · Action", cmd_res.message)
+                    if cmd_res.message and not self._muted_event.is_set():
+                        self._speak_queue.put(cmd_res.message)
+                else:
+                    self._hud("action", "Perla · Done", cmd_res.action_desc or cmd_res.message)
+                    if self.config.conversation.continuous_mode and self.modes.allow_follow_up:
+                        self._follow_up_event.set()
+                return
 
-        if is_screen_request(text):
+            if is_screen_request(text):
+                self._turn_stt_ms = stt_ms
+                self._handle_screen_request(text)
+                return
+
+            ctx_kind = detect_context_kind(text)
+            if ctx_kind is not None:
+                self._turn_stt_ms = stt_ms
+                self._handle_context_request(text, ctx_kind)
+                return
+
             self._turn_stt_ms = stt_ms
-            self._handle_screen_request(text)
-            return
-
-        ctx_kind = detect_context_kind(text)
-        if ctx_kind is not None:
-            self._turn_stt_ms = stt_ms
-            self._handle_context_request(text, ctx_kind)
-            return
-
-        self._turn_stt_ms = stt_ms
-        self._turn_sent_ts = time.monotonic()
-        self._hud("processing", "Perla · Thinking...", text)
-        self.cues.play_send()
-        self._inject_prompt(self.modes.format_prompt(text))
+            self._turn_sent_ts = time.monotonic()
+            self._hud("processing", "Perla · Thinking...", text)
+            self.cues.play_send()
+            self._inject_prompt(self.modes.format_prompt(text))
+        finally:
+            self.capture.drain_keep_tail(4)
 
     def _inject_prompt(self, text: str) -> None:
         """Type spoken text directly into the live `agy`/`claude` PTY and press Enter."""
@@ -623,7 +625,7 @@ class PerlaLivePTY:
             try:
                 # Send text first, brief pause so TUI input box absorbs it, then Enter (\r)
                 os.write(fd, clean.encode("utf-8"))
-                time.sleep(0.15)
+                time.sleep(0.05)
                 os.write(fd, b"\r")
             except OSError as e:
                 logger.debug("PTY inject failed: %s", e)
@@ -740,7 +742,13 @@ class PerlaLivePTY:
             else:
                 self._last_spoken_at = time.monotonic()
                 self.capture.drain()
-                time.sleep(0.4 if is_using_builtin_speakers() else 0.25)
+                if self.capture.using_hardware_aec:
+                    drain_delay = 0.15
+                elif is_using_builtin_speakers():
+                    drain_delay = 0.4
+                else:
+                    drain_delay = 0.25
+                time.sleep(drain_delay)
                 self.capture.drain()
                 self._is_speaking.clear()
                 if (
@@ -890,7 +898,11 @@ class PerlaLivePTY:
         silence_elapsed = 0.0
         speech_elapsed = len(recorded) * chunk_sec
 
-        while not self._stop_event.is_set() and not self._is_speaking.is_set() and not self._muted_event.is_set():
+        while (
+            not self._stop_event.is_set()
+            and not self._muted_event.is_set()
+            and (speech_started or not self._is_speaking.is_set())
+        ):
             chunk = self.capture.read_chunk()
             if chunk is None:
                 time.sleep(0.01)
@@ -914,8 +926,8 @@ class PerlaLivePTY:
                     pre_roll.pop(0)
                 if is_voice:
                     onset_frames += 1
-                    # Require 2 consecutive speech chunks (~160ms) so chime tails/clicks don't misfire
-                    if onset_frames >= 2:
+                    # 1 speech chunk (~80ms) preserves crisp 1-word answers ("yes", "haan", "ok", "krdo")
+                    if onset_frames >= 1:
                         speech_started = True
                         recorded.extend(pre_roll)
                         silence_elapsed = 0.0
@@ -932,7 +944,10 @@ class PerlaLivePTY:
                     silence_elapsed = 0.0
                 else:
                     silence_elapsed += chunk_sec
-                if silence_elapsed >= silence_duration or speech_elapsed >= max_sec:
+                effective_silence = (
+                    min(silence_duration, 0.80) if speech_elapsed < 3.5 else silence_duration
+                )
+                if (silence_elapsed + 1e-6) >= effective_silence or speech_elapsed >= max_sec:
                     break
 
         if not recorded:
@@ -941,7 +956,11 @@ class PerlaLivePTY:
         audio = np.concatenate(recorded)
         # Final Silero VAD utterance check so non-speech noise never reaches Whisper
         if cfg.conversation.vad_enabled and self.vad.is_loaded:
-            if not self.vad.has_speech(audio, threshold=vad_thresh, min_speech_ms=160, sample_rate=sr):
+            if not self.vad.has_speech(audio, threshold=vad_thresh, min_speech_ms=96, sample_rate=sr):
+                logger.warning(
+                    "Dropped utterance (%s)",
+                    f"record_vad_below_96ms audio_sec={len(audio) / sr:.2f}",
+                )
                 return None
         return audio
 
@@ -1063,15 +1082,22 @@ class PerlaLivePTY:
                         silence_duration=conv_cfg.silence_duration,
                     )
                     if audio is None:
+                        logger.warning("Dropped utterance (%s)", "ptt_no_speech_recorded")
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
                         continue
                     self._hud("processing", "Perla · Transcribing...", "Typing your prompt...")
                     stt_t0 = time.monotonic()
                     query = self.stt.transcribe(audio, sample_rate=sr)
                     stt_ms = (time.monotonic() - stt_t0) * 1000.0
-                    if not query or self._handle_quick_command(query):
+                    if not query:
+                        logger.warning(
+                            "Dropped utterance (%s)",
+                            f"ptt_empty_stt stt_ms={int(stt_ms)} audio_sec={len(audio) / sr:.2f}",
+                        )
                         if not self._muted_event.is_set():
-                            self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+                            self._hud("action", "Perla · Didn't catch that", "Dobara bol do...")
+                        continue
+                    if self._handle_quick_command(query):
                         continue
                     self._dispatch_user_query(query, stt_ms=stt_ms)
                     continue
@@ -1098,14 +1124,19 @@ class PerlaLivePTY:
                     text = self.stt.transcribe(audio, sample_rate=sr)
                     stt_ms = (time.monotonic() - stt_t0) * 1000.0
                     if not text:
-                        self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+                        logger.warning(
+                            "Dropped utterance (%s)",
+                            f"follow_up_empty_stt stt_ms={int(stt_ms)} audio_sec={len(audio) / sr:.2f}",
+                        )
+                        if not self._muted_event.is_set():
+                            self._hud("action", "Perla · Didn't catch that", "Dobara bol do...")
                         continue
                     if is_self_echo(
                         text,
                         self._last_spoken_text,
                         time.monotonic() - self._last_spoken_at,
                     ):
-                        logger.info("Ignored self-echo snippet: %r", text)
+                        logger.warning("Dropped utterance (%s)", f"self_echo text={text!r}")
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
                         continue
                     if self._handle_quick_command(text):
@@ -1161,6 +1192,10 @@ class PerlaLivePTY:
 
                 self.vad.reset()
                 if (speech_elapsed - silence_elapsed) < wake_cfg.min_speech_seconds:
+                    logger.warning(
+                        "Dropped utterance (%s)",
+                        f"wake_too_short speech_sec={max(0.0, speech_elapsed - silence_elapsed):.2f}",
+                    )
                     continue
 
                 audio = np.concatenate(recorded)
@@ -1168,19 +1203,31 @@ class PerlaLivePTY:
                     if not self.vad.has_speech(
                         audio, threshold=conv_cfg.vad_threshold, min_speech_ms=160, sample_rate=sr
                     ):
+                        logger.warning(
+                            "Dropped utterance (%s)",
+                            f"wake_vad_rejected audio_sec={len(audio) / sr:.2f}",
+                        )
                         continue
 
                 stt_t0 = time.monotonic()
                 text = self.stt.transcribe(audio, sample_rate=sr, fast_wake=True)
                 wake_stt_ms = (time.monotonic() - stt_t0) * 1000.0
                 if not text:
+                    logger.warning("Dropped utterance (%s)", f"wake_empty_stt stt_ms={int(wake_stt_ms)}")
+                    if wake_stt_ms > 400:
+                        self.capture.drain_keep_tail(4)
                     continue
 
                 matched, remainder = match_wake_phrase(
                     text, phrase=wake_cfg.phrase, aliases=wake_cfg.aliases
                 )
                 if not matched:
-                    logger.warning("Wake check unmatched (%dms): %r", int(wake_stt_ms), text)
+                    logger.warning(
+                        "Dropped utterance (%s)",
+                        f"wake_unmatched stt_ms={int(wake_stt_ms)} text={text!r}",
+                    )
+                    if wake_stt_ms > 400:
+                        self.capture.drain_keep_tail(4)
                     continue
 
                 if remainder:
@@ -1202,15 +1249,22 @@ class PerlaLivePTY:
                         silence_duration=conv_cfg.silence_duration,
                     )
                     if audio is None:
+                        logger.warning("Dropped utterance (%s)", "post_wake_no_speech_recorded")
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
                         continue
                     self._hud("processing", "Perla · Transcribing...", "Typing your prompt...")
                     stt_t0 = time.monotonic()
                     query = self.stt.transcribe(audio, sample_rate=sr)
                     query_stt_ms = (time.monotonic() - stt_t0) * 1000.0
-                    if not query or self._handle_quick_command(query):
+                    if not query:
+                        logger.warning(
+                            "Dropped utterance (%s)",
+                            f"post_wake_empty_stt stt_ms={int(query_stt_ms)} audio_sec={len(audio) / sr:.2f}",
+                        )
                         if not self._muted_event.is_set():
-                            self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+                            self._hud("action", "Perla · Didn't catch that", "Dobara bol do...")
+                        continue
+                    if self._handle_quick_command(query):
                         continue
                     self._dispatch_user_query(query, stt_ms=query_stt_ms)
             except Exception as exc:
