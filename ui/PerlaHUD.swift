@@ -208,6 +208,7 @@ final class LivingPearlOrbView: NSView {
     private var animTimer: Timer?
 
     var onOrbClicked: (() -> Void)?
+    var onDragBegan: (() -> Void)?
     var onDragEnded: (() -> Void)?
 
     override var mouseDownCanMoveWindow: Bool { false }
@@ -229,6 +230,7 @@ final class LivingPearlOrbView: NSView {
         trackClickOrDrag(
             in: win,
             initialEvent: event,
+            onDragBegan: { [weak self] in self?.onDragBegan?() },
             onDragEnded: { [weak self] in self?.onDragEnded?() },
             onClick: { [weak self] in self?.onOrbClicked?() }
         )
@@ -522,6 +524,7 @@ final class MiniWaveIndicatorView: NSView {
 final class InteractiveGlassView: NSVisualEffectView {
     var onHoverChanged: ((Bool) -> Void)?
     var onClicked: (() -> Void)?
+    var onDragBegan: (() -> Void)?
     var onDragEnded: (() -> Void)?
     var handleClickAndDrag: Bool = false
 
@@ -560,6 +563,7 @@ final class InteractiveGlassView: NSVisualEffectView {
         trackClickOrDrag(
             in: win,
             initialEvent: event,
+            onDragBegan: { [weak self] in self?.onDragBegan?() },
             onDragEnded: { [weak self] in self?.onDragEnded?() },
             onClick: { [weak self] in self?.onClicked?() }
         )
@@ -654,10 +658,13 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var currentOrbLocalCenter: NSPoint = .zero
     private var expandToRight: Bool = false
     private var isProgrammaticMove: Bool = false
+    private var isDragging: Bool = false
     private var hoverExitWork: DispatchWorkItem?
     private var bubbleHideWork: DispatchWorkItem?
     private var dragSettleWork: DispatchWorkItem?
     private var copiedFlashWork: DispatchWorkItem?
+    private var collapseWork: DispatchWorkItem?
+    private var glideTimer: Timer?
 
     private let orbDiameter: CGFloat = 66.0
     private let badgeSize: CGFloat = 24.0
@@ -760,22 +767,78 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             y: panel.frame.minY + currentOrbLocalCenter.y
         )
         orbAnchorCenter = newCenter
+        // Never fight the user's cursor while actively dragging!
+        guard !isDragging else { return }
         dragSettleWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             self?.finishDragAndSnap()
         }
         dragSettleWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+    }
+
+    private func handleDragBegan() {
+        isDragging = true
+        stopGlide()
+        dragSettleWork?.cancel()
+        dragSettleWork = nil
     }
 
     private func finishDragAndSnap() {
+        isDragging = false
         dragSettleWork?.cancel()
         dragSettleWork = nil
         guard let current = orbAnchorCenter else { return }
         let snapped = applyMagneticEdgeSnap(for: current)
         orbAnchorCenter = snapped
         saveOrbPosition()
-        refreshLayout(animated: true)
+        refreshLayout(animated: true, glideOrigin: true)
+    }
+
+    private func stopGlide() {
+        glideTimer?.invalidate()
+        glideTimer = nil
+    }
+
+    /// Silky 60 FPS cubic ease-out glide for magnetic edge snap and reset position (zero AppKit resize stutter).
+    private func glidePanelOrigin(to targetOrigin: NSPoint, duration: TimeInterval = 0.24) {
+        stopGlide()
+        let startOrigin = panel.frame.origin
+        let dx = targetOrigin.x - startOrigin.x
+        let dy = targetOrigin.y - startOrigin.y
+        if hypot(dx, dy) < 1.0 {
+            isProgrammaticMove = true
+            panel.setFrameOrigin(targetOrigin)
+            isProgrammaticMove = false
+            return
+        }
+
+        isProgrammaticMove = true
+        let startTime = CACurrentMediaTime()
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
+            guard let self = self else {
+                t.invalidate()
+                return
+            }
+            let raw = (CACurrentMediaTime() - startTime) / duration
+            if raw >= 1.0 {
+                t.invalidate()
+                self.glideTimer = nil
+                self.panel.setFrameOrigin(targetOrigin)
+                self.isProgrammaticMove = false
+                return
+            }
+            let p = max(0.0, min(1.0, raw))
+            // Smooth cubic ease-out: fast start, pillow-soft deceleration into snapped edge
+            let eased = 1.0 - pow(1.0 - p, 3.0)
+            let cur = NSPoint(
+                x: startOrigin.x + dx * CGFloat(eased),
+                y: startOrigin.y + dy * CGFloat(eased)
+            )
+            self.panel.setFrameOrigin(cur)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        glideTimer = timer
     }
 
     private func applyMagneticEdgeSnap(for center: NSPoint) -> NSPoint {
@@ -873,6 +936,9 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         bubbleView.onClicked = { [weak self] in
             self?.handleBubbleClicked()
         }
+        bubbleView.onDragBegan = { [weak self] in
+            self?.handleDragBegan()
+        }
         bubbleView.onDragEnded = { [weak self] in
             self?.finishDragAndSnap()
         }
@@ -931,6 +997,9 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         orbView = LivingPearlOrbView(frame: NSRect(x: 0, y: 0, width: orbDiameter, height: orbDiameter))
         orbView.onOrbClicked = { [weak self] in
             self?.handleOrbClicked()
+        }
+        orbView.onDragBegan = { [weak self] in
+            self?.handleDragBegan()
         }
         orbView.onDragEnded = { [weak self] in
             self?.finishDragAndSnap()
@@ -1216,30 +1285,136 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             height: badgeSize
         )
 
+        let wasActionsHidden = actionBar.isHidden
+        let wasBubbleHidden = bubbleView.isHidden
+
         if showActions {
             let barX = toRight ? (orbDiameter + 4.0) : 10.0
             actionBar.frame = NSRect(x: barX, y: (gh - 30) / 2.0, width: 124, height: 30)
+            actionBar.wantsLayer = true
             actionBar.isHidden = false
             bubbleView.isHidden = true
+            if wasActionsHidden, let layer = actionBar.layer {
+                layer.removeAllAnimations()
+                layer.opacity = 1.0
+                let slideDx: CGFloat = toRight ? -10.0 : 10.0
+                let spring = CASpringAnimation(keyPath: "transform")
+                spring.damping = 20.0
+                spring.stiffness = 320.0
+                spring.mass = 0.75
+                spring.fromValue = CATransform3DMakeTranslation(slideDx, 0, 0)
+                spring.toValue = CATransform3DIdentity
+                spring.duration = spring.settlingDuration
+                layer.add(spring, forKey: "actionsSpringIn")
+
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 0.0
+                fade.toValue = 1.0
+                fade.duration = 0.16
+                layer.add(fade, forKey: "actionsFadeIn")
+            }
         } else if showBubble {
             actionBar.isHidden = true
             let bY = max(0, (panelSize.height - bubbleHeight) / 2.0)
             let bX = toRight ? (badgePadSide + orbDiameter + bubbleGap) : 0.0
             bubbleView.frame = NSRect(x: bX, y: bY, width: bubbleWidth, height: bubbleHeight)
             bubbleView.isHidden = false
+            if wasBubbleHidden, let layer = bubbleView.layer {
+                layer.removeAllAnimations()
+                layer.opacity = 1.0
+                layer.transform = CATransform3DIdentity
+                let slideDx: CGFloat = toRight ? -18.0 : 18.0
+                let spring = CASpringAnimation(keyPath: "transform")
+                spring.damping = 20.0
+                spring.stiffness = 300.0
+                spring.mass = 0.80
+                spring.fromValue = CATransform3DConcat(
+                    CATransform3DMakeScale(0.92, 0.92, 1.0),
+                    CATransform3DMakeTranslation(slideDx, 0, 0)
+                )
+                spring.toValue = CATransform3DIdentity
+                spring.duration = spring.settlingDuration
+                layer.add(spring, forKey: "bubbleSpringIn")
+
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 0.0
+                fade.toValue = 1.0
+                fade.duration = 0.18
+                layer.add(fade, forKey: "bubbleFadeIn")
+            }
         } else {
             actionBar.isHidden = true
             bubbleView.isHidden = true
         }
     }
 
-    private func refreshLayout(animated: Bool) {
+    private func refreshLayout(animated: Bool, glideOrigin: Bool = false) {
+        collapseWork?.cancel()
+        collapseWork = nil
+
+        let (_, _, showActions, showBubble, _) = resolveLayout()
+        let wasBubbleVisible = !bubbleView.isHidden
+
+        // Smooth GPU slide-back & fade-out when closing bubble: NEVER shrink window mid-slide (zero orb jump!)
+        if animated && !glideOrigin && wasBubbleVisible && !showBubble && !showActions,
+           let bLayer = bubbleView.layer {
+            let slideDx: CGFloat = expandToRight ? -16.0 : 16.0
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.16)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeIn))
+            bLayer.opacity = 0.0
+            bLayer.transform = CATransform3DConcat(
+                CATransform3DMakeScale(0.93, 0.93, 1.0),
+                CATransform3DMakeTranslation(slideDx, 0, 0)
+            )
+            CATransaction.commit()
+
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.applyInstantPixelLockedLayout(glideOrigin: false)
+            }
+            collapseWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+            return
+        }
+
+        applyInstantPixelLockedLayout(glideOrigin: animated && glideOrigin)
+    }
+
+    private func applyInstantPixelLockedLayout(glideOrigin: Bool) {
         let (panelSize, glassSize, showActions, showBubble, toRight) = resolveLayout()
         expandToRight = toRight
         let orbLocal = orbLocalCenter(panelSize: panelSize, showBubble: showBubble, toRight: toRight)
         currentOrbLocalCenter = orbLocal
         let nextFrame = computeFrame(for: panelSize, orbLocal: orbLocal)
+
+        if let bLayer = bubbleView.layer, !showBubble {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            bLayer.opacity = 1.0
+            bLayer.transform = CATransform3DIdentity
+            CATransaction.commit()
+        }
+
+        if glideOrigin && panel.frame.size == nextFrame.size {
+            // Pure 60 FPS smooth origin glide (edge snap / reset position) with zero resize stutter!
+            layoutSubviews(
+                panelSize: panelSize,
+                glassSize: glassSize,
+                showActions: showActions,
+                showBubble: showBubble,
+                toRight: toRight
+            )
+            glidePanelOrigin(to: nextFrame.origin, duration: 0.24)
+            return
+        }
+
+        // Instant transparent window frame update keeps Circle Orb 100% pixel-locked (0.0px jump!)
+        stopGlide()
         isProgrammaticMove = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        panel.setFrame(nextFrame, display: false)
         layoutSubviews(
             panelSize: panelSize,
             glassSize: glassSize,
@@ -1247,18 +1422,9 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             showBubble: showBubble,
             toRight: toRight
         )
-        if animated {
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.20
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                panel.animator().setFrame(nextFrame, display: true)
-            }, completionHandler: { [weak self] in
-                self?.isProgrammaticMove = false
-            })
-        } else {
-            panel.setFrame(nextFrame, display: true)
-            isProgrammaticMove = false
-        }
+        CATransaction.commit()
+        panel.displayIfNeeded()
+        isProgrammaticMove = false
     }
 
     private func setupMenuBar() {
@@ -1424,7 +1590,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func onMenuResetPosition() {
         orbAnchorCenter = nil
         saveOrbPosition()
-        refreshLayout(animated: true)
+        refreshLayout(animated: true, glideOrigin: true)
     }
 
     @objc private func onMenuSelectVoice(_ sender: NSMenuItem) {

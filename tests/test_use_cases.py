@@ -576,6 +576,10 @@ class TestUIContracts:
         assert "MiniWaveIndicatorView" in src
         assert "enum HUDTheme" in src
         assert "modeChoices" in src
+        # 4b. Zero-jump movement animation contract (never resize panel with panel.animator().setFrame!)
+        assert "glidePanelOrigin" in src
+        assert "CASpringAnimation" in src
+        assert "panel.animator().setFrame" not in src
         # 5. User rule: NO emoji badge when idle
         assert "badgeEmoji = nil" in src
 
