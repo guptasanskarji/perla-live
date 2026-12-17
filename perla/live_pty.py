@@ -81,6 +81,7 @@ from perla.utils.context import (
     build_context_prompt,
     detect_context_kind,
     gather_context,
+    get_active_browser_tab,
     get_frontmost_app,
 )
 from perla.utils.latency import LatencyProfiler
@@ -205,12 +206,47 @@ def _sanitize_pty_prompt(text: str) -> str:
     return clean.lstrip("!¡.,;:- \t").strip()
 
 
+_MAX_TURN_SENT_AGE_SECONDS: float = 180.0
+
+_FOLLOW_UP_QUESTION_RE = re.compile(
+    r"\b(?:should i|would you like|want me to|do you want|shall i|kya karun|karun|batao|confirm|haan ya)\b[^.!?]*$",
+    re.IGNORECASE,
+)
+
+
+def compute_follow_up_timeout(
+    last_spoken_text: str,
+    base_timeout: float = 12.0,
+    *,
+    consecutive_empty: int = 0,
+    max_consecutive_empty: int = 2,
+) -> float:
+    """Compute adaptive follow-up listening timeout based on Perla's last reply.
+
+    - Questions ending in '?' (or explicit confirmation prompts) -> normal window (~10-12s).
+    - Declarative statements -> shorter window (~5-6s).
+    - Decays cleanly to 0.0 (exit to standby) after consecutive empty/ambient/unmatched hits.
+    """
+    if consecutive_empty >= max(1, int(max_consecutive_empty)):
+        return 0.0
+    base = max(1.0, float(base_timeout))
+    clean = (last_spoken_text or "").strip()
+    is_question = clean.endswith("?") or bool(_FOLLOW_UP_QUESTION_RE.search(clean))
+    target = min(base, 11.0) if is_question else min(base, 5.5)
+    if consecutive_empty > 0:
+        target = max(2.5, target * (0.5 ** consecutive_empty))
+    return round(target, 2)
+
+
 _SLEEP_EXACT_PHRASES: frozenset[str] = frozenset(
     {
         "go to sleep",
         "go to sleep perla",
         "sleep perla",
         "perla sleep",
+        "sleep mode",
+        "standby mode",
+        "go to standby",
         "that's all",
         "thats all",
         "stop listening",
@@ -229,6 +265,7 @@ _SLEEP_EXACT_PHRASES: frozenset[str] = frozenset(
         "go to slip",
         "go to sleek",
         "so jao",
+        "so ja",
         "so joe",
         "good night",
         "goodnight",
@@ -241,6 +278,9 @@ _SLEEP_FUZZY_TARGETS: tuple[str, ...] = (
     "go to sleep",
     "sleep perla",
     "perla sleep",
+    "sleep mode",
+    "standby mode",
+    "go to standby",
     "stop listening",
     "stop speaking",
     "thank you perla",
@@ -250,8 +290,71 @@ _SLEEP_FUZZY_TARGETS: tuple[str, ...] = (
     "be quiet",
     "good night",
     "so jao",
+    "so ja",
     "bas karo",
     "ek minute",
+)
+
+# Trailing sleep phrases matched at the end of conversational utterances up to 7 words
+_SLEEP_TRAILING_PHRASES: frozenset[str] = frozenset(
+    {
+        "go to sleep",
+        "go to sleep perla",
+        "sleep perla",
+        "perla sleep",
+        "sleep mode",
+        "standby mode",
+        "go to standby",
+        "stop listening",
+        "stop speaking",
+        "be quiet",
+        "so jao",
+        "so ja",
+        "so joe",
+        "good night",
+        "goodnight",
+        "bas karo",
+        "go to select",
+        "go to slip",
+        "go to sleek",
+    }
+)
+
+# Leading conversational fillers / misheard assistant name prefixes stripped before sleep matching
+_SLEEP_LEADING_MULTI_PREFIXES: tuple[tuple[str, ...], ...] = (
+    ("theek", "hai"),
+    ("thik", "hai"),
+)
+_SLEEP_LEADING_SINGLE_PREFIXES: frozenset[str] = frozenset(
+    {
+        "sorry",
+        "okay",
+        "ok",
+        "hey",
+        "hi",
+        "perla",
+        "badla",
+        "parla",
+        "paula",
+        "pearla",
+        "alexa",
+        "wendy",
+        "please",
+        "haan",
+        "han",
+        "accha",
+        "acha",
+    }
+)
+
+_SLEEP_NEGATION_WORDS: frozenset[str] = frozenset(
+    {
+        "don't",
+        "dont",
+        "not",
+        "never",
+        "mat",
+    }
 )
 
 _CODING_STARTER_WORDS: frozenset[str] = frozenset(
@@ -289,8 +392,28 @@ _CODING_STARTER_WORDS: frozenset[str] = frozenset(
 )
 
 
-def match_sleep_command(text: str) -> bool:
-    """Match sleep/standby commands including Whisper phonetic confusions without hijacking code prompts."""
+def _strip_sleep_prefixes(words: list[str]) -> list[str]:
+    idx = 0
+    n = len(words)
+    while idx < n:
+        matched_multi = False
+        for pref in _SLEEP_LEADING_MULTI_PREFIXES:
+            plen = len(pref)
+            if idx + plen <= n and tuple(words[idx : idx + plen]) == pref:
+                idx += plen
+                matched_multi = True
+                break
+        if matched_multi:
+            continue
+        if words[idx] in _SLEEP_LEADING_SINGLE_PREFIXES:
+            idx += 1
+            continue
+        break
+    return words[idx:]
+
+
+def match_sleep_command(text: str, *, in_follow_up: bool = False) -> bool:
+    """Match sleep/standby commands including prefixes, trailing phrases, and phonetic confusions."""
     lower = re.sub(r"[.,!?—-]+", " ", (text or "").lower())
     lower = re.sub(r"\s+", " ", lower).strip()
     if not lower:
@@ -300,18 +423,46 @@ def match_sleep_command(text: str) -> bool:
         return True
 
     words = lower.split()
-    if len(words) > 4:
+    if len(words) > 7:
         return False
 
     if words[0] in _CODING_STARTER_WORDS:
         return False
 
+    if any(w in _SLEEP_NEGATION_WORDS for w in words):
+        return False
+
     if lower.startswith(("stop the ", "stop my ", "stop a ", "stop this ")):
         return False
 
-    for target in _SLEEP_FUZZY_TARGETS:
-        if difflib.SequenceMatcher(None, lower, target).ratio() >= 0.80:
-            return True
+    stripped_words = _strip_sleep_prefixes(words)
+    if not stripped_words:
+        return False
+
+    stripped = " ".join(stripped_words)
+    if stripped in _SLEEP_EXACT_PHRASES:
+        return True
+
+    if stripped_words[0] in _CODING_STARTER_WORDS:
+        return False
+
+    if stripped.startswith(("stop the ", "stop my ", "stop a ", "stop this ")):
+        return False
+
+    if in_follow_up and stripped in {"sleep", "slip"}:
+        return True
+
+    # Check trailing 2-word and 3-word sleep phrases (e.g. "Sorry badla, go to sleep")
+    for k in (4, 3, 2, 1):
+        if len(stripped_words) >= k:
+            tail = " ".join(stripped_words[-k:])
+            if tail in _SLEEP_TRAILING_PHRASES:
+                return True
+
+    if len(stripped_words) <= 4:
+        for target in _SLEEP_FUZZY_TARGETS:
+            if difflib.SequenceMatcher(None, stripped, target).ratio() >= 0.80:
+                return True
 
     return False
 
@@ -386,6 +537,8 @@ def is_self_echo(
     """Detect when mic accidentally picked up Perla's own recent speaker output."""
     if not text or not last_spoken or elapsed_seconds > window_seconds:
         return False
+    if match_sleep_command(text):
+        return False
     words = [w.lower() for w in _ECHO_WORD_RE.findall(text)]
     if not words or len(words) > 6:
         return False
@@ -446,6 +599,8 @@ class PerlaLivePTY:
 
         self._stop_event = threading.Event()
         self._is_speaking = threading.Event()
+        self._barge_in_armed = threading.Event()
+        self._tts_fetching = threading.Event()
         self._barge_in_event = threading.Event()
         self._muted_event = threading.Event()
         self._ptt_event = threading.Event()
@@ -454,13 +609,16 @@ class PerlaLivePTY:
         self._stream_turn_active = threading.Event()
         self._barge_in_audio: Optional[list[np.ndarray]] = None
         self._speak_started_at: float = 0.0
+        self._tts_audio_started_ts: float = 0.0
         self._current_tts_rms: float = 0.0
         self._last_spoken_text: str = ""
         self._last_spoken_at: float = 0.0
+        self._consecutive_empty_follow_ups: int = 0
         self._turn_stt_ms: Optional[float] = None
         self._turn_sent_ts: float = 0.0
         self._last_stream_final: Optional[str] = None
         self._last_stream_confidence: Optional[float] = None
+        self._last_stream_volatile_churn: Optional[float] = None
         self._last_stream_finalize_ms: Optional[float] = None
         self._active_backchannel: Optional[BackchannelTimer] = None
         self._backchannel_lock = threading.Lock()
@@ -509,6 +667,7 @@ class PerlaLivePTY:
             notes_timers=self.notes_timers,
             on_notify=self._on_proactive_notification,
             gate_context_fn=self._get_proactive_gate_context,
+            on_tick=self._check_meeting_suggestion,
         )
         self.meetings: MeetingCopilot = MeetingCopilot(
             meetings_dir=config.meetings.dir,
@@ -758,10 +917,72 @@ class PerlaLivePTY:
         if bc is not None:
             bc.cancel()
 
+    def _arm_barge_in(self) -> None:
+        """Arm barge-in only when real TTS PCM audio begins playing (never during synthesis fetch)."""
+        self._tts_fetching.clear()
+        if not self._barge_in_armed.is_set():
+            self._tts_audio_started_ts = time.monotonic()
+            self._barge_in_armed.set()
+
+    def _disarm_barge_in(self, *, fetching: bool = False) -> None:
+        """Disarm barge-in and clear playback onset timestamp."""
+        self._barge_in_armed.clear()
+        self._tts_audio_started_ts = 0.0
+        self._current_tts_rms = 0.0
+        if fetching:
+            self._tts_fetching.set()
+        else:
+            self._tts_fetching.clear()
+
+    def _reset_turn_timing(self) -> None:
+        """Clear pending turn latency timestamps so stale turns never record bogus outliers."""
+        self._turn_sent_ts = 0.0
+        self._turn_stt_ms = None
+
+    def _record_turn_latency(self, tts_t0: float) -> None:
+        """Record STT/LLM/TTS latency once per turn, ignoring stale _turn_sent_ts (>180s)."""
+        sent_ts = self._turn_sent_ts
+        if sent_ts <= 0.0:
+            return
+        now = time.monotonic()
+        age_sec = now - sent_ts
+        if age_sec < 0.0 or age_sec > _MAX_TURN_SENT_AGE_SECONDS:
+            logger.debug(
+                "Resetting stale _turn_sent_ts (age=%.1fs > %.1fs)",
+                age_sec,
+                _MAX_TURN_SENT_AGE_SECONDS,
+            )
+            self._reset_turn_timing()
+            return
+        tts_first_ms = max(0.0, (now - tts_t0) * 1000.0)
+        llm_ms = max(0.0, (self._speak_started_at - sent_ts) * 1000.0)
+        if llm_ms > (_MAX_TURN_SENT_AGE_SECONDS * 1000.0):
+            self._reset_turn_timing()
+            return
+        stt_ms = self._turn_stt_ms
+        total_ms = (stt_ms or 0.0) + llm_ms + tts_first_ms
+        self.profiler.record(
+            mode="llm",
+            backend=self.backend,
+            stt_ms=stt_ms,
+            llm_ms=llm_ms,
+            tts_first_ms=tts_first_ms,
+            total_ms=total_ms,
+        )
+        lat_parts = []
+        if stt_ms is not None:
+            lat_parts.append(f"STT {int(stt_ms)}ms")
+        lat_parts.append(f"LLM {llm_ms / 1000.0:.1f}s")
+        lat_parts.append(f"TTS {int(tts_first_ms)}ms")
+        self.hud.update(latency=" · ".join(lat_parts))
+        self._reset_turn_timing()
+
     def trigger_barge_in(self, pre_roll: Optional[list[np.ndarray]] = None) -> None:
         """Immediately interrupt active TTS playback and in-flight standalone stream."""
         if pre_roll:
             self._barge_in_audio = list(pre_roll)
+        self._disarm_barge_in()
+        self._reset_turn_timing()
         self._barge_in_event.set()
         self._brain_cancel_event.set()
         self._cancel_backchannel()
@@ -778,6 +999,9 @@ class PerlaLivePTY:
         target = (not self._muted_event.is_set()) if muted is None else bool(muted)
         if target:
             self._muted_event.set()
+            self._disarm_barge_in()
+            self._reset_turn_timing()
+            self._consecutive_empty_follow_ups = 0
             self._follow_up_event.clear()
             self._barge_in_event.set()
             self._brain_cancel_event.set()
@@ -799,6 +1023,9 @@ class PerlaLivePTY:
         """Start listening immediately via ⌥Space hotkey without needing 'Hey Perla'."""
         if self._muted_event.is_set():
             self._muted_event.clear()
+        self._disarm_barge_in()
+        self._reset_turn_timing()
+        self._consecutive_empty_follow_ups = 0
         self._barge_in_event.set()
         self._brain_cancel_event.set()
         self._cancel_backchannel()
@@ -810,6 +1037,9 @@ class PerlaLivePTY:
 
     def trigger_stop_now(self) -> None:
         """Emergency stop (⌥⇧S): stop TTS immediately, drain queue, cancel pending action."""
+        self._disarm_barge_in()
+        self._reset_turn_timing()
+        self._consecutive_empty_follow_ups = 0
         self._barge_in_event.set()
         self._brain_cancel_event.set()
         self._cancel_backchannel()
@@ -1351,6 +1581,7 @@ class PerlaLivePTY:
     def _play_interruptible(self, samples: np.ndarray, sr: int) -> bool:
         """Play audio asynchronously while streaming real syllable amplitude to the Pearl Orb."""
         self.playback.play_async(samples, sr)
+        self._arm_barge_in()
         arr = np.asarray(samples, dtype=np.float32).reshape(-1)
         win = max(1, int(sr * 0.05))  # 50ms RMS window for lip-sync orb pulsing
         t_start = time.monotonic()
@@ -1374,7 +1605,7 @@ class PerlaLivePTY:
         return not self._barge_in_event.is_set()
 
     def _speak_text(self, text: str) -> None:
-        """Speak cleaned response with pipelined sentence-by-sentence TTS and barge-in support."""
+        """Speak cleaned response with zero-disk streaming TTS (when supported) and safe barge-in."""
         if self._muted_event.is_set():
             return
         cleaned = clean_for_speech(text)
@@ -1382,6 +1613,7 @@ class PerlaLivePTY:
             return
 
         self._barge_in_event.clear()
+        self._disarm_barge_in(fetching=True)
         self._speak_started_at = time.monotonic()
         self._last_spoken_text = cleaned
         self._is_speaking.set()
@@ -1392,39 +1624,57 @@ class PerlaLivePTY:
             tts_engine = self.tts
         cfg = self.config
 
+        def _on_level(rms: float) -> None:
+            self._current_tts_rms = rms
+            self.hud.send_level(min(1.0, rms * 5.0), min_interval=0.04)
+
         try:
             if tts_engine is not None:
                 chunks = split_sentences(cleaned) or [cleaned]
                 try:
+                    tts_t0 = time.monotonic()
+                    if hasattr(tts_engine, "synthesize_stream") and hasattr(
+                        self.playback, "play_pcm_stream"
+                    ):
+                        first_audio_recorded = False
+                        for idx, chunk in enumerate(chunks):
+                            if self._stop_event.is_set() or self._barge_in_event.is_set():
+                                interrupted = self._barge_in_event.is_set()
+                                break
+                            self._hud("speaking", "Perla · Speaking", chunk)
+
+                            def _wrapped_chunks(sentence: str = chunk):
+                                nonlocal first_audio_recorded
+                                for samples, sr in tts_engine.synthesize_stream(sentence):
+                                    arr = np.asarray(samples)
+                                    if arr.size > 0:
+                                        self._arm_barge_in()
+                                        if not first_audio_recorded:
+                                            first_audio_recorded = True
+                                            self._record_turn_latency(tts_t0)
+                                    yield samples, sr
+
+                            ok = self.playback.play_pcm_stream(
+                                _wrapped_chunks(),
+                                sample_rate=24000,
+                                on_level=_on_level,
+                                cancel_event=self._barge_in_event,
+                                on_audio_start=self._arm_barge_in,
+                            )
+                            if not ok or self._barge_in_event.is_set() or self._stop_event.is_set():
+                                interrupted = self._barge_in_event.is_set()
+                                break
+                        return
+
                     with ThreadPoolExecutor(max_workers=1) as pool:
-                        tts_t0 = time.monotonic()
                         next_future = pool.submit(tts_engine.synthesize, chunks[0])
                         for idx in range(len(chunks)):
                             if self._stop_event.is_set() or self._barge_in_event.is_set():
                                 interrupted = self._barge_in_event.is_set()
                                 break
                             samples, sr = next_future.result()
-                            if idx == 0 and self._turn_sent_ts > 0.0:
-                                tts_first_ms = (time.monotonic() - tts_t0) * 1000.0
-                                llm_ms = (self._speak_started_at - self._turn_sent_ts) * 1000.0
-                                stt_ms = self._turn_stt_ms
-                                total_ms = (stt_ms or 0.0) + max(0.0, llm_ms) + tts_first_ms
-                                self.profiler.record(
-                                    mode="llm",
-                                    backend=self.backend,
-                                    stt_ms=stt_ms,
-                                    llm_ms=max(0.0, llm_ms),
-                                    tts_first_ms=tts_first_ms,
-                                    total_ms=total_ms,
-                                )
-                                lat_parts = []
-                                if stt_ms is not None:
-                                    lat_parts.append(f"STT {int(stt_ms)}ms")
-                                lat_parts.append(f"LLM {max(0.0, llm_ms)/1000.0:.1f}s")
-                                lat_parts.append(f"TTS {int(tts_first_ms)}ms")
-                                self.hud.update(latency=" · ".join(lat_parts))
-                                self._turn_sent_ts = 0.0
-                                self._turn_stt_ms = None
+                            if idx == 0:
+                                self._record_turn_latency(tts_t0)
                             if self._stop_event.is_set() or self._barge_in_event.is_set():
                                 interrupted = self._barge_in_event.is_set()
                                 break
@@ -1440,49 +1690,19 @@ class PerlaLivePTY:
                     logger.warning("TTS failed (%s), using macOS fallback", e)
 
             if sys.platform == "darwin" and cfg.tts.fallback_to_macos_say and not self._barge_in_event.is_set():
+                self._arm_barge_in()
                 MacOSFallbackTTS.speak(
                     cleaned,
                     voice=cfg.tts.macos_voice,
                     rate=cfg.tts.macos_rate,
                 )
         finally:
-            interrupted = interrupted or self._barge_in_event.is_set()
-            if self._muted_event.is_set():
-                self._drain_speak_queue()
-                self._is_speaking.clear()
-                self._follow_up_event.clear()
-            elif interrupted:
-                self._drain_speak_queue()
-                self._is_speaking.clear()
-                if not self._stop_event.is_set():
-                    self._follow_up_event.set()
-                    self._hud("listening", "Perla · Listening...", "Sun rahi hoon...")
-            else:
-                self._last_spoken_at = time.monotonic()
-                self.capture.drain()
-                if self.capture.using_hardware_aec:
-                    drain_delay = 0.15
-                elif is_using_builtin_speakers():
-                    drain_delay = 0.4
-                else:
-                    drain_delay = 0.25
-                time.sleep(drain_delay)
-                self.capture.drain()
-                self._is_speaking.clear()
-                if (
-                    self.config.conversation.continuous_mode
-                    and self.modes.allow_follow_up
-                    and not self._stop_event.is_set()
-                ):
-                    self._follow_up_event.set()
-                    self._hud("listening", "Perla · Follow-up...", "Aage bolo ya 'go to sleep'")
-                else:
-                    self._follow_up_event.clear()
-                    self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}"')
+            self._finish_speaking_state(interrupted=interrupted)
 
     def _finish_speaking_state(self, interrupted: bool) -> None:
         """Transition cleanly out of speaking state into follow-up listening or idle."""
         interrupted = interrupted or self._barge_in_event.is_set()
+        self._disarm_barge_in()
         self._current_tts_rms = 0.0
         self.hud.send_level(0.0, min_interval=0.0)
         if self._muted_event.is_set():
@@ -1493,6 +1713,7 @@ class PerlaLivePTY:
             self._drain_speak_queue()
             self._is_speaking.clear()
             if not self._stop_event.is_set():
+                self._consecutive_empty_follow_ups = 0
                 self._follow_up_event.set()
                 self._hud("listening", "Perla · Listening...", "Sun rahi hoon...")
         else:
@@ -1507,9 +1728,15 @@ class PerlaLivePTY:
             time.sleep(drain_delay)
             self.capture.drain()
             self._is_speaking.clear()
+            follow_timeout = compute_follow_up_timeout(
+                self._last_spoken_text,
+                self.config.conversation.follow_up_timeout,
+                consecutive_empty=self._consecutive_empty_follow_ups,
+            )
             if (
                 self.config.conversation.continuous_mode
                 and self.modes.allow_follow_up
+                and follow_timeout > 0.0
                 and not self._stop_event.is_set()
             ):
                 self._follow_up_event.set()
@@ -1528,6 +1755,7 @@ class PerlaLivePTY:
 
         if not self._is_speaking.is_set():
             self._barge_in_event.clear()
+            self._disarm_barge_in(fetching=True)
             self._speak_started_at = time.monotonic()
             self._last_spoken_text = cleaned
             self._is_speaking.set()
@@ -1549,36 +1777,20 @@ class PerlaLivePTY:
 
         def _record_first_audio_latency() -> None:
             nonlocal recorded_first
-            if recorded_first or self._turn_sent_ts <= 0.0:
+            if recorded_first:
                 return
             recorded_first = True
-            tts_first_ms = (time.monotonic() - tts_t0) * 1000.0
-            llm_ms = max(0.0, (self._speak_started_at - self._turn_sent_ts) * 1000.0)
-            stt_ms = self._turn_stt_ms
-            total_ms = (stt_ms or 0.0) + llm_ms + tts_first_ms
-            self.profiler.record(
-                mode="llm",
-                backend=self.backend,
-                stt_ms=stt_ms,
-                llm_ms=llm_ms,
-                tts_first_ms=tts_first_ms,
-                total_ms=total_ms,
-            )
-            lat_parts = []
-            if stt_ms is not None:
-                lat_parts.append(f"STT {int(stt_ms)}ms")
-            lat_parts.append(f"LLM {llm_ms / 1000.0:.1f}s")
-            lat_parts.append(f"TTS {int(tts_first_ms)}ms")
-            self.hud.update(latency=" · ".join(lat_parts))
-            self._turn_sent_ts = 0.0
-            self._turn_stt_ms = None
+            self._record_turn_latency(tts_t0)
 
         if tts_engine is not None:
             try:
                 if hasattr(tts_engine, "synthesize_stream"):
                     def _wrapped_chunks():
                         for samples, sr in tts_engine.synthesize_stream(cleaned):
-                            _record_first_audio_latency()
+                            arr = np.asarray(samples)
+                            if arr.size > 0:
+                                self._arm_barge_in()
+                                _record_first_audio_latency()
                             yield samples, sr
 
                     ok = self.playback.play_pcm_stream(
@@ -1586,6 +1798,7 @@ class PerlaLivePTY:
                         sample_rate=24000,
                         on_level=_on_level,
                         cancel_event=self._barge_in_event,
+                        on_audio_start=self._arm_barge_in,
                     )
                     return ok and not self._barge_in_event.is_set() and not self._stop_event.is_set()
                 samples, sr = tts_engine.synthesize(cleaned)
@@ -1596,6 +1809,7 @@ class PerlaLivePTY:
                 log_event("tts_error", level="WARNING", backend=self.backend, error=str(exc))
 
         if sys.platform == "darwin" and cfg.tts.fallback_to_macos_say and not self._barge_in_event.is_set():
+            self._arm_barge_in()
             MacOSFallbackTTS.speak(
                 cleaned,
                 voice=cfg.tts.macos_voice,
@@ -1685,15 +1899,46 @@ class PerlaLivePTY:
                     pass
             time.sleep(0.25)
 
+    def _get_active_title(self, active_app: str) -> str:
+        """Safely read active browser tab/window title for call/meeting detection."""
+        try:
+            if sys.platform == "win32":
+                return active_app or ""
+            _browser, tab_title, tab_url = get_active_browser_tab(active_app)
+            parts = [p.strip() for p in (tab_title, tab_url) if p and p.strip()]
+            return " ".join(parts)
+        except Exception:
+            return ""
+
     def _get_proactive_gate_context(self) -> dict[str, Any]:
+        active_app = get_frontmost_app()
+        active_title = self._get_active_title(active_app)
         return {
             "is_muted": self._muted_event.is_set(),
             "mode": self.modes.name,
             "dnd_active": is_dnd_active(),
-            "active_app": get_frontmost_app(),
-            "active_title": "",
-            "mic_busy": self._speaking_event.is_set() or self._stream_turn_active.is_set(),
+            "active_app": active_app,
+            "active_title": active_title,
+            "mic_busy": (
+                self._is_speaking.is_set()
+                or self._stream_turn_active.is_set()
+                or self.meetings.is_recording
+            ),
         }
+
+    def _check_meeting_suggestion(self) -> None:
+        """30s background tick: show a subtle HUD pill when a meeting app is open (NEVER auto-records)."""
+        if not self.meetings.enabled or self.meetings.is_recording or self._muted_event.is_set():
+            return
+        try:
+            active_app = get_frontmost_app()
+            active_title = self._get_active_title(active_app)
+            suggestion = self.meetings.suggest_recording_if_meeting(active_app, active_title)
+            if suggestion:
+                self._hud("action", "Perla · Meeting Detected", suggestion)
+                log_event("meeting_suggestion_pill", app=active_app)
+        except Exception as exc:
+            logger.debug("Meeting suggestion check skipped: %s", exc)
 
     def _transcribe_meeting_chunk(self, audio_f32: np.ndarray) -> str:
         """Transcribe a meeting audio chunk via the loaded local STT engine."""
@@ -1778,6 +2023,8 @@ class PerlaLivePTY:
 
         lower = text.lower().strip(" .,!?")
         if match_sleep_command(text):
+            self._consecutive_empty_follow_ups = 0
+            self._reset_turn_timing()
             self._follow_up_event.clear()
             self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}"')
             return True
@@ -1857,16 +2104,23 @@ class PerlaLivePTY:
         sample_rate: int,
         stream_final: Optional[str] = None,
         stream_confidence: Optional[float] = None,
+        stream_volatile_churn: Optional[float] = None,
     ) -> str:
         """Transcribe recorded audio, passing any live-streamed Apple Speech final when supported."""
         if isinstance(self.stt, AppleSpeechSTTEngine):
             conf = self._last_stream_confidence if stream_confidence is None else stream_confidence
+            churn = (
+                self._last_stream_volatile_churn
+                if stream_volatile_churn is None
+                else stream_volatile_churn
+            )
             return self.stt.transcribe(
                 audio,
                 sample_rate=sample_rate,
                 fast_wake=False,
                 stream_final=stream_final,
                 stream_confidence=conf,
+                stream_volatile_churn=churn,
             )
         return self.stt.transcribe(audio, sample_rate=sample_rate)
 
@@ -1887,6 +2141,7 @@ class PerlaLivePTY:
 
         self._last_stream_final = None
         self._last_stream_confidence = None
+        self._last_stream_volatile_churn = None
         self._last_stream_finalize_ms = None
 
         self.vad.reset()
@@ -2011,6 +2266,7 @@ class PerlaLivePTY:
                     t_fin = time.monotonic()
                     self._last_stream_final = stream_session.finish(timeout=2.5) or None
                     self._last_stream_confidence = getattr(stream_session, "final_confidence", None)
+                    self._last_stream_volatile_churn = getattr(stream_session, "volatile_churn", None)
                     self._last_stream_finalize_ms = (time.monotonic() - t_fin) * 1000.0
                 elif completed_speech and engine_mode == "hybrid" and cfg.stt.smart_hybrid:
                     # Smart hybrid: finalize Apple Speech (~120ms) so clean English skips ~1.8s Whisper pass
@@ -2018,6 +2274,7 @@ class PerlaLivePTY:
                     fin_text = stream_session.finish(timeout=0.5)
                     self._last_stream_final = (fin_text or stream_session.latest_partial or "").strip() or None
                     self._last_stream_confidence = getattr(stream_session, "final_confidence", None)
+                    self._last_stream_volatile_churn = getattr(stream_session, "volatile_churn", None)
                     self._last_stream_finalize_ms = (time.monotonic() - t_fin) * 1000.0
                 else:
                     # Non-smart hybrid / cancelled: keep latest live partial as fallback & abort immediately
@@ -2067,6 +2324,21 @@ class PerlaLivePTY:
                 time.sleep(0.01)
                 continue
 
+            # Do NOT evaluate barge-in before real TTS audio starts playing (prevents phantom tts_rms=0.0 triggers)
+            if self._barge_in_armed.is_set() and self._tts_audio_started_ts > 0.0:
+                audio_started = True
+                elapsed = time.monotonic() - self._tts_audio_started_ts
+            elif (
+                not self._tts_fetching.is_set()
+                and self._current_tts_rms > 0.0
+                and self._speak_started_at > 0.0
+            ):
+                audio_started = True
+                elapsed = time.monotonic() - self._speak_started_at
+            else:
+                detector.consecutive_frames = 0
+                continue
+
             pre_roll.append(chunk)
             if len(pre_roll) > max_pre_roll:
                 pre_roll.pop(0)
@@ -2078,7 +2350,6 @@ class PerlaLivePTY:
                 if (conv.vad_enabled and self.vad.is_loaded)
                 else 1.0
             )
-            elapsed = time.monotonic() - self._speak_started_at
 
             if detector.evaluate(
                 mic_rms=mic_rms,
@@ -2086,6 +2357,7 @@ class PerlaLivePTY:
                 tts_rms=self._current_tts_rms,
                 elapsed_since_speak=elapsed,
                 using_speakers=on_speakers,
+                audio_started=audio_started,
             ):
                 logger.info(
                     "Barge-in detected (speakers=%s, mic_rms=%.4f, echo_ema=%.4f, tts_rms=%.4f)",
@@ -2173,13 +2445,29 @@ class PerlaLivePTY:
                     self._barge_in_audio = None
                     self._barge_in_event.clear()
 
+                    if barge_chunks:
+                        self._consecutive_empty_follow_ups = 0
+                        follow_wait = min(float(conv_cfg.follow_up_timeout), 11.0)
+                    else:
+                        follow_wait = compute_follow_up_timeout(
+                            self._last_spoken_text,
+                            conv_cfg.follow_up_timeout,
+                            consecutive_empty=self._consecutive_empty_follow_ups,
+                        )
+                    if follow_wait <= 0.0:
+                        self._follow_up_event.clear()
+                        self._consecutive_empty_follow_ups = 0
+                        self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+                        continue
+
                     audio = self._record_utterance(
-                        wait_timeout=conv_cfg.follow_up_timeout,
+                        wait_timeout=follow_wait,
                         silence_duration=conv_cfg.silence_duration,
                         initial_chunks=barge_chunks,
                     )
                     self._follow_up_event.clear()
                     if audio is None:
+                        self._consecutive_empty_follow_ups += 1
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
                         continue
                     preview = self._last_stream_final
@@ -2189,21 +2477,31 @@ class PerlaLivePTY:
                     text = self._transcribe_utterance(audio, sample_rate=sr, stream_final=preview)
                     stt_ms = fin_ms + (time.monotonic() - stt_t0) * 1000.0
                     if not text:
+                        self._consecutive_empty_follow_ups += 1
                         logger.warning(
                             "Dropped utterance (%s)",
                             f"follow_up_empty_stt stt_ms={int(stt_ms)} audio_sec={len(audio) / sr:.2f}",
                         )
                         if not self._muted_event.is_set():
-                            self._hud("action", "Perla · Didn't catch that", "Dobara bol do...")
+                            self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+                        continue
+                    # Always check sleep commands BEFORE self-echo so "Go to sleep." is never dropped!
+                    if match_sleep_command(text, in_follow_up=True):
+                        self._consecutive_empty_follow_ups = 0
+                        self._reset_turn_timing()
+                        self._follow_up_event.clear()
+                        self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}"')
                         continue
                     if is_self_echo(
                         text,
                         self._last_spoken_text,
                         time.monotonic() - self._last_spoken_at,
                     ):
+                        self._consecutive_empty_follow_ups += 1
                         logger.warning("Dropped utterance (%s)", f"self_echo text={text!r}")
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
                         continue
+                    self._consecutive_empty_follow_ups = 0
                     if self._handle_quick_command(text):
                         continue
                     self._dispatch_user_query(text, stt_ms=stt_ms)
@@ -2232,6 +2530,8 @@ class PerlaLivePTY:
                         continue
 
                     idle_silence_chunks = 0
+                    self._consecutive_empty_follow_ups = 0
+                    self._reset_turn_timing()
                     handoff_pre_roll = list(wake_pre_roll)
                     wake_pre_roll.clear()
                     logger.info("Streaming KWS triggered (score=%.3f)", kws_score)
@@ -2352,6 +2652,8 @@ class PerlaLivePTY:
                     continue
 
                 if remainder:
+                    self._consecutive_empty_follow_ups = 0
+                    self._reset_turn_timing()
                     # One-breath command: "Hey Perla, Chrome khol do"
                     if not is_using_builtin_speakers():
                         self.cues.play_wake(blocking=False)
@@ -2365,6 +2667,8 @@ class PerlaLivePTY:
                         continue
                     self._dispatch_user_query(refined_remainder, stt_ms=wake_stt_ms)
                 else:
+                    self._consecutive_empty_follow_ups = 0
+                    self._reset_turn_timing()
                     # On MacBook Speakers (no chime played), DO NOT drain capture buffer so words
                     # spoken right after "Hey Perla" during the ~180ms wake check are preserved!
                     if not is_using_builtin_speakers():

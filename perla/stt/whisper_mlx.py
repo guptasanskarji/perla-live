@@ -454,6 +454,7 @@ class WhisperMLXEngine:
         self._wake_model_path: Optional[str] = wake_model
         self._loaded = False
         self._last_used_at: float = 0.0
+        self._stt_lock = threading.RLock()
 
     @staticmethod
     def _resolve_local_model(repo_or_path: str) -> str:
@@ -470,77 +471,80 @@ class WhisperMLXEngine:
             return repo_or_path
 
     def load(self) -> None:
-        if self._loaded and self._mlx_whisper is not None:
-            return
-        import mlx_whisper
+        with self._stt_lock:
+            if self._loaded and self._mlx_whisper is not None:
+                return
+            import mlx_whisper
 
-        self._mlx_whisper = mlx_whisper
-        _DualModelCache.install()
-        self._model_path = self._resolve_local_model(self.model)
+            self._mlx_whisper = mlx_whisper
+            _DualModelCache.install()
+            self._model_path = self._resolve_local_model(self.model)
 
-        # Warm up primary + wake models on Metal at startup so first "Hey Perla" is ~180ms
-        silent = np.zeros(8000, dtype=np.float32)
-        warm_kwargs: dict[str, Any] = {
-            "path_or_hf_repo": self._model_path,
-            "task": self.task,
-            "temperature": 0.0,
-            "condition_on_previous_text": False,
-        }
-        if self.task != "translate" and self.language:
-            warm_kwargs["language"] = self.language
-        try:
-            mlx_whisper.transcribe(silent, **warm_kwargs)
-        except Exception as exc:
-            logger.debug("Primary Whisper warmup skipped: %s", exc)
-
-        if self.wake_model and self.wake_model != self.model:
-            self._wake_model_path = self._resolve_local_model(self.wake_model)
+            # Warm up primary + wake models on Metal at startup so first "Hey Perla" is ~180ms
+            silent = np.zeros(8000, dtype=np.float32)
+            warm_kwargs: dict[str, Any] = {
+                "path_or_hf_repo": self._model_path,
+                "task": self.task,
+                "temperature": 0.0,
+                "condition_on_previous_text": False,
+            }
+            if self.task != "translate" and self.language:
+                warm_kwargs["language"] = self.language
             try:
-                mlx_whisper.transcribe(
-                    silent,
-                    path_or_hf_repo=self._wake_model_path,
-                    language="en",
-                    task="transcribe",
-                    temperature=0.0,
-                    condition_on_previous_text=False,
-                )
+                mlx_whisper.transcribe(silent, **warm_kwargs)
             except Exception as exc:
-                logger.debug("Wake Whisper warmup skipped: %s", exc)
-        else:
-            self._wake_model_path = self._model_path
+                logger.debug("Primary Whisper warmup skipped: %s", exc)
 
-        self._loaded = True
-        self._last_used_at = time.monotonic()
-        logger.info("WhisperMLXEngine ready (model=%s, wake_model=%s)", self.model, self.wake_model)
+            if self.wake_model and self.wake_model != self.model:
+                self._wake_model_path = self._resolve_local_model(self.wake_model)
+                try:
+                    mlx_whisper.transcribe(
+                        silent,
+                        path_or_hf_repo=self._wake_model_path,
+                        language="en",
+                        task="transcribe",
+                        temperature=0.0,
+                        condition_on_previous_text=False,
+                    )
+                except Exception as exc:
+                    logger.debug("Wake Whisper warmup skipped: %s", exc)
+            else:
+                self._wake_model_path = self._model_path
+
+            self._loaded = True
+            self._last_used_at = time.monotonic()
+            logger.info("WhisperMLXEngine ready (model=%s, wake_model=%s)", self.model, self.wake_model)
 
     def unload_models(self) -> bool:
         """Release cached Whisper MLX weights and Metal cache to reclaim RAM when idle."""
-        if not self._loaded:
-            return False
-        _DualModelCache.clear()
-        self._loaded = False
-        gc.collect()
-        try:
-            import mlx.core as mx
+        with self._stt_lock:
+            if not self._loaded:
+                return False
+            _DualModelCache.clear()
+            self._loaded = False
+            gc.collect()
+            try:
+                import mlx.core as mx
 
-            clear_fn = getattr(mx, "clear_cache", None)
-            if callable(clear_fn):
-                clear_fn()
-            elif hasattr(mx, "metal") and callable(getattr(mx.metal, "clear_cache", None)):
-                mx.metal.clear_cache()
-        except Exception:
-            pass
-        logger.info("Unloaded idle WhisperMLXEngine models to reclaim RAM")
-        return True
+                clear_fn = getattr(mx, "clear_cache", None)
+                if callable(clear_fn):
+                    clear_fn()
+                elif hasattr(mx, "metal") and callable(getattr(mx.metal, "clear_cache", None)):
+                    mx.metal.clear_cache()
+            except Exception:
+                pass
+            logger.info("Unloaded idle WhisperMLXEngine models to reclaim RAM")
+            return True
 
     def maybe_unload_if_idle(self, now: Optional[float] = None) -> bool:
         """Unload cached models when idle longer than ``idle_unload_seconds`` (0 disables)."""
-        if self.idle_unload_seconds <= 0.0 or not self._loaded or self._last_used_at <= 0.0:
+        with self._stt_lock:
+            if self.idle_unload_seconds <= 0.0 or not self._loaded or self._last_used_at <= 0.0:
+                return False
+            current = time.monotonic() if now is None else float(now)
+            if (current - self._last_used_at) >= self.idle_unload_seconds:
+                return self.unload_models()
             return False
-        current = time.monotonic() if now is None else float(now)
-        if (current - self._last_used_at) >= self.idle_unload_seconds:
-            return self.unload_models()
-        return False
 
     def transcribe(
         self,
@@ -549,60 +553,61 @@ class WhisperMLXEngine:
         fast_wake: bool = False,
     ) -> str:
         """Transcribe int16 or float32 mono audio and apply hallucination + Hinglish filters."""
-        if not self._loaded or self._mlx_whisper is None:
-            self.load()
-        self._last_used_at = time.monotonic()
+        with self._stt_lock:
+            if not self._loaded or self._mlx_whisper is None:
+                self.load()
+            self._last_used_at = time.monotonic()
 
-        arr = np.asarray(audio)
-        if arr.size == 0:
-            return ""
-        if arr.dtype == np.int16:
-            audio_f32 = arr.astype(np.float32) / 32768.0
-        else:
-            audio_f32 = arr.astype(np.float32)
+            arr = np.asarray(audio)
+            if arr.size == 0:
+                return ""
+            if arr.dtype == np.int16:
+                audio_f32 = arr.astype(np.float32) / 32768.0
+            else:
+                audio_f32 = arr.astype(np.float32)
 
-        audio_f32 = normalize_speech_audio(audio_f32, sample_rate=sample_rate)
+            audio_f32 = normalize_speech_audio(audio_f32, sample_rate=sample_rate)
 
-        if fast_wake:
-            kwargs: dict[str, Any] = {
-                "path_or_hf_repo": self._wake_model_path or self._model_path or self.wake_model or self.model,
-                "language": "en",
-                "task": "transcribe",
-                "temperature": 0.0,
-                "condition_on_previous_text": False,
-                "no_speech_threshold": 0.85,
-                "compression_ratio_threshold": 2.4,
-                "logprob_threshold": -1.5,
-            }
-            # Use focused 2-word wake prompt ONLY so whisper-small never hallucinates unrelated words
-            if self.wake_prompt:
-                kwargs["initial_prompt"] = self.wake_prompt
-        else:
-            kwargs = {
-                "path_or_hf_repo": self._model_path or self.model,
-                "task": self.task,
-                "temperature": 0.0,
-                "condition_on_previous_text": False,
-                "no_speech_threshold": 0.6,
-                "compression_ratio_threshold": 2.4,
-                "logprob_threshold": -1.0,
-            }
-            if self.task != "translate" and self.language:
-                kwargs["language"] = self.language
-            if self.initial_prompt:
-                kwargs["initial_prompt"] = self.initial_prompt
+            if fast_wake:
+                kwargs: dict[str, Any] = {
+                    "path_or_hf_repo": self._wake_model_path or self._model_path or self.wake_model or self.model,
+                    "language": "en",
+                    "task": "transcribe",
+                    "temperature": 0.0,
+                    "condition_on_previous_text": False,
+                    "no_speech_threshold": 0.85,
+                    "compression_ratio_threshold": 2.4,
+                    "logprob_threshold": -1.5,
+                }
+                # Use focused 2-word wake prompt ONLY so whisper-small never hallucinates unrelated words
+                if self.wake_prompt:
+                    kwargs["initial_prompt"] = self.wake_prompt
+            else:
+                kwargs = {
+                    "path_or_hf_repo": self._model_path or self.model,
+                    "task": self.task,
+                    "temperature": 0.0,
+                    "condition_on_previous_text": False,
+                    "no_speech_threshold": 0.6,
+                    "compression_ratio_threshold": 2.4,
+                    "logprob_threshold": -1.0,
+                }
+                if self.task != "translate" and self.language:
+                    kwargs["language"] = self.language
+                if self.initial_prompt:
+                    kwargs["initial_prompt"] = self.initial_prompt
 
-        result = self._mlx_whisper.transcribe(audio_f32, **kwargs)
-        raw_text = str(result.get("text", "")).strip() if isinstance(result, dict) else str(result).strip()
-        segments = result.get("segments") if isinstance(result, dict) else None
+            result = self._mlx_whisper.transcribe(audio_f32, **kwargs)
+            raw_text = str(result.get("text", "")).strip() if isinstance(result, dict) else str(result).strip()
+            segments = result.get("segments") if isinstance(result, dict) else None
 
-        text = filter_segments(raw_text, segments=segments, strict_segments=not fast_wake)
-        if not text:
-            if raw_text:
-                logger.debug("Filtered Whisper hallucination: %r", raw_text)
-            return ""
+            text = filter_segments(raw_text, segments=segments, strict_segments=not fast_wake)
+            if not text:
+                if raw_text:
+                    logger.debug("Filtered Whisper hallucination: %r", raw_text)
+                return ""
 
-        if self.romanize_devanagari and _DEVANAGARI_RE.search(text):
-            text = devanagari_to_roman(text)
+            if self.romanize_devanagari and _DEVANAGARI_RE.search(text):
+                text = devanagari_to_roman(text)
 
-        return text.strip()
+            return text.strip()

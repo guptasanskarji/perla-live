@@ -87,6 +87,7 @@ class StandaloneBrain:
             notes_timers=self.notes_timers,
             default_city=default_city,
             mcp_manager=mcp_manager,
+            brain_config=self.config,
         )
         self.session = session or BrainSession(
             sessions_dir=self.config.sessions_dir,

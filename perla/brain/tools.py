@@ -7,6 +7,7 @@ import logging
 from typing import Any, Optional
 
 from perla.actions.commands import fetch_weather, search_local_files
+from perla.config import BrainConfig
 from perla.mcp.client import DEFAULT_MCP_CONFIG_PATH, MCPManager
 from perla.memory.store import PersonalMemoryManager
 from perla.utils.context import (
@@ -41,10 +42,14 @@ class BrainToolRegistry:
         notes_timers: Optional[NotesAndTimersManager] = None,
         default_city: str = "New Delhi",
         mcp_manager: Optional[MCPManager] = None,
+        brain_config: Optional[BrainConfig] = None,
+        vision_client: Optional[Any] = None,
     ) -> None:
         self.memory = memory or PersonalMemoryManager()
         self.notes_timers = notes_timers or NotesAndTimersManager()
         self.default_city = default_city
+        self.brain_config: Optional[BrainConfig] = brain_config
+        self.vision_client: Optional[Any] = vision_client
         if mcp_manager is not None:
             self.mcp_manager: Optional[MCPManager] = mcp_manager
         elif DEFAULT_MCP_CONFIG_PATH.is_file():
@@ -397,7 +402,7 @@ class BrainToolRegistry:
             if not img_bytes:
                 return f"Screen capture failed: {meta.get('error', 'unknown error')}"
             question = str(args.get("question") or "Describe what is on my screen and highlight key details.").strip()
-            vclient = VisionClient()
+            vclient = self.vision_client or VisionClient(config=self.brain_config)
             vres = vclient.analyze_image(img_bytes, question, mime_type=mime_type)
             return vres.text or vres.error or "No visual response returned."
 

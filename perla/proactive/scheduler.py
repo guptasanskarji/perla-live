@@ -23,6 +23,7 @@ from typing import Any, Callable, Optional
 from perla.actions.calendar_sync import CalendarEvent, fetch_upcoming_google_calendar_events
 from perla.actions.commands import fetch_weather
 from perla.proactive.gates import (
+    SILENT_PILL,
     SPEAK,
     SUPPRESS,
     DeliveryMode,
@@ -126,6 +127,7 @@ class ProactiveScheduler:
         mcp_calendar_summary_fn: Optional[Callable[[], str]] = None,
         gate_context_fn: Optional[Callable[[], dict[str, Any]]] = None,
         clock_fn: Optional[Callable[[], datetime]] = None,
+        on_tick: Optional[Callable[[], None]] = None,
     ) -> None:
         self.enabled = bool(enabled)
         self.morning_briefing = bool(morning_briefing)
@@ -144,6 +146,7 @@ class ProactiveScheduler:
         self._mcp_calendar_summary_fn = mcp_calendar_summary_fn
         self._gate_context_fn = gate_context_fn
         self._clock_fn = clock_fn or (lambda: datetime.now().astimezone())
+        self._on_tick = on_tick
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -209,18 +212,36 @@ class ProactiveScheduler:
         ctx: dict[str, Any] = {}
         if self._gate_context_fn is not None:
             try:
-                ctx = self._gate_context_fn() or {}
-            except Exception:
-                ctx = {}
+                raw_ctx = self._gate_context_fn()
+                if not isinstance(raw_ctx, dict):
+                    raise TypeError(
+                        f"gate_context_fn returned {type(raw_ctx).__name__}, expected dict"
+                    )
+                ctx = raw_ctx
+            except Exception as exc:
+                logger.warning(
+                    "Proactive gate_context_fn failed (%s); failing safe to SILENT_PILL",
+                    exc,
+                )
+                log_event("proactive_gate_error", level="WARNING", error=str(exc))
+                return SILENT_PILL
         else:
-            ctx = {
-                "is_muted": False,
-                "mode": "normal",
-                "dnd_active": is_dnd_active(),
-                "active_app": get_frontmost_app(),
-                "active_title": "",
-                "mic_busy": False,
-            }
+            try:
+                ctx = {
+                    "is_muted": False,
+                    "mode": "normal",
+                    "dnd_active": is_dnd_active(),
+                    "active_app": get_frontmost_app(),
+                    "active_title": "",
+                    "mic_busy": False,
+                }
+            except Exception as exc:
+                logger.warning(
+                    "Default proactive gate context failed (%s); failing safe to SILENT_PILL",
+                    exc,
+                )
+                log_event("proactive_gate_error", level="WARNING", error=str(exc))
+                return SILENT_PILL
         return evaluate_proactive_gate(
             is_muted=bool(ctx.get("is_muted", False)),
             mode=str(ctx.get("mode", "normal")),
@@ -565,6 +586,11 @@ class ProactiveScheduler:
         brk = self.check_break_coach(now=ref_now)
         if brk is not None:
             emitted.append(brk)
+        if self._on_tick is not None:
+            try:
+                self._on_tick()
+            except Exception as exc:
+                logger.debug("ProactiveScheduler on_tick hook error: %s", exc)
         return emitted
 
     def _loop(self) -> None:

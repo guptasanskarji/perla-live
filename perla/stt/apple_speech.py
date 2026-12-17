@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -36,6 +37,28 @@ _HINGLISH_CUE_TOKENS: frozenset[str] = frozenset(
         "karne",
         "karta",
         "karti",
+        "kariye",
+        "kijiye",
+        "lijiye",
+        "chaliye",
+        "sunaiye",
+        "naya",
+        "nayi",
+        "naye",
+        "chalo",
+        "banao",
+        "banado",
+        "ne",
+        "mujhe",
+        "mat",
+        "aage",
+        "samjho",
+        "roko",
+        "aap",
+        "aapka",
+        "aapki",
+        "hum",
+        "ab",
         "batao",
         "bata",
         "bataiye",
@@ -415,16 +438,223 @@ _ALLOWED_VOWELLESS_TOKENS: frozenset[str] = frozenset(
 )
 
 
+_KNOWN_GARBLE_OOV_TOKENS: frozenset[str] = frozenset(
+    {
+        "figeri",
+        "buan",
+        "badla",
+        "notaryan",
+        "challow",
+        "pearla",
+        "parla",
+    }
+)
+
+_AMBIGUOUS_FILLER_TOKENS: frozenset[str] = frozenset(
+    {
+        "huh",
+        "mhm",
+        "uh",
+        "uhh",
+        "um",
+        "umm",
+        "hmm",
+        "hm",
+        "ah",
+        "ahh",
+        "eh",
+        "buan",
+    }
+)
+
+# Compact cross-platform tech, assistant, and core English vocabulary supplementing /usr/share/dict/words.
+_BUILTIN_TECH_AND_COMMON_WORDS: frozenset[str] = frozenset(
+    {
+        # Common short & function words + contractions
+        "a", "an", "am", "are", "as", "at", "be", "by", "do", "go", "he", "hi", "i", "if",
+        "in", "is", "it", "me", "my", "no", "of", "oh", "ok", "on", "or", "so", "to", "up",
+        "us", "we", "yes", "you", "the", "and", "for", "not", "but", "all", "can", "had",
+        "her", "was", "one", "our", "out", "day", "get", "has", "him", "his", "how", "man",
+        "new", "now", "old", "see", "two", "way", "who", "did", "its", "let", "put", "say",
+        "she", "too", "use", "what", "when", "where", "why", "will", "with", "this", "that",
+        "from", "they", "have", "been", "were", "your", "more", "some", "into", "than",
+        "them", "then", "only", "come", "over", "also", "back", "work", "well", "even",
+        "want", "give", "most", "very", "just", "know", "take", "good", "make", "time",
+        "look", "help", "here", "there", "please", "thank", "thanks", "hello", "okay",
+        "about", "after", "again", "before", "check", "clean", "clear", "close", "code",
+        "copy", "create", "current", "date", "debug", "delete", "done", "down", "draft",
+        "email", "enable", "disable", "error", "explain", "file", "files", "find", "fix",
+        "focus", "folder", "forward", "git", "google", "great", "inspect", "install",
+        "last", "latest", "line", "lines", "list", "load", "local", "lock", "log", "logs",
+        "louder", "mail", "meeting", "memory", "message", "minute", "minutes", "mode",
+        "morning", "music", "mute", "next", "night", "note", "notes", "open", "page",
+        "paste", "pause", "play", "previous", "print", "project", "python", "quick",
+        "quiet", "quieter", "read", "ready", "record", "redo", "refresh", "reload",
+        "remember", "remind", "reminder", "remove", "reply", "report", "reset", "restart",
+        "resume", "review", "rewrite", "right", "run", "save", "screen", "scroll",
+        "search", "second", "seconds", "select", "send", "server", "session", "set",
+        "setting", "settings", "share", "show", "sleep", "sound", "speak", "start",
+        "status", "stop", "study", "summary", "summarize", "summarise", "sure", "switch",
+        "sync", "system", "tab", "tabs", "task", "tasks", "tell", "terminal", "test",
+        "tests", "text", "timer", "today", "tomorrow", "turn", "undo", "unmute", "update",
+        "video", "voice", "volume", "wait", "watch", "weather", "website", "window",
+        "write", "wrong", "year", "yesterday", "battery", "brief", "briefing", "calendar",
+        "cancel", "capture", "change", "chrome", "clipboard", "command", "commit",
+        "compare", "compile", "confirm", "continue", "convert", "count", "delhi",
+        "desktop", "detail", "details", "document", "download", "edit", "editor",
+        "english", "enter", "event", "events", "example", "execute", "exit", "export",
+        "feature", "feedback", "fetch", "filter", "finish", "format", "function",
+        # Modern tech / app / developer terms absent from /usr/share/dict/words
+        "github", "gitlab", "youtube", "gmail", "whatsapp", "telegram", "spotify",
+        "netflix", "notion", "figma", "linear", "jira", "confluence", "obsidian",
+        "vscode", "cursor", "iterm", "warp", "tmux", "bash", "powershell", "homebrew",
+        "brew", "xcode", "finder", "spotlight", "safari", "firefox", "brave", "arc",
+        "slack", "zoom", "discord", "webex", "skype", "facetime", "chatgpt", "openai",
+        "anthropic", "claude", "gemini", "ollama", "groq", "nvidia", "perla", "agy",
+        "pytest", "unittest", "numpy", "pandas", "scipy", "pytorch", "tensorflow",
+        "fastapi", "django", "flask", "nextjs", "reactjs", "nodejs", "typescript",
+        "javascript", "graphql", "kubernetes", "docker", "terraform", "ansible",
+        "postgres", "postgresql", "mysql", "sqlite", "redis", "mongodb", "nginx",
+        "webpack", "vite", "eslint", "prettier", "ruff", "mypy", "flake", "pylint",
+        "pip", "uv", "cargo", "rustc", "golang", "swift", "swiftc", "kotlin",
+        "macbook", "iphone", "ipad", "airpods", "macos", "windows", "linux", "ubuntu",
+        "android", "ios", "wifi", "bluetooth", "screenshot", "webpage", "roadmap",
+        "changelog", "codebase", "refactor", "refactoring", "endpoint", "endpoints",
+        "webhook", "webhooks", "async", "await", "stdout", "stderr", "stdin", "json",
+        "jsonl", "yaml", "yml", "toml", "regex", "docstring", "middleware", "frontend",
+        "backend", "fullstack", "devops", "microservice", "microservices", "container",
+        "repo", "repos", "rebase", "stash", "checkout", "deploy", "deployment", "config",
+        "configs", "dotenv", "venv", "virtualenv", "symlink", "localhost", "oauth",
+        "jwt", "token", "tokens", "prompt", "prompts", "embedding", "embeddings",
+        "whisper", "kokoro", "qwen", "mlx", "onnx", "ffmpeg", "todo", "todos",
+        "transcribe", "transcript", "huddle", "standup", "timezone", "countdown",
+        "playlist", "podcast", "decorator", "decorators", "async", "coroutine",
+        "whats", "dont", "cant", "wont", "isnt", "arent", "hasnt", "havent", "didnt",
+        "doesnt", "wouldnt", "couldnt", "shouldnt", "thats", "theres", "heres", "whos",
+        "lets", "im", "ive", "ill", "id", "youre", "youve", "youll", "youd", "were",
+        "weve", "well", "theyre", "theyve", "theyll", "its",
+    }
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _load_english_lexicon() -> tuple[frozenset[str], bool]:
+    """Load English word lexicon (system dict on macOS/Linux + built-in tech/core words)."""
+    words: set[str] = set(_BUILTIN_TECH_AND_COMMON_WORDS)
+    has_system_dict = False
+    for dict_path in ("/usr/share/dict/words", "/usr/share/dict/american-english"):
+        p = Path(dict_path)
+        if p.is_file():
+            try:
+                for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    w = line.strip().lower()
+                    if w and w.isalpha():
+                        words.add(w)
+                has_system_dict = True
+                break
+            except OSError:
+                continue
+    words -= _KNOWN_GARBLE_OOV_TOKENS
+    words -= (_HINGLISH_CUE_TOKENS - {"the"})
+    return frozenset(words), has_system_dict
+
+
+def _is_known_english_token(token: str, lexicon: frozenset[str]) -> bool:
+    """Return True if token (or its regular English stem/contraction) is in lexicon."""
+    raw = (token or "").strip().lower()
+    if not raw:
+        return True
+    plain = raw.replace("'", "")
+    if not plain or plain.isdigit() or any(ch.isdigit() for ch in plain):
+        return True
+    if plain in _KNOWN_GARBLE_OOV_TOKENS or raw in _KNOWN_GARBLE_OOV_TOKENS:
+        return False
+    if plain in _ALLOWED_VOWELLESS_TOKENS:
+        return True
+    if raw in lexicon or plain in lexicon:
+        return True
+
+    # Possessives and standard contractions (e.g. "today's", "user's", "don't")
+    if "'" in raw:
+        base, _, suffix = raw.partition("'")
+        if suffix in {"s", "t", "re", "ve", "ll", "m", "d"} and (not base or base in lexicon):
+            return True
+
+    # Regular English inflections
+    if len(plain) > 3:
+        if plain.endswith("ies") and (plain[:-3] + "y") in lexicon:
+            return True
+        if plain.endswith("es") and (plain[:-2] in lexicon or plain[:-1] in lexicon):
+            return True
+        if plain.endswith("s") and not plain.endswith("ss") and plain[:-1] in lexicon:
+            return True
+        if plain.endswith("ied") and (plain[:-3] + "y") in lexicon:
+            return True
+        if plain.endswith("ed"):
+            stem = plain[:-2]
+            if stem in lexicon or (stem + "e") in lexicon:
+                return True
+            if len(stem) >= 3 and stem[-1] == stem[-2] and stem[:-1] in lexicon:
+                return True
+        if plain.endswith("ing") and len(plain) > 4:
+            stem = plain[:-3]
+            if stem in lexicon or (stem + "e") in lexicon:
+                return True
+            if len(stem) >= 3 and stem[-1] == stem[-2] and stem[:-1] in lexicon:
+                return True
+        if plain.endswith("ly") and len(plain) > 4:
+            stem = plain[:-2]
+            if stem in lexicon or (stem.endswith("i") and (stem[:-1] + "y") in lexicon):
+                return True
+        if plain.endswith("er") and len(plain) > 4:
+            stem = plain[:-2]
+            if stem in lexicon or (stem + "e") in lexicon:
+                return True
+            if len(stem) >= 3 and stem[-1] == stem[-2] and stem[:-1] in lexicon:
+                return True
+        if plain.endswith("est") and len(plain) > 5:
+            stem = plain[:-3]
+            if stem in lexicon or (stem + "e") in lexicon:
+                return True
+
+    return False
+
+
+def is_suspicious_oov_token(token: str) -> bool:
+    """Return True when an alphabetic token appears to be OOV/garbled (likely misheard Hinglish)."""
+    raw = (token or "").strip().lower()
+    plain = raw.replace("'", "")
+    if not plain or plain.isdigit() or any(ch.isdigit() for ch in plain):
+        return False
+    if plain in _KNOWN_GARBLE_OOV_TOKENS or raw in _KNOWN_GARBLE_OOV_TOKENS:
+        return True
+    if plain in _ALLOWED_VOWELLESS_TOKENS:
+        return False
+    if len(plain) >= 3 and not _VOWEL_RE.search(plain):
+        return True
+
+    lexicon, has_system_dict = _load_english_lexicon()
+    if _is_known_english_token(raw, lexicon):
+        return False
+    # When full system English dictionary is loaded (macOS), any unknown 3+ char word is OOV
+    if has_system_dict:
+        return len(plain) >= 3
+    # Fallback without system dict: flag longer unrecognised tokens (5+ chars) that aren't common English
+    return len(plain) >= 5
+
+
 def should_accept_apple_final(
     text: str,
     confidence: Optional[float] = None,
     min_confidence: float = 0.72,
+    volatile_churn: Optional[float] = None,
+    max_volatile_churn: float = 0.35,
 ) -> bool:
     """Decide whether Apple SpeechAnalyzer's ~120ms final can be accepted immediately in hybrid mode.
 
-    Returns ``True`` for clean English commands/sentences with solid confidence and no
-    Hinglish code-switch cues or suspicious garble; returns ``False`` to escalate to
-    ``whisper-large-v3-turbo``.
+    Returns ``True`` for clean English commands/sentences with solid confidence, low volatile
+    churn, and no Hinglish code-switch cues or OOV/garble tokens; returns ``False`` to escalate
+    to ``whisper-large-v3-turbo``.
     """
     cleaned = filter_segments(text or "", strict_segments=False)
     if not cleaned:
@@ -433,6 +663,13 @@ def should_accept_apple_final(
     if confidence is not None:
         try:
             if float(confidence) < float(min_confidence):
+                return False
+        except (TypeError, ValueError):
+            return False
+
+    if volatile_churn is not None:
+        try:
+            if float(volatile_churn) > float(max_volatile_churn):
                 return False
         except (TypeError, ValueError):
             return False
@@ -450,6 +687,10 @@ def should_accept_apple_final(
     if not words:
         return False
 
+    # Pure filler/ambiguous utterances ("huh", "mhm", "buan") always escalate to Whisper
+    if all(w.replace("'", "") in _AMBIGUOUS_FILLER_TOKENS for w in words):
+        return False
+
     # Escalate immediately if any Roman-Hinglish cue token appears (note: "the" is English, not Hinglish!)
     hinglish_check = _HINGLISH_CUE_TOKENS - {"the"}
     for tok in words:
@@ -460,12 +701,9 @@ def should_accept_apple_final(
     if len(words) >= 2 and words[-1] == "do" and words[0] not in {"how", "what", "why", "can", "to", "i", "we", "you", "they", "please"}:
         return False
 
-    # Check for garbled consonant-only tokens (excluding numbers and known tech acronyms)
+    # Reject consonant-only garbage and unknown OOV/garble tokens ("figeri", "buan", "badla", "notaryan")
     for tok in words:
-        plain = tok.replace("'", "")
-        if not plain or plain.isdigit() or any(ch.isdigit() for ch in plain):
-            continue
-        if len(plain) >= 3 and not _VOWEL_RE.search(plain) and plain not in _ALLOWED_VOWELLESS_TOKENS:
+        if is_suspicious_oov_token(tok):
             return False
 
     # Single-word utterances: only accept unambiguous control/reply words
@@ -478,7 +716,7 @@ def should_accept_apple_final(
             return True
         return False
 
-    # 3+ word clean ASCII English utterance with no Hinglish cues or garble
+    # 3+ word clean ASCII English utterance with no Hinglish cues, high churn, or OOV garble
     return True
 
 
@@ -533,6 +771,10 @@ class AppleSpeechStreamSession:
         self.latest_partial: str = ""
         self.final_text: str = ""
         self.final_confidence: Optional[float] = None
+        self.partial_revisions: int = 0
+        self.volatile_churn: float = 0.0
+        self._partial_transitions: int = 0
+        self._last_partial_words: list[str] = []
         self.error: Optional[str] = None
 
     def start(self) -> bool:
@@ -586,6 +828,31 @@ class AppleSpeechStreamSession:
                 elif ev_type == "partial":
                     text = str(msg.get("text") or "").strip()
                     if text and text != self.latest_partial:
+                        new_words = _ASCII_WORD_RE.findall(text.lower())
+                        if self._last_partial_words and new_words:
+                            self._partial_transitions += 1
+                            revised = len(new_words) < len(self._last_partial_words)
+                            if not revised:
+                                stable = max(0, len(self._last_partial_words) - 1)
+                                if any(
+                                    self._last_partial_words[i] != new_words[i]
+                                    for i in range(stable)
+                                ):
+                                    revised = True
+                                else:
+                                    prev_last = self._last_partial_words[-1]
+                                    curr_at_prev = new_words[len(self._last_partial_words) - 1]
+                                    if curr_at_prev != prev_last and not curr_at_prev.startswith(prev_last):
+                                        revised = True
+                            if revised:
+                                self.partial_revisions += 1
+                            self.volatile_churn = (
+                                self.partial_revisions / float(self._partial_transitions)
+                                if self._partial_transitions > 0
+                                else 0.0
+                            )
+                        if new_words:
+                            self._last_partial_words = new_words
                         self.latest_partial = text
                         if self.on_partial is not None and not self._aborted:
                             try:
@@ -600,6 +867,16 @@ class AppleSpeechStreamSession:
                             self.final_confidence = float(msg["confidence"])
                         except (TypeError, ValueError):
                             self.final_confidence = None
+                    if msg.get("partial_revisions") is not None:
+                        try:
+                            self.partial_revisions = int(msg["partial_revisions"])
+                        except (TypeError, ValueError):
+                            pass
+                    if msg.get("volatile_churn") is not None:
+                        try:
+                            self.volatile_churn = float(msg["volatile_churn"])
+                        except (TypeError, ValueError):
+                            pass
                     if msg.get("finalize_ms") is not None:
                         self.finalize_ms = int(msg["finalize_ms"])
                     self._done_event.set()
@@ -958,6 +1235,7 @@ class AppleSpeechSTTEngine:
         fast_wake: bool = False,
         stream_final: Optional[str] = None,
         stream_confidence: Optional[float] = None,
+        stream_volatile_churn: Optional[float] = None,
     ) -> str:
         """Transcribe utterance using configured engine mode with seamless Whisper MLX fallback."""
         t0 = time.monotonic()
@@ -1000,7 +1278,9 @@ class AppleSpeechSTTEngine:
         # & commands, while automatically escalating Hinglish/ambiguous/low-confidence utterances
         # to Whisper large-v3-turbo.
         if self.smart_hybrid and cleaned_stream and should_accept_apple_final(
-            cleaned_stream, confidence=stream_confidence
+            cleaned_stream,
+            confidence=stream_confidence,
+            volatile_churn=stream_volatile_churn,
         ):
             self.last_route = "apple_smart_hybrid"
             logger.debug(

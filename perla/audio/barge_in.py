@@ -56,10 +56,16 @@ class AdaptiveBargeInDetector:
         tts_rms: float,
         elapsed_since_speak: float,
         using_speakers: bool,
+        audio_started: bool = True,
     ) -> bool:
         """Evaluate one audio chunk; return True when sustained user barge-in is confirmed."""
         s = self.settings
         if not s.enabled:
+            self.consecutive_frames = 0
+            return False
+
+        # Never trigger phantom pre-speech barge-in before TTS audio actually starts playing
+        if not audio_started or elapsed_since_speak < 0.0:
             self.consecutive_frames = 0
             return False
 

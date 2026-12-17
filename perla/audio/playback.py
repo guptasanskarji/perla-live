@@ -112,6 +112,7 @@ class AudioPlayback:
         *,
         on_level: Optional[Callable[[float], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        on_audio_start: Optional[Callable[[], None]] = None,
     ) -> bool:
         """
         Stream PCM chunks directly to `sounddevice.OutputStream` with zero disk files.
@@ -142,7 +143,11 @@ class AudioPlayback:
 
         if output_stream_cls is None:
             return self._fallback_play_chunks(
-                chunk_iter, sr, on_level=on_level, cancel_event=cancel_event
+                chunk_iter,
+                sr,
+                on_level=on_level,
+                cancel_event=cancel_event,
+                on_audio_start=on_audio_start,
             )
 
         # Write in ~40ms sub-blocks so stop()/barge-in responds in <5ms while driving orb RMS smoothly
@@ -150,6 +155,7 @@ class AudioPlayback:
         stream = None
         fallback_chunks: list[np.ndarray] = []
         used_stream = False
+        audio_started = False
 
         try:
             stream = output_stream_cls(samplerate=sr, channels=1, dtype="float32")
@@ -174,6 +180,13 @@ class AudioPlayback:
                     if _aborted():
                         return False
                     seg = f32[start : start + sub_block]
+                    if not audio_started and seg.size > 0:
+                        audio_started = True
+                        if on_audio_start is not None:
+                            try:
+                                on_audio_start()
+                            except Exception:
+                                pass
                     if on_level is not None and seg.size > 0:
                         rms = float(np.sqrt(np.mean(seg**2)))
                         on_level(rms)
@@ -195,7 +208,11 @@ class AudioPlayback:
                         fallback_chunks.append(arr)
                 if fallback_chunks:
                     return self._fallback_play_chunks(
-                        fallback_chunks, sr, on_level=on_level, cancel_event=cancel_event
+                        fallback_chunks,
+                        sr,
+                        on_level=on_level,
+                        cancel_event=cancel_event,
+                        on_audio_start=on_audio_start,
                     )
                 return True
             logger.warning("Streaming PCM playback error: %s", exc)
@@ -230,6 +247,7 @@ class AudioPlayback:
         *,
         on_level: Optional[Callable[[float], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        on_audio_start: Optional[Callable[[], None]] = None,
     ) -> bool:
         parts: list[np.ndarray] = []
         sr = sample_rate
@@ -247,6 +265,11 @@ class AudioPlayback:
             return True
         combined = parts[0] if len(parts) == 1 else np.concatenate(parts)
         self.play_async(combined, sr)
+        if on_audio_start is not None:
+            try:
+                on_audio_start()
+            except Exception:
+                pass
         win = max(1, int(sr * 0.05))
         t_start = time.monotonic()
         while self.is_playing:

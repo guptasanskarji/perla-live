@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import logging
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -161,68 +162,72 @@ class FasterWhisperEngine:
         self._wake_model_inst: Any = None
         self._loaded = False
         self._last_used_at: float = 0.0
+        self._stt_lock = threading.RLock()
 
     def load(self) -> None:
         """Load primary (and optional wake) CTranslate2 Whisper models into memory."""
-        if self._loaded and self._primary_model is not None:
-            return
+        with self._stt_lock:
+            if self._loaded and self._primary_model is not None:
+                return
 
-        from faster_whisper import WhisperModel
+            from faster_whisper import WhisperModel
 
-        dev, ctype = select_device_and_compute_type(self.device, self.compute_type)
-        self._active_device = dev
-        self._active_compute_type = ctype
-        self._resolved_model = map_mlx_model_to_faster_whisper(self.model)
-        self._resolved_wake_model = (
-            map_mlx_model_to_faster_whisper(self.wake_model)
-            if self.wake_model
-            else self._resolved_model
-        )
+            dev, ctype = select_device_and_compute_type(self.device, self.compute_type)
+            self._active_device = dev
+            self._active_compute_type = ctype
+            self._resolved_model = map_mlx_model_to_faster_whisper(self.model)
+            self._resolved_wake_model = (
+                map_mlx_model_to_faster_whisper(self.wake_model)
+                if self.wake_model
+                else self._resolved_model
+            )
 
-        self._primary_model = WhisperModel(
-            self._resolved_model,
-            device=dev,
-            compute_type=ctype,
-        )
-
-        if self._resolved_wake_model and self._resolved_wake_model != self._resolved_model:
-            self._wake_model_inst = WhisperModel(
-                self._resolved_wake_model,
+            self._primary_model = WhisperModel(
+                self._resolved_model,
                 device=dev,
                 compute_type=ctype,
             )
-        else:
-            self._wake_model_inst = self._primary_model
 
-        self._loaded = True
-        self._last_used_at = time.monotonic()
-        logger.info(
-            "FasterWhisperEngine ready (model=%s, wake_model=%s, device=%s, compute_type=%s)",
-            self._resolved_model,
-            self._resolved_wake_model,
-            dev,
-            ctype,
-        )
+            if self._resolved_wake_model and self._resolved_wake_model != self._resolved_model:
+                self._wake_model_inst = WhisperModel(
+                    self._resolved_wake_model,
+                    device=dev,
+                    compute_type=ctype,
+                )
+            else:
+                self._wake_model_inst = self._primary_model
+
+            self._loaded = True
+            self._last_used_at = time.monotonic()
+            logger.info(
+                "FasterWhisperEngine ready (model=%s, wake_model=%s, device=%s, compute_type=%s)",
+                self._resolved_model,
+                self._resolved_wake_model,
+                dev,
+                ctype,
+            )
 
     def unload_models(self) -> bool:
         """Release loaded CTranslate2 Whisper models from RAM when idle."""
-        if not self._loaded and self._primary_model is None and self._wake_model_inst is None:
-            return False
-        self._primary_model = None
-        self._wake_model_inst = None
-        self._loaded = False
-        gc.collect()
-        logger.info("Unloaded idle FasterWhisperEngine models to reclaim RAM")
-        return True
+        with self._stt_lock:
+            if not self._loaded and self._primary_model is None and self._wake_model_inst is None:
+                return False
+            self._primary_model = None
+            self._wake_model_inst = None
+            self._loaded = False
+            gc.collect()
+            logger.info("Unloaded idle FasterWhisperEngine models to reclaim RAM")
+            return True
 
     def maybe_unload_if_idle(self, now: Optional[float] = None) -> bool:
         """Unload cached models when idle longer than ``idle_unload_seconds`` (0 disables)."""
-        if self.idle_unload_seconds <= 0.0 or not self._loaded or self._last_used_at <= 0.0:
+        with self._stt_lock:
+            if self.idle_unload_seconds <= 0.0 or not self._loaded or self._last_used_at <= 0.0:
+                return False
+            current = time.monotonic() if now is None else float(now)
+            if (current - self._last_used_at) >= self.idle_unload_seconds:
+                return self.unload_models()
             return False
-        current = time.monotonic() if now is None else float(now)
-        if (current - self._last_used_at) >= self.idle_unload_seconds:
-            return self.unload_models()
-        return False
 
     def transcribe(
         self,
@@ -231,69 +236,70 @@ class FasterWhisperEngine:
         fast_wake: bool = False,
     ) -> str:
         """Transcribe int16 or float32 mono audio and apply hallucination + Hinglish filters."""
-        if not self._loaded or self._primary_model is None:
-            self.load()
-        self._last_used_at = time.monotonic()
+        with self._stt_lock:
+            if not self._loaded or self._primary_model is None:
+                self.load()
+            self._last_used_at = time.monotonic()
 
-        arr = np.asarray(audio)
-        if arr.size == 0:
-            return ""
-        if arr.dtype == np.int16:
-            audio_f32 = arr.astype(np.float32) / 32768.0
-        else:
-            audio_f32 = arr.astype(np.float32)
+            arr = np.asarray(audio)
+            if arr.size == 0:
+                return ""
+            if arr.dtype == np.int16:
+                audio_f32 = arr.astype(np.float32) / 32768.0
+            else:
+                audio_f32 = arr.astype(np.float32)
 
-        audio_f32 = normalize_speech_audio(audio_f32, sample_rate=sample_rate)
+            audio_f32 = normalize_speech_audio(audio_f32, sample_rate=sample_rate)
 
-        target_model = (
-            self._wake_model_inst
-            if (fast_wake and self._wake_model_inst is not None)
-            else self._primary_model
-        )
+            target_model = (
+                self._wake_model_inst
+                if (fast_wake and self._wake_model_inst is not None)
+                else self._primary_model
+            )
 
-        if fast_wake:
-            kwargs: dict[str, Any] = {
-                "language": "en",
-                "task": "transcribe",
-                "temperature": 0.0,
-                "condition_on_previous_text": False,
-                "no_speech_threshold": 0.85,
-                "compression_ratio_threshold": 2.4,
-                "log_prob_threshold": -1.5,
-                "vad_filter": False,
-                "beam_size": 1,
-            }
-            if self.wake_prompt:
-                kwargs["initial_prompt"] = self.wake_prompt
-        else:
-            kwargs = {
-                "task": self.task,
-                "temperature": 0.0,
-                "condition_on_previous_text": False,
-                "no_speech_threshold": 0.6,
-                "compression_ratio_threshold": 2.4,
-                "log_prob_threshold": -1.0,
-                "vad_filter": False,
-                "beam_size": 1,
-            }
-            if self.task != "translate" and self.language:
-                kwargs["language"] = self.language
-            if self.initial_prompt:
-                kwargs["initial_prompt"] = self.initial_prompt
+            if fast_wake:
+                kwargs: dict[str, Any] = {
+                    "language": "en",
+                    "task": "transcribe",
+                    "temperature": 0.0,
+                    "condition_on_previous_text": False,
+                    "no_speech_threshold": 0.85,
+                    "compression_ratio_threshold": 2.4,
+                    "log_prob_threshold": -1.5,
+                    "vad_filter": False,
+                    "beam_size": 1,
+                }
+                if self.wake_prompt:
+                    kwargs["initial_prompt"] = self.wake_prompt
+            else:
+                kwargs = {
+                    "task": self.task,
+                    "temperature": 0.0,
+                    "condition_on_previous_text": False,
+                    "no_speech_threshold": 0.6,
+                    "compression_ratio_threshold": 2.4,
+                    "log_prob_threshold": -1.0,
+                    "vad_filter": False,
+                    "beam_size": 1,
+                }
+                if self.task != "translate" and self.language:
+                    kwargs["language"] = self.language
+                if self.initial_prompt:
+                    kwargs["initial_prompt"] = self.initial_prompt
 
-        segments_iter, _info = target_model.transcribe(audio_f32, **kwargs)
-        seg_dicts = [_segment_to_dict(seg) for seg in segments_iter]
-        raw_text = " ".join(
-            str(s.get("text", "")).strip() for s in seg_dicts if str(s.get("text", "")).strip()
-        ).strip()
+            segments_iter, _info = target_model.transcribe(audio_f32, **kwargs)
+            seg_dicts = [_segment_to_dict(seg) for seg in segments_iter]
+            raw_text = " ".join(
+                str(s.get("text", "")).strip() for s in seg_dicts if str(s.get("text", "")).strip()
+            ).strip()
 
-        text = filter_segments(raw_text, segments=seg_dicts, strict_segments=not fast_wake)
-        if not text:
-            if raw_text:
-                logger.debug("Filtered Faster-Whisper hallucination: %r", raw_text)
-            return ""
+            text = filter_segments(raw_text, segments=seg_dicts, strict_segments=not fast_wake)
+            if not text:
+                if raw_text:
+                    logger.debug("Filtered Faster-Whisper hallucination: %r", raw_text)
+                return ""
 
-        if self.romanize_devanagari and _DEVANAGARI_RE.search(text):
-            text = devanagari_to_roman(text)
+            if self.romanize_devanagari and _DEVANAGARI_RE.search(text):
+                text = devanagari_to_roman(text)
 
-        return text.strip()
+            return text.strip()

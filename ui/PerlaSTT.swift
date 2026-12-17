@@ -57,13 +57,40 @@ private func resolveInstalledLocale(preferred: String) async -> (Locale?, [Strin
     return (installed.first, installedIds)
 }
 
+private func normalizeWords(_ raw: String) -> [String] {
+    raw.lowercased()
+        .split { !$0.isLetter && !$0.isNumber && $0 != "'" }
+        .map(String.init)
+}
+
 @available(macOS 26.0, *)
 private final class TranscriptAccumulator: @unchecked Sendable {
     private var committed: [String] = []
     private var lastEmitted: String = ""
+    private var lastWords: [String] = []
+    private var partialTransitions: Int = 0
+    private(set) var partialRevisions: Int = 0
+    private var finalConfidences: [Double] = []
+    private var latestPartialConfidences: [Double] = []
 
-    func ingest(text: String, isFinal: Bool) -> String? {
-        let cleaned = normalizeText(text)
+    func ingest(attributed: AttributedString, isFinal: Bool) -> String? {
+        var runConfidences: [Double] = []
+        for run in attributed.runs {
+            if let conf = run[AttributeScopes.SpeechAttributes.ConfidenceAttribute.self],
+               conf.isFinite, conf >= 0.0
+            {
+                runConfidences.append(conf)
+            }
+        }
+        if isFinal {
+            if !runConfidences.isEmpty {
+                finalConfidences.append(contentsOf: runConfidences)
+            }
+        } else if !runConfidences.isEmpty {
+            latestPartialConfidences = runConfidences
+        }
+
+        let cleaned = normalizeText(String(attributed.characters))
         let combined: String
         if isFinal {
             if !cleaned.isEmpty {
@@ -82,13 +109,55 @@ private final class TranscriptAccumulator: @unchecked Sendable {
         guard !combined.isEmpty, combined != lastEmitted else {
             return nil
         }
+
+        let newWords = normalizeWords(combined)
+        if !lastWords.isEmpty {
+            partialTransitions += 1
+            // If prior prefix words changed/shrank instead of cleanly extending, count a revision
+            let compareLen = min(lastWords.count, newWords.count)
+            var revised = newWords.count < lastWords.count
+            if !revised && compareLen > 0 {
+                // Allow the final in-progress word to grow (e.g. "run" -> "running") without penalizing
+                let stablePrefix = max(0, lastWords.count - 1)
+                for idx in 0..<stablePrefix {
+                    if lastWords[idx] != newWords[idx] {
+                        revised = true
+                        break
+                    }
+                }
+                if !revised {
+                    let prevLast = lastWords[lastWords.count - 1]
+                    let currAtPrev = newWords[lastWords.count - 1]
+                    if currAtPrev != prevLast && !currAtPrev.hasPrefix(prevLast) {
+                        revised = true
+                    }
+                }
+            }
+            if revised {
+                partialRevisions += 1
+            }
+        }
+
         lastEmitted = combined
+        lastWords = newWords
         return combined
     }
 
     var finalText: String {
         let joined = committed.joined(separator: " ")
         return joined.isEmpty ? lastEmitted : joined
+    }
+
+    var volatileChurn: Double {
+        guard partialTransitions > 0 else { return 0.0 }
+        return Double(partialRevisions) / Double(partialTransitions)
+    }
+
+    var averageConfidence: Double? {
+        let vals = finalConfidences.isEmpty ? latestPartialConfidences : finalConfidences
+        guard !vals.isEmpty else { return nil }
+        let avg = vals.reduce(0.0, +) / Double(vals.count)
+        return avg.isFinite ? avg : nil
     }
 }
 
@@ -121,7 +190,7 @@ private func runTestWav(wavPath: String, preferredLocale: String) async -> Int32
         locale: locale,
         transcriptionOptions: [],
         reportingOptions: [.volatileResults, .fastResults],
-        attributeOptions: []
+        attributeOptions: [.transcriptionConfidence]
     )
     let accumulator = TranscriptAccumulator()
 
@@ -142,8 +211,7 @@ private func runTestWav(wavPath: String, preferredLocale: String) async -> Int32
 
         let resultsTask = Task {
             for try await result in transcriber.results {
-                let raw = String(result.text.characters)
-                if let partial = accumulator.ingest(text: raw, isFinal: result.isFinal) {
+                if let partial = accumulator.ingest(attributed: result.text, isFinal: result.isFinal) {
                     emitJSON(["type": "partial", "text": partial])
                 }
             }
@@ -158,11 +226,17 @@ private func runTestWav(wavPath: String, preferredLocale: String) async -> Int32
         try await resultsTask.value
 
         let totalMs = Int(round(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0))
-        emitJSON([
+        var finalObj: [String: Any] = [
             "type": "final",
             "text": accumulator.finalText,
             "elapsed_ms": totalMs,
-        ])
+            "partial_revisions": accumulator.partialRevisions,
+            "volatile_churn": round(accumulator.volatileChurn * 1000.0) / 1000.0,
+        ]
+        if let conf = accumulator.averageConfidence {
+            finalObj["confidence"] = round(conf * 10000.0) / 10000.0
+        }
+        emitJSON(finalObj)
         return 0
     } catch {
         emitJSON(["type": "error", "error": String(describing: error)])
@@ -196,7 +270,7 @@ private func runStdinStream(preferredLocale: String) async -> Int32 {
         locale: locale,
         transcriptionOptions: [],
         reportingOptions: [.volatileResults, .fastResults],
-        attributeOptions: []
+        attributeOptions: [.transcriptionConfidence]
     )
     let accumulator = TranscriptAccumulator()
 
@@ -219,8 +293,7 @@ private func runStdinStream(preferredLocale: String) async -> Int32 {
 
         let resultsTask = Task {
             for try await result in transcriber.results {
-                let raw = String(result.text.characters)
-                if let partial = accumulator.ingest(text: raw, isFinal: result.isFinal) {
+                if let partial = accumulator.ingest(attributed: result.text, isFinal: result.isFinal) {
                     emitJSON(["type": "partial", "text": partial])
                 }
             }
@@ -286,18 +359,30 @@ private func runStdinStream(preferredLocale: String) async -> Int32 {
         if totalFrames == 0 {
             await analyzer.cancelAndFinishNow()
             resultsTask.cancel()
-            emitJSON(["type": "final", "text": "", "finalize_ms": 0])
+            emitJSON([
+                "type": "final",
+                "text": "",
+                "finalize_ms": 0,
+                "partial_revisions": 0,
+                "volatile_churn": 0.0,
+            ])
             return 0
         }
 
         try await analyzer.finalizeAndFinishThroughEndOfInput()
         try await resultsTask.value
         let finMs = Int(round(Double(DispatchTime.now().uptimeNanoseconds - tFin) / 1_000_000.0))
-        emitJSON([
+        var finalObj: [String: Any] = [
             "type": "final",
             "text": accumulator.finalText,
             "finalize_ms": finMs,
-        ])
+            "partial_revisions": accumulator.partialRevisions,
+            "volatile_churn": round(accumulator.volatileChurn * 1000.0) / 1000.0,
+        ]
+        if let conf = accumulator.averageConfidence {
+            finalObj["confidence"] = round(conf * 10000.0) / 10000.0
+        }
+        emitJSON(finalObj)
         return 0
     } catch {
         emitJSON(["type": "error", "error": String(describing: error)])

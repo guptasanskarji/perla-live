@@ -231,6 +231,8 @@ class _SystemAudioCapture:
         self.mac_binary = Path(mac_binary) if mac_binary is not None else _DEFAULT_MAC_MEETING_BIN
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._sd_stream: Any = None
+        self._pa: Any = None
+        self._pa_stream: Any = None
         self._lock = threading.Lock()
         self._buf: list[np.ndarray] = []
         self._stop_event = threading.Event()
@@ -288,6 +290,11 @@ class _SystemAudioCapture:
             except Exception as exc:
                 logger.debug("ScreenCaptureKit helper failed, falling back to mic: %s", exc)
 
+        if ready and sys.platform == "win32":
+            if self._start_windows_wasapi_loopback():
+                self.mode = mode_label
+                return self.mode
+
         # Graceful mic-only fallback via sounddevice (cross-platform)
         try:
             import sounddevice as sd
@@ -310,6 +317,90 @@ class _SystemAudioCapture:
             logger.debug("Mic fallback stream unavailable: %s", exc)
             self.mode = "manual-chunks"
             return self.mode
+
+    def _start_windows_wasapi_loopback(self) -> bool:
+        """Open a Windows WASAPI loopback stream via optional `pyaudiowpatch` with clean mono resampling."""
+        pa = None
+        stream = None
+        try:
+            import pyaudiowpatch as pyaudio  # type: ignore[import-not-found]
+
+            loopback = get_windows_loopback_device()
+            pa = pyaudio.PyAudio()
+            if loopback is None and hasattr(pa, "get_default_wasapi_loopback"):
+                raw = pa.get_default_wasapi_loopback()
+                loopback = dict(raw) if isinstance(raw, dict) else None
+            if not loopback or "index" not in loopback:
+                pa.terminate()
+                return False
+
+            dev_index = int(loopback["index"])
+            channels = max(1, int(loopback.get("maxInputChannels", 2)))
+            dev_rate = max(8000, int(round(float(loopback.get("defaultSampleRate", self.sample_rate)))))
+            frames_per_buf = max(256, int(round(dev_rate * 0.1)))  # 100ms chunks
+
+            stream = pa.open(
+                format=pyaudio.paInt16,
+                channels=channels,
+                rate=dev_rate,
+                input=True,
+                input_device_index=dev_index,
+                frames_per_buffer=frames_per_buf,
+            )
+            self._pa = pa
+            self._pa_stream = stream
+            self._reader_thread = threading.Thread(
+                target=self._wasapi_reader_loop,
+                args=(stream, channels, dev_rate, frames_per_buf),
+                name="perla-meeting-wasapi-reader",
+                daemon=True,
+            )
+            self._reader_thread.start()
+            return True
+        except Exception as exc:
+            logger.debug("Windows WASAPI loopback start failed, falling back to mic: %s", exc)
+            if stream is not None:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
+            if pa is not None:
+                try:
+                    pa.terminate()
+                except Exception:
+                    pass
+            self._pa_stream = None
+            self._pa = None
+            return False
+
+    def _wasapi_reader_loop(
+        self,
+        stream: Any,
+        channels: int,
+        dev_rate: int,
+        frames_per_buf: int,
+    ) -> None:
+        try:
+            while not self._stop_event.is_set():
+                data = stream.read(frames_per_buf, exception_on_overflow=False)
+                if not data:
+                    break
+                even = len(data) - (len(data) % (2 * channels))
+                if even <= 0:
+                    continue
+                samples = np.frombuffer(data[:even], dtype=np.int16).astype(np.float32) / 32768.0
+                if channels > 1:
+                    samples = samples.reshape(-1, channels).mean(axis=1)
+                if dev_rate != self.sample_rate and samples.size > 1:
+                    target_len = max(1, int(round(samples.size * float(self.sample_rate) / float(dev_rate))))
+                    x_old = np.linspace(0.0, 1.0, num=samples.size, endpoint=False)
+                    x_new = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
+                    samples = np.interp(x_new, x_old, samples).astype(np.float32)
+                with self._lock:
+                    self._buf.append(samples)
+        except Exception as exc:
+            logger.debug("Windows WASAPI loopback reader stopped: %s", exc)
 
     def _proc_reader_loop(self, proc: subprocess.Popen[bytes]) -> None:
         assert proc.stdout is not None
@@ -354,6 +445,21 @@ class _SystemAudioCapture:
                     proc.kill()
                 except Exception:
                     pass
+        pa_stream = self._pa_stream
+        self._pa_stream = None
+        if pa_stream is not None:
+            try:
+                pa_stream.stop_stream()
+                pa_stream.close()
+            except Exception:
+                pass
+        pa = self._pa
+        self._pa = None
+        if pa is not None:
+            try:
+                pa.terminate()
+            except Exception:
+                pass
         stream = self._sd_stream
         self._sd_stream = None
         if stream is not None:

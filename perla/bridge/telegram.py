@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import urllib.error
@@ -640,6 +641,48 @@ class TelegramBridge:
             t.join(timeout=timeout)
 
 
+def _build_lazy_stt_transcriber(config: PerlaConfig) -> Callable[[np.ndarray], str]:
+    """Build a thread-safe lazy local STT callable for standalone `perla-bridge` voice notes."""
+    init_lock = threading.Lock()
+    state: dict[str, Any] = {"engine": None}
+
+    def _transcribe(audio_f32: np.ndarray) -> str:
+        with init_lock:
+            engine = state["engine"]
+            if engine is None:
+                idle_sec = max(float(config.stt.idle_unload_seconds or 0.0), 120.0)
+                if sys.platform == "win32":
+                    from perla.stt.faster_whisper_engine import FasterWhisperEngine
+
+                    engine = FasterWhisperEngine(
+                        model=config.stt.model,
+                        wake_model=None,
+                        batch_size=config.stt.batch_size,
+                        language=config.stt.language,
+                        task=config.stt.task,
+                        romanize_devanagari=config.stt.romanize_devanagari,
+                        initial_prompt=config.stt.initial_prompt,
+                        idle_unload_seconds=idle_sec,
+                    )
+                else:
+                    from perla.stt.whisper_mlx import WhisperMLXEngine
+
+                    engine = WhisperMLXEngine(
+                        model=config.stt.model,
+                        wake_model=None,
+                        batch_size=config.stt.batch_size,
+                        language=config.stt.language,
+                        task=config.stt.task,
+                        romanize_devanagari=config.stt.romanize_devanagari,
+                        initial_prompt=config.stt.initial_prompt,
+                        idle_unload_seconds=idle_sec,
+                    )
+                state["engine"] = engine
+        return engine.transcribe(audio_f32, sample_rate=16000, fast_wake=False)
+
+    return _transcribe
+
+
 def build_bridge_from_config(
     config: PerlaConfig,
     *,
@@ -658,12 +701,13 @@ def build_bridge_from_config(
         default_city=config.weather.default_city,
     )
     tg_cfg = config.bridge.telegram
+    eff_transcriber = transcriber if transcriber is not None else _build_lazy_stt_transcriber(config)
     return TelegramBridge(
         secrets_path=config.brain.secrets_file,
         memory=mem,
         notes_timers=nt,
         brain=br,
-        transcriber=transcriber,
+        transcriber=eff_transcriber,
         voice_replies=tg_cfg.voice_replies,
         edge_voice=config.tts.edge_voice,
         edge_rate=config.tts.edge_rate,
