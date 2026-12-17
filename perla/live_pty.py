@@ -42,7 +42,7 @@ else:
 
 import numpy as np
 
-from perla.actions import InstantCommandEngine, SafetyGate
+from perla.actions import InstantCommandEngine, RoutineManager, SafetyGate
 from perla.audio.barge_in import AdaptiveBargeInDetector, BargeInSettings
 from perla.audio.capture import AudioCapture
 from perla.audio.cues import AudioCues
@@ -401,10 +401,14 @@ class PerlaLivePTY:
         self._last_stream_final: Optional[str] = None
         self._last_stream_finalize_ms: Optional[float] = None
 
-        self.commands = InstantCommandEngine(SafetyGate(dry_run=False))
+        self.commands = InstantCommandEngine(
+            SafetyGate(dry_run=False),
+            default_city=config.weather.default_city,
+        )
         self.modes = VoiceModeManager(initial_mode="normal")
         self.notes_timers = NotesAndTimersManager(on_timer_fired=self._on_timer_fired)
         self.memory = PersonalMemoryManager()
+        self.routines = RoutineManager()
         self.profiler = LatencyProfiler()
 
         self._master_fd: Optional[int] = None
@@ -550,6 +554,7 @@ class PerlaLivePTY:
 
         with self._config_lock:
             self.config = new_cfg
+        self.commands.default_city = new_cfg.weather.default_city
 
         self._config_mtime_ns = self._stat_config_mtime()
         logger.info("Hot-reloaded config from %s", self.config_path)
@@ -800,8 +805,14 @@ class PerlaLivePTY:
                     if cmd_res.message and not self._muted_event.is_set():
                         self._speak_queue.put(cmd_res.message)
                 else:
-                    self._hud("action", "Perla · Done", cmd_res.action_desc or cmd_res.message)
-                    if self.config.conversation.continuous_mode and self.modes.allow_follow_up:
+                    self._hud(
+                        "action",
+                        "Perla · Done",
+                        cmd_res.message if cmd_res.speak else (cmd_res.action_desc or cmd_res.message),
+                    )
+                    if cmd_res.speak and cmd_res.message and not self._muted_event.is_set():
+                        self._speak_queue.put(cmd_res.message)
+                    elif self.config.conversation.continuous_mode and self.modes.allow_follow_up:
                         self._follow_up_event.set()
                 return
 
@@ -1067,6 +1078,19 @@ class PerlaLivePTY:
                 if mem_res.speak and mem_res.message and not self._muted_event.is_set():
                     self._speak_queue.put(mem_res.message)
                 return True
+
+        routine_res = self.routines.handle(
+            text,
+            set_mode=self.set_voice_mode,
+            run_command=self.commands.handle,
+            set_timer=self.notes_timers.set_timer,
+            get_pending_todos=self.notes_timers.pending_todo_count,
+        )
+        if routine_res.matched:
+            self._hud("action", routine_res.title or "Perla · Routine", routine_res.message)
+            if routine_res.speak and routine_res.message and not self._muted_event.is_set():
+                self._speak_queue.put(routine_res.message)
+            return True
 
         lower = text.lower().strip(" .,!?")
         if match_sleep_command(text):
@@ -1632,6 +1656,10 @@ class PerlaLivePTY:
             if self._stop_event.is_set():
                 return
 
+            restored_timers = self.notes_timers.restore_pending()
+            if restored_timers > 0:
+                logger.info("Restored %d pending alarm(s)/timer(s) from disk", restored_timers)
+
             self.capture.start()
 
             threads = [
@@ -1747,7 +1775,7 @@ class PerlaLivePTY:
             self._win_pty = None
             raw_exit = getattr(proc, "exitstatus", None)
             exit_code = int(raw_exit) if isinstance(raw_exit, int) else 0
-            self.notes_timers.cancel_all()
+            self.notes_timers.shutdown()
             self.capture.stop()
             self.playback.stop()
             self.hud.stop()
@@ -1850,7 +1878,7 @@ class PerlaLivePTY:
                 exit_code = os.waitstatus_to_exitcode(status)
             except ChildProcessError:
                 pass
-            self.notes_timers.cancel_all()
+            self.notes_timers.shutdown()
             self.capture.stop()
             self.playback.stop()
             self.hud.stop()

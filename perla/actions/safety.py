@@ -37,6 +37,7 @@ _RISKY_PATTERNS = (
     r"\bsudo\b",
     r"\bshutdown\b",
     r"\breboot\b",
+    r"\block[_\s]+screen\b",
     r"\bformat\s+disk\b",
     r"\bdrop\s+table\b",
 )

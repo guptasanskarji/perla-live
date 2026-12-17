@@ -147,6 +147,11 @@ class MemoryConfig:
 
 
 @dataclass
+class WeatherConfig:
+    default_city: str = "New Delhi"
+
+
+@dataclass
 class PerlaConfig:
     wake: WakeConfig = field(default_factory=WakeConfig)
     stt: STTConfig = field(default_factory=STTConfig)
@@ -158,6 +163,7 @@ class PerlaConfig:
     cues: CuesConfig = field(default_factory=CuesConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
+    weather: WeatherConfig = field(default_factory=WeatherConfig)
 
 
 def _build_section(cls: type[T], raw: Any) -> T:
@@ -212,5 +218,6 @@ def load_config(path: Optional[str | Path] = None) -> PerlaConfig:
         cues=_build_section(CuesConfig, raw_data.get("cues")),
         logging=_build_section(LoggingConfig, raw_data.get("logging")),
         memory=_build_section(MemoryConfig, raw_data.get("memory")),
+        weather=_build_section(WeatherConfig, raw_data.get("weather")),
     )
     return _apply_env_overrides(cfg)

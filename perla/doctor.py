@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from perla.actions.commands import has_accessibility_permission
+from perla.actions.routines import RoutineManager
 from perla.audio.capture import AudioCapture
 from perla.audio.vad import find_silero_vad_model
 from perla.config import PerlaConfig, load_config
@@ -22,6 +23,7 @@ from perla.stt.faster_whisper_engine import (
     select_device_and_compute_type,
 )
 from perla.utils.latency import LatencyProfiler
+from perla.utils.notes_timers import NotesAndTimersManager
 from perla.utils.screen import capture_screen
 
 
@@ -39,6 +41,24 @@ def _check_personal_memory(cfg: PerlaConfig) -> dict[str, Any]:
         "name": "Personal Memory",
         "ok": True,
         "detail": f"Ready (~/.perla/memory, {fact_count} facts)",
+        "fix": "",
+    }
+
+
+def _check_tasks_and_routines(cfg: PerlaConfig) -> dict[str, Any]:
+    nt = NotesAndTimersManager()
+    pending_todos = nt.pending_todo_count()
+    future_alarms = nt.saved_future_timer_count()
+    rm = RoutineManager()
+    routines = rm.list_routines()
+    custom_cnt = sum(1 for r in routines if r.custom)
+    return {
+        "name": "Tasks, Alarms & Routines",
+        "ok": True,
+        "detail": (
+            f"Ready ({pending_todos} pending todo(s), {future_alarms} saved alarm(s), "
+            f"{len(routines)} routines [{custom_cnt} custom], weather={cfg.weather.default_city})"
+        ),
         "fix": "",
     }
 
@@ -224,6 +244,7 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
 
         # 10. Personal Memory
         checks.append(_check_personal_memory(cfg))
+        checks.append(_check_tasks_and_routines(cfg))
 
         profiler = LatencyProfiler()
         latency = profiler.summarize(limit=20)
@@ -422,8 +443,9 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
         }
     )
 
-    # 9. Personal Memory
+    # 9. Personal Memory & Everyday Tasks/Routines
     checks.append(_check_personal_memory(cfg))
+    checks.append(_check_tasks_and_routines(cfg))
 
     profiler = LatencyProfiler()
     latency = profiler.summarize(limit=20)
