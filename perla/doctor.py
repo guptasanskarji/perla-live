@@ -16,6 +16,7 @@ from perla.audio.capture import AudioCapture
 from perla.audio.vad import find_silero_vad_model
 from perla.config import PerlaConfig, load_config
 from perla.live_pty import is_using_builtin_speakers
+from perla.mcp import DEFAULT_MCP_CONFIG_PATH, load_mcp_server_configs, setup_mcp_config
 from perla.memory import PersonalMemoryManager
 from perla.stt.apple_speech import AppleSpeechSTTEngine
 from perla.stt.faster_whisper_engine import (
@@ -61,6 +62,27 @@ def _check_tasks_and_routines(cfg: PerlaConfig) -> dict[str, Any]:
             f"Ready ({pending_todos} pending todo(s), {future_alarms} saved alarm(s), "
             f"{len(routines)} routines [{custom_cnt} custom], weather={cfg.weather.default_city})"
         ),
+        "fix": "",
+    }
+
+
+def _check_mcp_servers() -> dict[str, Any]:
+    servers = load_mcp_server_configs(DEFAULT_MCP_CONFIG_PATH)
+    enabled = [s for s in servers.values() if not s.disabled]
+    if not servers:
+        detail = (
+            f"Optional (0 configured at {DEFAULT_MCP_CONFIG_PATH}; "
+            "run `perla-doctor --setup-mcp` to add templates)"
+        )
+    else:
+        detail = (
+            f"Ready ({len(enabled)}/{len(servers)} enabled in {DEFAULT_MCP_CONFIG_PATH}, "
+            "write-lock active)"
+        )
+    return {
+        "name": "MCP Tool Servers",
+        "ok": True,
+        "detail": detail,
         "fix": "",
     }
 
@@ -273,9 +295,10 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
             }
         )
 
-        # 10. Personal Memory, Tasks/Routines & Logging Auto-Cleanup
+        # 10. Personal Memory, Tasks/Routines, MCP & Logging Auto-Cleanup
         checks.append(_check_personal_memory(cfg))
         checks.append(_check_tasks_and_routines(cfg))
+        checks.append(_check_mcp_servers())
         checks.append(_check_logging_and_cleanup(cfg))
 
         profiler = LatencyProfiler()
@@ -475,9 +498,10 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
         }
     )
 
-    # 9. Personal Memory, Everyday Tasks/Routines & Logging Auto-Cleanup
+    # 9. Personal Memory, Everyday Tasks/Routines, MCP & Logging Auto-Cleanup
     checks.append(_check_personal_memory(cfg))
     checks.append(_check_tasks_and_routines(cfg))
+    checks.append(_check_mcp_servers())
     checks.append(_check_logging_and_cleanup(cfg))
 
     profiler = LatencyProfiler()
@@ -515,9 +539,25 @@ def main() -> None:
         action="store_true",
         help="Remove opt-in login autostart launcher",
     )
+    parser.add_argument(
+        "--setup-mcp",
+        nargs="*",
+        metavar="PRESET",
+        default=None,
+        help="Add opt-in starter MCP server templates to ~/.perla/mcp_servers.json (preserves existing servers)",
+    )
+    parser.add_argument(
+        "--mcp-config",
+        default=str(DEFAULT_MCP_CONFIG_PATH),
+        help="Custom path to mcp_servers.json (used with --setup-mcp)",
+    )
     args = parser.parse_args()
 
     cfg_path = Path(args.config)
+    if args.setup_mcp is not None:
+        ok, target, msg = setup_mcp_config(args.setup_mcp, config_path=Path(args.mcp_config))
+        print(msg)
+        sys.exit(0 if ok else 1)
     if args.install_autostart:
         ok, target, msg = install_autostart(config_path=cfg_path)
         print(msg)

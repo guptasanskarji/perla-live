@@ -7,6 +7,7 @@ import logging
 from typing import Any, Optional
 
 from perla.actions.commands import fetch_weather, search_local_files
+from perla.mcp.client import DEFAULT_MCP_CONFIG_PATH, MCPManager
 from perla.memory.store import PersonalMemoryManager
 from perla.utils.context import (
     extract_youtube_video_id,
@@ -39,14 +40,25 @@ class BrainToolRegistry:
         memory: Optional[PersonalMemoryManager] = None,
         notes_timers: Optional[NotesAndTimersManager] = None,
         default_city: str = "New Delhi",
+        mcp_manager: Optional[MCPManager] = None,
     ) -> None:
         self.memory = memory or PersonalMemoryManager()
         self.notes_timers = notes_timers or NotesAndTimersManager()
         self.default_city = default_city
+        if mcp_manager is not None:
+            self.mcp_manager: Optional[MCPManager] = mcp_manager
+        elif DEFAULT_MCP_CONFIG_PATH.is_file():
+            self.mcp_manager = MCPManager(DEFAULT_MCP_CONFIG_PATH)
+        else:
+            self.mcp_manager = None
+
+    def close(self) -> None:
+        if self.mcp_manager is not None:
+            self.mcp_manager.close()
 
     def schemas(self) -> list[dict[str, Any]]:
-        """Return OpenAI-compatible function tool definitions."""
-        return [
+        """Return OpenAI-compatible function tool definitions (local + discovered MCP tools)."""
+        builtin = [
             {
                 "type": "function",
                 "function": {
@@ -184,6 +196,26 @@ class BrainToolRegistry:
             {
                 "type": "function",
                 "function": {
+                    "name": "list_google_calendar_events",
+                    "description": (
+                        "Fetch upcoming events from the user's synced Google Calendar iCal feed "
+                        "(configured via GOOGLE_CALENDAR_ICS_URL in ~/.perla/secrets.env)."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "hours_ahead": {
+                                "type": "number",
+                                "description": "How many hours ahead to look (default 24).",
+                                "default": 24,
+                            }
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
                     "name": "inspect_active_screen",
                     "description": (
                         "Capture and visually inspect the active screen window using multimodal vision. "
@@ -201,6 +233,12 @@ class BrainToolRegistry:
                 },
             },
         ]
+        if self.mcp_manager is not None:
+            try:
+                builtin.extend(self.mcp_manager.get_openai_tool_schemas())
+            except Exception as exc:
+                logger.warning("Failed loading MCP tool schemas: %s", exc)
+        return builtin
 
     @staticmethod
     def _parse_args(arguments: Any) -> dict[str, Any]:
@@ -332,6 +370,21 @@ class BrainToolRegistry:
                 return doc.error
             return f"Document {doc.file_name} ({doc.kind}):\n{doc.text}"
 
+        if name == "list_google_calendar_events":
+            from perla.actions.calendar_sync import (
+                fetch_upcoming_google_calendar_events,
+                format_calendar_events_speech,
+            )
+
+            try:
+                hours = max(1.0, min(168.0, float(args.get("hours_ahead") or 24.0)))
+            except (TypeError, ValueError):
+                hours = 24.0
+            ok, events, err = fetch_upcoming_google_calendar_events(hours_ahead=hours)
+            if not ok:
+                return err
+            return format_calendar_events_speech(events)
+
         if name == "inspect_active_screen":
             from perla.vision.capture import capture_vision_image
             from perla.vision.privacy import check_active_screen_privacy
@@ -347,5 +400,8 @@ class BrainToolRegistry:
             vclient = VisionClient()
             vres = vclient.analyze_image(img_bytes, question, mime_type=mime_type)
             return vres.text or vres.error or "No visual response returned."
+
+        if name.startswith("mcp__") and self.mcp_manager is not None:
+            return self.mcp_manager.call_openai_tool(name, args)
 
         return f"Unknown tool: {name}"

@@ -46,10 +46,12 @@ _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bnvapi-[A-Za-z0-9_-]{8,}\b"), "nvapi-[REDACTED]"),
     (re.compile(r"\bAIza[A-Za-z0-9_-]{8,}\b"), "AIza[REDACTED]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"), "sk-[REDACTED]"),
+    (re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b"), "[REDACTED_BOT_TOKEN]"),
+    (re.compile(r"(private-)[A-Za-z0-9_-]{8,}", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE), r"\1 [REDACTED]"),
     (
         re.compile(
-            r"\b(api[_-]?key|password|passwd|secret[_-]?key|access[_-]?token)\s*([:=])\s*['\"]?[^\s'\",;}{]+['\"]?",
+            r"\b(api[_-]?key|password|passwd|secret[_-]?key|access[_-]?token|telegram[_-]?bot[_-]?token|google[_-]?calendar[_-]?ics[_-]?url)\s*([:=])\s*['\"]?[^\s'\",;}{]+['\"]?",
             re.IGNORECASE,
         ),
         r"\1\2[REDACTED]",
@@ -81,7 +83,7 @@ def _redact_value(value: Any) -> Any:
         redacted: dict[str, Any] = {}
         for k, v in value.items():
             key_low = str(k).lower()
-            if any(tok in key_low for tok in ("api_key", "apikey", "password", "passwd", "secret", "authorization")):
+            if any(tok in key_low for tok in ("api_key", "apikey", "password", "passwd", "secret", "authorization", "bot_token", "ics_url")):
                 redacted[str(k)] = "[REDACTED]"
             else:
                 redacted[str(k)] = _redact_value(v)

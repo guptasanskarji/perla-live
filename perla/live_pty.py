@@ -46,6 +46,9 @@ from perla.actions import (
     InstantCommandEngine,
     RoutineManager,
     SafetyGate,
+    fetch_upcoming_google_calendar_events,
+    format_calendar_events_speech,
+    is_calendar_query,
     is_diagnostics_request,
     run_voice_diagnostics,
 )
@@ -1145,7 +1148,7 @@ class PerlaLivePTY:
                 return
             outgoing = text
             if self.config.memory.enabled and self.config.memory.auto_inject:
-                mem_ctx = self.memory.relevant_context(
+                mem_ctx = self.memory.format_memory_context(
                     text,
                     max_items=self.config.memory.max_context_items,
                     max_chars=self.config.memory.max_context_chars,
@@ -1648,6 +1651,14 @@ class PerlaLivePTY:
         """Handle instant local sleep/volume/mode commands without cluttering agy."""
         if is_diagnostics_request(text):
             self._handle_diagnostics_request()
+            return True
+
+        if is_calendar_query(text):
+            ok, events, err = fetch_upcoming_google_calendar_events(hours_ahead=24.0)
+            msg = format_calendar_events_speech(events) if ok else err
+            self._hud("action", "Perla · Google Calendar", msg)
+            if msg and not self._muted_event.is_set():
+                self._speak_queue.put(msg)
             return True
 
         target_mode, is_mode_query = parse_mode_command(text)
@@ -2385,6 +2396,11 @@ class PerlaLivePTY:
         self._stop_event.set()
         self._brain_cancel_event.set()
         self._cancel_backchannel()
+        if self.brain is not None and hasattr(self.brain, "close"):
+            try:
+                self.brain.close()
+            except Exception:
+                pass
         self.notes_timers.shutdown()
         self.capture.stop()
         self.playback.stop()

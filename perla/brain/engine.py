@@ -23,6 +23,7 @@ from perla.brain.streaming_client import (
 )
 from perla.brain.tools import BrainToolRegistry
 from perla.config import BrainConfig
+from perla.mcp.client import MCPManager
 from perla.memory.store import PersonalMemoryManager
 from perla.utils.logging_manager import log_event, redact_secrets
 from perla.utils.notes_timers import NotesAndTimersManager
@@ -75,6 +76,7 @@ class StandaloneBrain:
         max_memory_chars: int = 320,
         environ: Optional[dict[str, str]] = None,
         ollama_probe: Optional[Callable[[str], bool]] = None,
+        mcp_manager: Optional[MCPManager] = None,
     ) -> None:
         self.config = config or BrainConfig()
         self.memory = memory or PersonalMemoryManager()
@@ -84,6 +86,7 @@ class StandaloneBrain:
             memory=self.memory,
             notes_timers=self.notes_timers,
             default_city=default_city,
+            mcp_manager=mcp_manager,
         )
         self.session = session or BrainSession(
             sessions_dir=self.config.sessions_dir,
@@ -94,6 +97,10 @@ class StandaloneBrain:
         self.max_memory_chars = max_memory_chars
         self._environ = environ
         self._ollama_probe = ollama_probe
+
+    def close(self) -> None:
+        """Release any managed MCP server subprocesses cleanly."""
+        self.tools.close()
 
     def get_provider_chain(self, provider_override: Optional[str] = None) -> list[ResolvedProvider]:
         return resolve_provider_chain(

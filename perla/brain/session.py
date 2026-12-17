@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from perla.memory.store import PersonalMemoryManager
+from perla.memory.store import PersonalMemoryManager, parse_user_profile_markdown
 from perla.utils.modes import detect_app_persona
 
 DEFAULT_SESSIONS_DIR = Path.home() / ".perla" / "sessions"
@@ -30,33 +30,19 @@ _BASE_PERSONA_PROMPT = (
 
 def read_user_profile_summary(
     memory: Optional[PersonalMemoryManager] = None,
-    max_chars: int = 500,
+    max_chars: int = 200,
 ) -> str:
     """Read non-empty customized lines from ~/.perla/memory/USER.md for system prompt context."""
-    user_path = memory.user_path if memory is not None else (Path.home() / ".perla" / "memory" / "USER.md")
+    if memory is not None:
+        return memory.get_user_profile_summary(max_chars=max_chars)
+    user_path = Path.home() / ".perla" / "memory" / "USER.md"
     if not user_path.is_file():
         return ""
     try:
         raw = user_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
-
-    kept: list[str] = []
-    for line in raw.splitlines():
-        s = line.strip()
-        if not s or s.startswith("#") or s.startswith("<!--"):
-            continue
-        # Skip unfilled template placeholders like "- **Name**:"
-        if s.endswith(":**") or s.endswith(":"):
-            continue
-        kept.append(s)
-
-    if not kept:
-        return ""
-    joined = " | ".join(kept)
-    if len(joined) > max_chars:
-        joined = joined[: max_chars - 3].rstrip() + "..."
-    return joined
+    return parse_user_profile_markdown(raw, max_chars=max_chars)
 
 
 def build_system_prompt(

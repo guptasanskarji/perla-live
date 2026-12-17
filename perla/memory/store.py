@@ -17,7 +17,13 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
+
+from perla.memory.semantic import (
+    SemanticMemoryIndex,
+    compute_bilingual_sparse_vector,
+    reciprocal_rank_fusion,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +48,7 @@ _SENSITIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\baccess[\s_-]*token\b", re.IGNORECASE),
     re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
     re.compile(r"\bghp_", re.IGNORECASE),
+    re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b"),
     re.compile(r"\b(?:credit|debit)[\s_-]*card\b", re.IGNORECASE),
     re.compile(r"\bcvv\b", re.IGNORECASE),
     re.compile(r"\bpin\s+is\b", re.IGNORECASE),
@@ -180,6 +187,62 @@ _QUESTION_STARTER_RE = re.compile(
 )
 
 
+_USER_KEY_VALUE_RE = re.compile(r"^[-*•]?\s*(?:\*\*)?([^:*]+?)(?:\*\*)?\s*:\s*(.*)$")
+_PLACEHOLDER_VALUES: frozenset[str] = frozenset(
+    {"", "-", "n/a", "na", "none", "tbd", "todo", "<none>", "<name>", "<your name>"}
+)
+_DEFAULT_PROFILE_TEMPLATE_LINES: frozenset[str] = frozenset(
+    {
+        "- **preferred language**: hinglish / english",
+        "preferred language: hinglish / english",
+    }
+)
+_DISTILL_FACT_CUE_RE = re.compile(
+    r"\b(?:i prefer|i like|i dislike|i hate|i avoid|i use|i work|my name is|my stack|my project|"
+    r"always|never|don't like|dont like|pasand|nahi pasand|mera|meri|mere|mujhe|subah|shaam|yaad)\b",
+    re.IGNORECASE,
+)
+
+
+def parse_user_profile_markdown(raw: str, max_chars: int = 200) -> str:
+    """Parse customized fields from USER.md, ignoring unfilled template placeholders."""
+    if not raw or max_chars <= 0:
+        return ""
+    if raw.strip() == _USER_PROFILE_TEMPLATE.strip():
+        return ""
+
+    kept: list[str] = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or s.startswith("<!--"):
+            continue
+        if s.lower() in _DEFAULT_PROFILE_TEMPLATE_LINES:
+            continue
+        m = _USER_KEY_VALUE_RE.match(s)
+        if m:
+            key = m.group(1).strip(" *-_")
+            val = m.group(2).strip(" *")
+            if not key or val.lower() in _PLACEHOLDER_VALUES:
+                continue
+            if contains_sensitive_secret(val):
+                continue
+            kept.append(f"{key}: {val}")
+        else:
+            clean = s.lstrip("-*• ").strip()
+            if not clean or clean.endswith(":") or clean.endswith(":**"):
+                continue
+            if contains_sensitive_secret(clean):
+                continue
+            kept.append(clean)
+
+    if not kept:
+        return ""
+    joined = " | ".join(kept)
+    if len(joined) > max_chars:
+        joined = joined[: max(1, max_chars - 3)].rstrip(" |,;-:") + "..."
+    return joined
+
+
 def contains_sensitive_secret(text: str) -> bool:
     """Return True if text appears to contain a password, OTP, API key, card, CVV, or PIN."""
     if not text:
@@ -234,6 +297,7 @@ class PersonalMemoryManager:
         self.db_path = self.memory_dir / "memory.db"
         self._lock = threading.RLock()
         self._fts5_available: Optional[bool] = None
+        self._semantic = SemanticMemoryIndex()
 
     # ------------------------------------------------------------------
     # SQLite & Markdown storage helpers
@@ -267,6 +331,7 @@ class PersonalMemoryManager:
                 self._fts5_available = True
             except sqlite3.OperationalError:
                 self._fts5_available = False
+        self._semantic.ensure_schema(conn)
         conn.commit()
 
     def _ensure_store(self) -> None:
@@ -354,70 +419,121 @@ class PersonalMemoryManager:
                 logger.debug("Memory list_facts failed: %s", exc)
                 return []
 
-    def search_facts(self, query: str, limit: int = 5) -> list[MemoryEntry]:
-        """Search stored facts via SQLite FTS5 (BM25 ranked) with automatic LIKE fallback."""
+    def get_user_profile_summary(self, max_chars: int = 200) -> str:
+        """Read customized fields from USER.md, ignoring default unfilled template lines."""
+        if not self.user_path.is_file():
+            return ""
+        try:
+            raw = self.user_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+        return parse_user_profile_markdown(raw, max_chars=max_chars)
+
+    def _lexical_search_ids(
+        self,
+        conn: sqlite3.Connection,
+        query: str,
+        limit: int,
+    ) -> list[int]:
         keywords = _extract_keywords(query)
         clean_raw = re.sub(r"\s+", " ", (query or "")).strip().lower()
         if not keywords and not clean_raw:
             return []
+
+        if keywords and self._has_fts5_table(conn):
+            fts_query = " OR ".join(f'"{tok}"' for tok in keywords)
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT m.id
+                    FROM memories_fts f
+                    JOIN memories m ON m.id = f.rowid
+                    WHERE memories_fts MATCH ?
+                    ORDER BY bm25(memories_fts) ASC, m.id DESC
+                    LIMIT ?
+                    """,
+                    (fts_query, max(1, int(limit))),
+                ).fetchall()
+                if rows:
+                    return [int(r["id"]) for r in rows]
+            except sqlite3.OperationalError:
+                self._fts5_available = False
+
+        # LIKE fallback (when FTS5 unavailable or substring-only topic match)
+        search_terms = keywords or ([clean_raw] if len(clean_raw) >= 2 else [])
+        if not search_terms:
+            return []
+        clauses = " OR ".join("LOWER(fact) LIKE ?" for _ in search_terms)
+        params = [f"%{term}%" for term in search_terms]
+        rows = conn.execute(
+            f"SELECT id, fact FROM memories WHERE {clauses} ORDER BY id DESC",
+            params,
+        ).fetchall()
+        if not rows:
+            return []
+
+        scored: list[tuple[int, int]] = []
+        for r in rows:
+            fact_low = str(r["fact"]).lower()
+            hits = sum(1 for term in search_terms if term in fact_low)
+            scored.append((hits, int(r["id"])))
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[1] for item in scored[: max(1, int(limit))]]
+
+    def search_facts(
+        self,
+        query: str,
+        limit: int = 5,
+        *,
+        semantic: bool = True,
+    ) -> list[MemoryEntry]:
+        """Hybrid search combining SQLite FTS5 BM25 + semantic cosine via Reciprocal Rank Fusion."""
+        keywords = _extract_keywords(query)
+        clean_raw = re.sub(r"\s+", " ", (query or "")).strip().lower()
+        if not keywords and not clean_raw:
+            return []
+
+        eff_limit = max(1, int(limit))
+        fetch_k = max(eff_limit * 3, 12)
 
         with self._lock:
             if not self.db_path.is_file():
                 return []
             try:
                 with closing(self._connect()) as conn:
-                    if keywords and self._has_fts5_table(conn):
-                        fts_query = " OR ".join(f'"{tok}"' for tok in keywords)
-                        try:
-                            rows = conn.execute(
-                                """
-                                SELECT m.id, m.created_at, m.fact
-                                FROM memories_fts f
-                                JOIN memories m ON m.id = f.rowid
-                                WHERE memories_fts MATCH ?
-                                ORDER BY bm25(memories_fts) ASC, m.id DESC
-                                LIMIT ?
-                                """,
-                                (fts_query, max(1, int(limit))),
-                            ).fetchall()
-                            if rows:
-                                return [
-                                    MemoryEntry(
-                                        id=int(r["id"]),
-                                        created_at=str(r["created_at"]),
-                                        fact=str(r["fact"]),
-                                    )
-                                    for r in rows
-                                ]
-                        except sqlite3.OperationalError:
-                            self._fts5_available = False
+                    fts_ids = self._lexical_search_ids(conn, query, limit=fetch_k)
+                    vec_ids: list[int] = []
+                    if semantic:
+                        sem_hits = self._semantic.search_semantic(
+                            conn,
+                            query,
+                            limit=fetch_k,
+                        )
+                        vec_ids = [mid for mid, _score in sem_hits]
 
-                    # LIKE fallback (when FTS5 unavailable or substring-only topic match)
-                    search_terms = keywords or ([clean_raw] if len(clean_raw) >= 2 else [])
-                    if not search_terms:
+                    if semantic and (fts_ids or vec_ids):
+                        fused = reciprocal_rank_fusion(fts_ids, vec_ids, k=60, limit=eff_limit)
+                        ordered_ids = [mid for mid, _score in fused]
+                    else:
+                        ordered_ids = fts_ids[:eff_limit]
+
+                    if not ordered_ids:
                         return []
-                    clauses = " OR ".join("LOWER(fact) LIKE ?" for _ in search_terms)
-                    params = [f"%{term}%" for term in search_terms]
+
+                    placeholders = ",".join("?" for _ in ordered_ids)
                     rows = conn.execute(
-                        f"SELECT id, created_at, fact FROM memories WHERE {clauses} ORDER BY id DESC",
-                        params,
+                        f"SELECT id, created_at, fact FROM memories WHERE id IN ({placeholders})",
+                        ordered_ids,
                     ).fetchall()
-                    if not rows:
-                        return []
-
-                    scored: list[tuple[int, int, MemoryEntry]] = []
-                    for r in rows:
-                        fact_str = str(r["fact"])
-                        fact_low = fact_str.lower()
-                        hits = sum(1 for term in search_terms if term in fact_low)
-                        entry = MemoryEntry(
+                    by_id = {
+                        int(r["id"]): MemoryEntry(
                             id=int(r["id"]),
                             created_at=str(r["created_at"]),
-                            fact=fact_str,
+                            fact=str(r["fact"]),
                         )
-                        scored.append((hits, entry.id, entry))
-                    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-                    return [item[2] for item in scored[: max(1, int(limit))]]
+                        for r in rows
+                    }
+                    return [by_id[mid] for mid in ordered_ids if mid in by_id]
             except sqlite3.Error as exc:
                 logger.debug("Memory search_facts failed: %s", exc)
                 return []
@@ -435,10 +551,10 @@ class PersonalMemoryManager:
         if max_items <= 0 or max_chars <= 0:
             return ""
         keywords = _extract_keywords(query)
-        if not keywords:
+        if not keywords and not compute_bilingual_sparse_vector(query):
             return ""
 
-        matches = self.search_facts(" ".join(keywords), limit=max_items)
+        matches = self.search_facts(query, limit=max_items, semantic=True)
         if not matches:
             return ""
 
@@ -470,6 +586,94 @@ class PersonalMemoryManager:
         if not chosen:
             return ""
         return f"{prefix}{'; '.join(chosen)}{suffix}"
+
+    def format_memory_context(
+        self,
+        query: str,
+        max_items: int = 3,
+        max_chars: int = 320,
+        *,
+        user_profile_max_chars: int = 200,
+    ) -> str:
+        """Combine customized USER.md profile summary + relevant personal memory facts."""
+        parts: list[str] = []
+        profile = self.get_user_profile_summary(max_chars=user_profile_max_chars)
+        if profile:
+            parts.append(f"[Perla User: {profile}]")
+        mem_ctx = self.relevant_context(query, max_items=max_items, max_chars=max_chars)
+        if mem_ctx:
+            parts.append(mem_ctx)
+        return " ".join(parts)
+
+    def distill_daily_summary(
+        self,
+        turns: list[Any],
+        *,
+        save_to_daily: bool = True,
+        save_facts: bool = False,
+        max_bullets: int = 6,
+    ) -> dict[str, Any]:
+        """Opt-in daily session distillation strictly guarded by ``contains_sensitive_secret()``."""
+        bullets: list[str] = []
+        candidate_facts: list[str] = []
+        seen_keys: set[str] = set()
+        skipped_secrets = 0
+
+        for item in turns or []:
+            if isinstance(item, dict):
+                role = str(item.get("role") or "user").strip().lower()
+                text = str(item.get("content") or "").strip()
+                pairs = [(role, text)]
+            elif isinstance(item, (tuple, list)) and len(item) >= 2:
+                pairs = [("user", str(item[0] or "").strip()), ("assistant", str(item[1] or "").strip())]
+            else:
+                pairs = [("user", str(item or "").strip())]
+
+            for role, text in pairs:
+                clean = re.sub(r"\s+", " ", text).strip()
+                if not clean:
+                    continue
+                if contains_sensitive_secret(clean):
+                    skipped_secrets += 1
+                    continue
+                if role != "user":
+                    continue
+                key = _normalize_fact_key(clean)
+                if not key or key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                clipped = clean if len(clean) <= 180 else clean[:177].rstrip() + "..."
+                if len(bullets) < max(1, int(max_bullets)):
+                    bullets.append(clipped)
+                if _DISTILL_FACT_CUE_RE.search(clean) and len(clean) >= 12:
+                    candidate_facts.append(clipped)
+
+        summary = "; ".join(bullets)
+        daily_path_str = ""
+        if save_to_daily and bullets:
+            with self._lock:
+                self._ensure_store()
+                now = datetime.now()
+                self._append_daily_log("Distilled", summary, now=now)
+                daily_path_str = str(self.daily_dir / f"{now.strftime('%Y-%m-%d')}.md")
+
+        saved_facts: list[str] = []
+        if save_facts:
+            for fact in candidate_facts[:3]:
+                if contains_sensitive_secret(fact):
+                    skipped_secrets += 1
+                    continue
+                res = self.remember(fact)
+                if res.action == "remember":
+                    saved_facts.append(fact)
+
+        return {
+            "summary": summary,
+            "bullets": bullets,
+            "saved_facts": saved_facts,
+            "skipped_secrets": skipped_secrets,
+            "daily_path": daily_path_str,
+        }
 
     # ------------------------------------------------------------------
     # High-level Memory Operations
@@ -532,6 +736,8 @@ class PersonalMemoryManager:
                             )
                         except sqlite3.OperationalError:
                             self._fts5_available = False
+                    if row_id is not None:
+                        self._semantic.upsert_vector(conn, int(row_id), fact)
                     conn.commit()
                     self._rewrite_memory_markdown(conn)
                 self._append_daily_log("Remembered", fact, now=now)
@@ -620,6 +826,7 @@ class PersonalMemoryManager:
                             conn.execute("DELETE FROM memories_fts WHERE rowid = ?", (row_id,))
                         except sqlite3.OperationalError:
                             self._fts5_available = False
+                    self._semantic.delete_vectors(conn, [row_id])
                     conn.commit()
                     self._rewrite_memory_markdown(conn)
                 self._append_daily_log("Forgot", fact, now=now)
@@ -648,7 +855,7 @@ class PersonalMemoryManager:
                 message="Kya bhoolna hai? Jaise bolo: forget coffee, ya forget that.",
             )
 
-        matches = self.search_facts(clean_topic, limit=25)
+        matches = self.search_facts(clean_topic, limit=25, semantic=False)
         if not matches:
             return MemoryResult(
                 matched=True,
@@ -673,6 +880,7 @@ class PersonalMemoryManager:
                             )
                         except sqlite3.OperationalError:
                             self._fts5_available = False
+                    self._semantic.delete_vectors(conn, ids)
                     conn.commit()
                     self._rewrite_memory_markdown(conn)
                 for m in matches:
