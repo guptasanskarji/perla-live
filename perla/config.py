@@ -73,7 +73,7 @@ class TTSConfig:
 class ConversationConfig:
     mode: str = "vad"
     silence_threshold: float = 0.004
-    silence_duration: float = 1.8
+    silence_duration: float = 1.25
     initial_timeout: float = 8.0
     follow_up_timeout: float = 15.0
     max_listen_seconds: float = 35.0

@@ -67,7 +67,7 @@ conversation:
   # "vad" = hands-free Gemini-Live style (auto-stops when you pause speaking)
   mode: "vad"
   silence_threshold: 0.0025
-  silence_duration: 1.8
+  silence_duration: 1.25
   initial_timeout: 8.0
   # After Perla speaks, stays listening for follow-ups for 15s without repeating "Hey Perla"
   follow_up_timeout: 15.0

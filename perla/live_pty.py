@@ -1065,6 +1065,7 @@ class PerlaLivePTY:
                     if audio is None:
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
                         continue
+                    self._hud("processing", "Perla · Transcribing...", "Typing your prompt...")
                     stt_t0 = time.monotonic()
                     query = self.stt.transcribe(audio, sample_rate=sr)
                     stt_ms = (time.monotonic() - stt_t0) * 1000.0
@@ -1092,6 +1093,7 @@ class PerlaLivePTY:
                     if audio is None:
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
                         continue
+                    self._hud("processing", "Perla · Transcribing...", "Typing your prompt...")
                     stt_t0 = time.monotonic()
                     text = self.stt.transcribe(audio, sample_rate=sr)
                     stt_ms = (time.monotonic() - stt_t0) * 1000.0
@@ -1202,6 +1204,7 @@ class PerlaLivePTY:
                     if audio is None:
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
                         continue
+                    self._hud("processing", "Perla · Transcribing...", "Typing your prompt...")
                     stt_t0 = time.monotonic()
                     query = self.stt.transcribe(audio, sample_rate=sr)
                     query_stt_ms = (time.monotonic() - stt_t0) * 1000.0

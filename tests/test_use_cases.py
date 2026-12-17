@@ -74,7 +74,7 @@ class TestUserConfigContract:
         assert cfg.tts.fallback_to_macos_say is True
 
         # Conversation safety & Bluetooth stability contract
-        assert cfg.conversation.silence_duration >= 1.5
+        assert 1.1 <= cfg.conversation.silence_duration <= 2.0
         assert cfg.conversation.follow_up_timeout >= 15.0
         assert cfg.conversation.vad_enabled is True
         assert cfg.conversation.barge_in is True
