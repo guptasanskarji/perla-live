@@ -1,0 +1,254 @@
+"""`perla-doctor` — One-command readiness & latency diagnostic for Perla on macOS."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+from perla.actions.commands import has_accessibility_permission
+from perla.audio.capture import AudioCapture
+from perla.audio.vad import find_silero_vad_model
+from perla.config import load_config
+from perla.live_pty import is_using_builtin_speakers
+from perla.utils.latency import LatencyProfiler
+from perla.utils.screen import capture_screen
+
+
+def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
+    """Run all readiness checks and return structured diagnostic results."""
+    base_dir = config_path.parent if config_path.exists() else Path.cwd()
+    cfg = load_config(str(config_path))
+    checks: list[dict[str, Any]] = []
+
+    # 1. Microphone & resolved input device
+    mic_ok, mic_detail = AudioCapture.check_microphone()
+    cap = AudioCapture(
+        sample_rate=cfg.audio.sample_rate,
+        device=cfg.audio.device,
+        prefer_builtin_mic=cfg.audio.prefer_builtin_mic,
+    )
+    resolved_dev = cap._resolve_input_device()
+    checks.append(
+        {
+            "name": "Microphone",
+            "ok": mic_ok,
+            "detail": f"{mic_detail} (active_dev={resolved_dev}, prefer_builtin_mic={cfg.audio.prefer_builtin_mic})",
+            "fix": "System Settings > Privacy & Security > Microphone -> enable your terminal/VS Code"
+            if not mic_ok
+            else "",
+        }
+    )
+
+    # 2. Output speakers vs headphones (barge-in auto mode)
+    on_speakers = is_using_builtin_speakers()
+    barge_mode = (
+        "auto-paused on MacBook Speakers (zero self-echo)"
+        if (on_speakers and cfg.conversation.barge_in_headphones_only)
+        else "active"
+    )
+    checks.append(
+        {
+            "name": "Audio Output & Barge-in",
+            "ok": True,
+            "detail": f"{'MacBook Speakers' if on_speakers else 'Headphones/External'} | barge-in: {barge_mode}",
+            "fix": "",
+        }
+    )
+
+    # 3. macOS Screen Recording permission
+    if check_screen:
+        img, err = capture_screen(keep_last=5)
+        if img is not None:
+            try:
+                img.unlink()
+            except OSError:
+                pass
+            checks.append(
+                {
+                    "name": "Screen Recording Permission",
+                    "ok": True,
+                    "detail": "Granted (screencapture -x works silently)",
+                    "fix": "",
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "name": "Screen Recording Permission",
+                    "ok": False,
+                    "detail": err or "Not granted",
+                    "fix": "System Settings > Privacy & Security > Screen & System Audio Recording -> enable terminal/VS Code",
+                }
+            )
+
+    # 4. macOS Accessibility permission (for scroll, click, shortcut instant commands)
+    ax_ok = has_accessibility_permission()
+    checks.append(
+        {
+            "name": "Accessibility Permission",
+            "ok": ax_ok,
+            "detail": "Granted (scroll, click, shortcuts enabled)"
+            if ax_ok
+            else "Not granted (app launch works; scroll/click/shortcuts need Accessibility)",
+            "fix": "System Settings > Privacy & Security > Accessibility -> enable terminal/VS Code"
+            if not ax_ok
+            else "",
+        }
+    )
+
+    # 5. Silero ONNX VAD
+    vad_path = find_silero_vad_model(base_dir)
+    checks.append(
+        {
+            "name": "Silero ONNX VAD",
+            "ok": vad_path is not None,
+            "detail": f"Ready ({vad_path.name})" if vad_path else "silero_vad.onnx not found",
+            "fix": "Install openwakeword or place silero_vad.onnx in models/" if not vad_path else "",
+        }
+    )
+
+    # 6. TTS engine
+    tts_engine = cfg.tts.engine.lower()
+    if tts_engine == "edge":
+        ff_ok = bool(shutil.which("ffmpeg"))
+        checks.append(
+            {
+                "name": "TTS Engine",
+                "ok": ff_ok,
+                "detail": f"Edge Neural ({cfg.tts.edge_voice}, rate={cfg.tts.edge_rate})"
+                if ff_ok
+                else "ffmpeg missing for Edge TTS",
+                "fix": "brew install ffmpeg" if not ff_ok else "",
+            }
+        )
+    elif tts_engine == "qwen3":
+        try:
+            import mlx_audio  # noqa: F401
+
+            q_ok = True
+        except ImportError:
+            q_ok = False
+        checks.append(
+            {
+                "name": "TTS Engine",
+                "ok": q_ok,
+                "detail": f"Qwen3-TTS MLX ({cfg.tts.qwen3_model})"
+                if q_ok
+                else "mlx-audio not installed for Qwen3-TTS",
+                "fix": "" if q_ok else "uv pip install mlx-audio",
+            }
+        )
+    elif tts_engine == "kokoro":
+        m_ok = (base_dir / "models" / "kokoro-v1.0.onnx").is_file()
+        checks.append(
+            {
+                "name": "TTS Engine",
+                "ok": m_ok,
+                "detail": f"Kokoro Offline ({cfg.tts.voice}, lang={cfg.tts.lang})"
+                if m_ok
+                else "Kokoro model missing in models/",
+                "fix": "" if m_ok else "Models auto-download on first start",
+            }
+        )
+    else:
+        checks.append(
+            {
+                "name": "TTS Engine",
+                "ok": True,
+                "detail": f"macOS say ({cfg.tts.macos_voice})",
+                "fix": "",
+            }
+        )
+
+    # 7. Native Floating HUD + Hotkeys
+    hud_bin = base_dir / "ui" / "perla-hud"
+    checks.append(
+        {
+            "name": "Floating HUD & Hotkeys",
+            "ok": hud_bin.is_file(),
+            "detail": "Compiled (⌥Space PTT, ⌥⇧M mute, ⌥⇧S stop)"
+            if hud_bin.is_file()
+            else "ui/perla-hud binary missing",
+            "fix": "swiftc ui/PerlaHUD.swift -o ui/perla-hud -framework Cocoa -framework Carbon"
+            if not hud_bin.is_file()
+            else "",
+        }
+    )
+
+    # 8. CLI Backends
+    agy_path = shutil.which("agy") or (
+        str(Path.home() / ".local/bin/agy") if (Path.home() / ".local/bin/agy").is_file() else None
+    )
+    claude_path = shutil.which("claude") or (
+        str(Path.home() / ".local/bin/claude")
+        if (Path.home() / ".local/bin/claude").is_file()
+        else None
+    )
+    checks.append(
+        {
+            "name": "CLI Backends",
+            "ok": bool(agy_path or claude_path),
+            "detail": f"agy={'OK' if agy_path else 'missing'}, claude={'OK' if claude_path else 'missing'}",
+            "fix": "" if (agy_path or claude_path) else "Install agy or claude CLI",
+        }
+    )
+
+    profiler = LatencyProfiler()
+    latency = profiler.summarize(limit=20)
+    return {
+        "ok": all(c["ok"] for c in checks if c["name"] != "Accessibility Permission"),
+        "checks": checks,
+        "latency": latency,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="perla-doctor — Check Perla macOS permissions, audio, VAD, TTS, and latency",
+        prog="perla-doctor",
+    )
+    parser.add_argument(
+        "--config",
+        default=str(Path(__file__).resolve().parent.parent / "config.yaml"),
+        help="Path to config.yaml",
+    )
+    parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    parser.add_argument(
+        "--no-screen-check",
+        action="store_true",
+        help="Skip live screencapture permission probe",
+    )
+    args = parser.parse_args()
+
+    report = run_doctor(Path(args.config), check_screen=not args.no_screen_check)
+    if args.json:
+        print(json.dumps(report, indent=2))
+        sys.exit(0 if report["ok"] else 1)
+
+    print("Perla Doctor Report")
+    print("=" * 60)
+    for c in report["checks"]:
+        mark = "OK  " if c["ok"] else "WARN"
+        print(f"[{mark}] {c['name']}: {c['detail']}")
+        if c["fix"]:
+            print(f"       Fix: {c['fix']}")
+
+    lat = report["latency"]
+    if lat.get("count", 0) > 0:
+        print("\nLatency Summary (last", lat["count"], "turns):")
+        for metric in ("stt_ms", "llm_ms", "tts_first_ms", "total_ms"):
+            if metric in lat:
+                m = lat[metric]
+                print(f"  {metric:12s} median={m['median']}ms  avg={m['avg']}ms  max={m['max']}ms")
+    else:
+        print("\nLatency Summary: No turns recorded yet (~/.cache/perla/latency.jsonl)")
+
+    sys.exit(0 if report["ok"] else 1)
+
+
+if __name__ == "__main__":
+    main()

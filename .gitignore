@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Models & local caches
+models/
+*.onnx
+*.bin
+*.pt
+
+# macOS & IDE
+.DS_Store
+.vscode/
+.idea/
+*.log

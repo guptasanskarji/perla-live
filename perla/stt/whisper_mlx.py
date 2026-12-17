@@ -1,0 +1,375 @@
+"""Apple Silicon MLX Whisper STT engine with dual-model RAM cache, Devanagari romanization, and hallucination filtering."""
+
+from __future__ import annotations
+
+import logging
+import re
+import sys
+import threading
+from typing import Any, Optional
+
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+# Pure-Python Devanagari-to-Roman phonetic tables (for clean Hinglish output)
+_INDEPENDENT_VOWELS: dict[str, str] = {
+    "\u0905": "a",
+    "\u0906": "aa",
+    "\u0907": "i",
+    "\u0908": "ee",
+    "\u0909": "u",
+    "\u090a": "oo",
+    "\u090b": "ri",
+    "\u090f": "e",
+    "\u0910": "ai",
+    "\u0913": "o",
+    "\u0914": "au",
+    "\u090d": "e",
+    "\u0911": "o",
+}
+
+_MATRAS: dict[str, str] = {
+    "\u093e": "a",
+    "\u093f": "i",
+    "\u0940": "ee",
+    "\u0941": "u",
+    "\u0942": "oo",
+    "\u0943": "ri",
+    "\u0945": "e",
+    "\u0947": "e",
+    "\u0948": "ai",
+    "\u0949": "o",
+    "\u094b": "o",
+    "\u094c": "au",
+}
+
+_CONSONANTS: dict[str, str] = {
+    "\u0915": "k",
+    "\u0916": "kh",
+    "\u0917": "g",
+    "\u0918": "gh",
+    "\u0919": "ng",
+    "\u091a": "ch",
+    "\u091b": "chh",
+    "\u091c": "j",
+    "\u091d": "jh",
+    "\u091e": "ny",
+    "\u091f": "t",
+    "\u0920": "th",
+    "\u0921": "d",
+    "\u0922": "dh",
+    "\u0923": "n",
+    "\u0924": "t",
+    "\u0925": "th",
+    "\u0926": "d",
+    "\u0927": "dh",
+    "\u0928": "n",
+    "\u0929": "n",
+    "\u092a": "p",
+    "\u092b": "ph",
+    "\u092c": "b",
+    "\u092d": "bh",
+    "\u092e": "m",
+    "\u092f": "y",
+    "\u0930": "r",
+    "\u0931": "r",
+    "\u0932": "l",
+    "\u0933": "l",
+    "\u0935": "v",
+    "\u0936": "sh",
+    "\u0937": "sh",
+    "\u0938": "s",
+    "\u0939": "h",
+    "\u0958": "q",
+    "\u0959": "kh",
+    "\u095a": "gh",
+    "\u095b": "z",
+    "\u095c": "r",
+    "\u095d": "rh",
+    "\u095e": "f",
+    "\u095f": "y",
+}
+
+_NUKTA_MAP: dict[str, str] = {
+    "\u0915": "q",
+    "\u0916": "kh",
+    "\u0917": "gh",
+    "\u091c": "z",
+    "\u0921": "r",
+    "\u0922": "rh",
+    "\u092b": "f",
+}
+
+_DEVANAGARI_DIGITS: dict[str, str] = {chr(0x0966 + i): str(i) for i in range(10)}
+_VIRAMA = "\u094d"
+_NUKTA = "\u093c"
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
+
+# Stray non-Latin, non-Devanagari scripts (Hangul, CJK, Hiragana/Katakana, Cyrillic, Arabic)
+_STRAY_SCRIPT_RE = re.compile(
+    r"[\u0400-\u04ff\u0600-\u06ff\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]"
+)
+_WORD_RE = re.compile(r"[a-z0-9']+")
+
+_SILENCE_PHANTOMS: set[str] = {
+    "thank you",
+    "thank you.",
+    "thanks",
+    "thanks.",
+    "thanks for watching",
+    "thanks for watching.",
+    "thanks for watching!",
+    "thank you for watching",
+    "thank you for watching.",
+    "thank you for watching!",
+    "please subscribe",
+    "subscribe",
+    "subtitles by",
+    "you",
+    "bye",
+    "bye.",
+    "bye-bye",
+    "bye bye",
+    "so",
+    "um",
+    "uh",
+    "hmm",
+    "...",
+}
+
+
+def devanagari_to_roman(text: str) -> str:
+    """Transliterate any Devanagari characters to readable Roman Hinglish while preserving ASCII."""
+    if not text or not _DEVANAGARI_RE.search(text):
+        return text
+
+    out: list[str] = []
+    n = len(text)
+    i = 0
+
+    while i < n:
+        ch = text[i]
+        if not ("\u0900" <= ch <= "\u097f"):
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch in _INDEPENDENT_VOWELS:
+            out.append(_INDEPENDENT_VOWELS[ch])
+            i += 1
+        elif ch in _CONSONANTS:
+            base = _CONSONANTS[ch]
+            if i + 1 < n and text[i + 1] == _NUKTA:
+                base = _NUKTA_MAP.get(ch, base)
+                i += 1
+            nxt = text[i + 1] if i + 1 < n else ""
+            if nxt == _VIRAMA:
+                out.append(base)
+                i += 2
+            elif nxt in _MATRAS:
+                out.append(base + _MATRAS[nxt])
+                i += 2
+            else:
+                # Word-final schwa deletion when followed by non-Devanagari or punctuation/space
+                word_end = nxt == "" or not ("\u0900" <= nxt <= "\u097f") or nxt in ("\u0964", "\u0965")
+                out.append(base if word_end else base + "a")
+                i += 1
+        elif ch in ("\u0901", "\u0902"):  # chandrabindu / anusvara
+            out.append("n")
+            i += 1
+        elif ch == "\u0903":  # visarga
+            out.append("h")
+            i += 1
+        elif ch in ("\u0964", "\u0965"):  # danda
+            out.append(".")
+            i += 1
+        elif ch in _DEVANAGARI_DIGITS:
+            out.append(_DEVANAGARI_DIGITS[ch])
+            i += 1
+        elif ch in _MATRAS:
+            out.append(_MATRAS[ch])
+            i += 1
+        else:
+            i += 1
+
+    return "".join(out)
+
+
+def has_repetition_loop(text: str) -> bool:
+    """Detect Whisper n-gram hallucination loops (e.g., 'that's it, that's it, ...')."""
+    words = _WORD_RE.findall((text or "").lower())
+    total = len(words)
+    if total < 8:
+        return False
+
+    # Check consecutive repeating n-grams of length 2..8
+    for n in range(2, min(9, total // 3 + 1)):
+        max_run = 1
+        run = 1
+        i = 0
+        while i + 2 * n <= total:
+            if words[i : i + n] == words[i + n : i + 2 * n]:
+                run += 1
+                if run > max_run:
+                    max_run = run
+                i += n
+            else:
+                run = 1
+                i += 1
+        if max_run >= 4 or (n >= 3 and max_run >= 3):
+            return True
+
+    # Also catch very low unique-word ratio over long outputs
+    if total >= 16 and (len(set(words)) / total) < 0.28:
+        return True
+
+    return False
+
+
+def is_hallucination(text: str, segments: Optional[list[dict[str, Any]]] = None) -> bool:
+    """Return True if Whisper output looks like silence phantom, stray script, low-confidence, or loop."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True
+
+    lowered = cleaned.lower().strip()
+    if lowered in _SILENCE_PHANTOMS:
+        return True
+
+    if _STRAY_SCRIPT_RE.search(cleaned):
+        return True
+
+    if has_repetition_loop(cleaned):
+        return True
+
+    if segments:
+        for seg in segments:
+            if not isinstance(seg, dict):
+                continue
+            no_speech = seg.get("no_speech_prob")
+            comp_ratio = seg.get("compression_ratio")
+            avg_logprob = seg.get("avg_logprob")
+            if no_speech is not None and float(no_speech) > 0.85:
+                return True
+            if comp_ratio is not None and float(comp_ratio) > 2.4:
+                return True
+            if avg_logprob is not None and float(avg_logprob) < -1.2:
+                return True
+
+    return False
+
+
+class _DualModelCache:
+    """Patches mlx_whisper's ModelHolder.get_model so primary + wake models stay cached in RAM."""
+
+    _installed = False
+    _lock = threading.Lock()
+    _models: dict[tuple[str, Any], Any] = {}
+
+    @classmethod
+    def install(cls) -> None:
+        with cls._lock:
+            if cls._installed:
+                return
+            mod = sys.modules.get("mlx_whisper.transcribe")
+            if mod is None or not hasattr(mod, "ModelHolder"):
+                return
+            holder = mod.ModelHolder
+            orig_get = holder.get_model
+
+            def cached_get_model(path_or_hf_repo: str, dtype: Any):
+                key = (path_or_hf_repo, dtype)
+                with cls._lock:
+                    cached = cls._models.get(key)
+                if cached is not None:
+                    return cached
+                model = orig_get(path_or_hf_repo, dtype)
+                with cls._lock:
+                    cls._models[key] = model
+                return model
+
+            holder.get_model = staticmethod(cached_get_model)
+            cls._installed = True
+            logger.debug("Installed dual-model RAM cache on mlx_whisper.transcribe.ModelHolder")
+
+
+class WhisperMLXEngine:
+    """Apple Silicon Metal Whisper wrapper supporting dual wake/primary models and Hinglish translation."""
+
+    def __init__(
+        self,
+        model: str = "mlx-community/whisper-large-v3-turbo",
+        wake_model: Optional[str] = None,
+        batch_size: int = 12,
+        language: Optional[str] = "en",
+        task: str = "translate",
+        romanize_devanagari: bool = True,
+        initial_prompt: Optional[str] = None,
+    ) -> None:
+        self.model = model
+        self.wake_model = wake_model
+        self.batch_size = int(batch_size)
+        self.language = language
+        self.task = task
+        self.romanize_devanagari = bool(romanize_devanagari)
+        self.initial_prompt = initial_prompt
+        self._mlx_whisper: Any = None
+        self._loaded = False
+
+    def load(self) -> None:
+        if self._loaded and self._mlx_whisper is not None:
+            return
+        import mlx_whisper
+
+        self._mlx_whisper = mlx_whisper
+        _DualModelCache.install()
+        self._loaded = True
+        logger.info("WhisperMLXEngine ready (model=%s, wake_model=%s)", self.model, self.wake_model)
+
+    def transcribe(
+        self,
+        audio: np.ndarray,
+        sample_rate: int = 16000,
+        fast_wake: bool = False,
+    ) -> str:
+        """Transcribe int16 or float32 mono audio and apply hallucination + Hinglish filters."""
+        if not self._loaded or self._mlx_whisper is None:
+            self.load()
+
+        arr = np.asarray(audio)
+        if arr.size == 0:
+            return ""
+        if arr.dtype == np.int16:
+            audio_f32 = arr.astype(np.float32) / 32768.0
+        else:
+            audio_f32 = arr.astype(np.float32)
+
+        kwargs: dict[str, Any] = {
+            "condition_on_previous_text": False,
+        }
+
+        if fast_wake:
+            kwargs["path_or_hf_repo"] = self.wake_model or self.model
+            kwargs["language"] = "en"
+            kwargs["task"] = "transcribe"
+        else:
+            kwargs["path_or_hf_repo"] = self.model
+            kwargs["task"] = self.task
+            if self.task != "translate" and self.language:
+                kwargs["language"] = self.language
+            if self.initial_prompt:
+                kwargs["initial_prompt"] = self.initial_prompt
+
+        result = self._mlx_whisper.transcribe(audio_f32, **kwargs)
+        text = str(result.get("text", "")).strip() if isinstance(result, dict) else str(result).strip()
+        segments = result.get("segments") if isinstance(result, dict) else None
+
+        if is_hallucination(text, segments=segments):
+            logger.debug("Filtered Whisper hallucination: %r", text)
+            return ""
+
+        if self.romanize_devanagari and _DEVANAGARI_RE.search(text):
+            text = devanagari_to_roman(text)
+
+        return text.strip()

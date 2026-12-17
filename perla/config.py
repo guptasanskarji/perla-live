@@ -1,0 +1,196 @@
+"""Dataclass configuration schema and YAML + environment loader for Perla."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import Any, Optional, TypeVar
+
+import yaml
+
+T = TypeVar("T")
+
+
+@dataclass
+class WakeConfig:
+    mode: str = "phrase"
+    phrase: str = "hey perla"
+    aliases: list[str] = field(
+        default_factory=lambda: [
+            "hey pearla",
+            "hey parla",
+            "hey purla",
+            "hey paula",
+            "hey perler",
+            "a perla",
+            "perla",
+        ]
+    )
+    speech_threshold: float = 0.004
+    min_speech_seconds: float = 0.25
+    end_silence_seconds: float = 0.75
+    model: str = "hey_perla"
+    threshold: float = 0.5
+    inference_framework: str = "onnx"
+
+
+@dataclass
+class STTConfig:
+    model: str = "mlx-community/whisper-large-v3-turbo"
+    wake_model: Optional[str] = "mlx-community/whisper-small-mlx"
+    batch_size: int = 12
+    language: Optional[str] = "en"
+    task: str = "translate"
+    romanize_devanagari: bool = True
+    initial_prompt: Optional[str] = (
+        "Hey Perla, Perla, agy, Antigravity, Claude Code, terminal, GitHub, repo, "
+        "Python, git, macOS, Hinglish, batao, kar do, rehne do."
+    )
+
+
+@dataclass
+class TTSConfig:
+    engine: str = "edge"
+    edge_voice: str = "en-IN-NeerjaExpressiveNeural"
+    edge_rate: str = "+2%"
+    qwen3_model: str = "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-4bit"
+    qwen3_voice: Optional[str] = None
+    qwen3_instruct: str = (
+        "A warm, friendly young Indian woman speaking naturally and cheerfully "
+        "in a clear, relaxed conversational tone."
+    )
+    qwen3_lang: str = "auto"
+    voice: str = "af_heart"
+    speed: float = 1.05
+    lang: str = "en-us"
+    macos_voice: str = "Lekha"
+    macos_rate: int = 200
+    fallback_to_macos_say: bool = True
+
+
+@dataclass
+class ConversationConfig:
+    mode: str = "vad"
+    silence_threshold: float = 0.004
+    silence_duration: float = 1.8
+    initial_timeout: float = 8.0
+    follow_up_timeout: float = 10.0
+    max_listen_seconds: float = 35.0
+    continuous_mode: bool = True
+    vad_enabled: bool = True
+    vad_threshold: float = 0.40
+    barge_in: bool = True
+    barge_in_headphones_only: bool = True
+    barge_in_rms_threshold: float = 0.030
+    barge_in_vad_threshold: float = 0.65
+    barge_in_frames: int = 3
+    barge_in_grace_seconds: float = 0.45
+    hot_reload: bool = True
+
+
+@dataclass
+class AudioConfig:
+    sample_rate: int = 16000
+    channels: int = 1
+    chunk_size: int = 1280
+    device: Optional[int | str] = None
+    prefer_builtin_mic: bool = True
+
+
+@dataclass
+class GatewayConfig:
+    active_backend: str = "agy"
+    voice_style_prompt: bool = True
+    timeout: int = 180
+    backends: dict[str, dict[str, Any]] = field(
+        default_factory=lambda: {
+            "agy": {"kind": "agy", "binary": "agy", "extra_args": [], "aliases": ["antigravity", "gemini"]},
+            "claude": {"kind": "claude", "binary": "claude", "extra_args": [], "aliases": ["claude code"]},
+        }
+    )
+
+
+@dataclass
+class UIConfig:
+    enabled: bool = True
+    position: str = "top-right"
+
+
+@dataclass
+class CuesConfig:
+    enabled: bool = True
+    wake_detected: str = "assets/ding.wav"
+    sending: str = "assets/send.wav"
+    error: str = "assets/error.wav"
+
+
+@dataclass
+class LoggingConfig:
+    level: str = "WARNING"
+
+
+@dataclass
+class PerlaConfig:
+    wake: WakeConfig = field(default_factory=WakeConfig)
+    stt: STTConfig = field(default_factory=STTConfig)
+    tts: TTSConfig = field(default_factory=TTSConfig)
+    conversation: ConversationConfig = field(default_factory=ConversationConfig)
+    audio: AudioConfig = field(default_factory=AudioConfig)
+    gateway: GatewayConfig = field(default_factory=GatewayConfig)
+    ui: UIConfig = field(default_factory=UIConfig)
+    cues: CuesConfig = field(default_factory=CuesConfig)
+    logging: LoggingConfig = field(default_factory=LoggingConfig)
+
+
+def _build_section(cls: type[T], raw: Any) -> T:
+    if not isinstance(raw, dict):
+        return cls()
+    valid_keys = {f.name for f in fields(cls)}
+    filtered = {k: v for k, v in raw.items() if k in valid_keys}
+    return cls(**filtered)
+
+
+def _apply_env_overrides(cfg: PerlaConfig) -> PerlaConfig:
+    if val := os.environ.get("PERLA_BACKEND"):
+        cfg.gateway.active_backend = val
+    if val := os.environ.get("PERLA_STT_MODEL"):
+        cfg.stt.model = val
+    if val := os.environ.get("PERLA_TTS_ENGINE"):
+        cfg.tts.engine = val
+    if val := os.environ.get("PERLA_TTS_VOICE"):
+        cfg.tts.edge_voice = val
+        cfg.tts.voice = val
+    if val := os.environ.get("PERLA_WAKE_PHRASE"):
+        cfg.wake.phrase = val
+    if val := os.environ.get("PERLA_LOG_LEVEL"):
+        cfg.logging.level = val
+    return cfg
+
+
+def load_config(path: Optional[str | Path] = None) -> PerlaConfig:
+    """Load Perla configuration from YAML file (if present) and apply env overrides."""
+    raw_data: dict[str, Any] = {}
+    if path is not None:
+        cfg_path = Path(path)
+        if cfg_path.is_file():
+            loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            if loaded is None:
+                raw_data = {}
+            elif isinstance(loaded, dict):
+                raw_data = loaded
+            else:
+                raise ValueError(f"Expected YAML mapping in {cfg_path}, got {type(loaded).__name__}")
+
+    cfg = PerlaConfig(
+        wake=_build_section(WakeConfig, raw_data.get("wake")),
+        stt=_build_section(STTConfig, raw_data.get("stt")),
+        tts=_build_section(TTSConfig, raw_data.get("tts")),
+        conversation=_build_section(ConversationConfig, raw_data.get("conversation")),
+        audio=_build_section(AudioConfig, raw_data.get("audio")),
+        gateway=_build_section(GatewayConfig, raw_data.get("gateway")),
+        ui=_build_section(UIConfig, raw_data.get("ui")),
+        cues=_build_section(CuesConfig, raw_data.get("cues")),
+        logging=_build_section(LoggingConfig, raw_data.get("logging")),
+    )
+    return _apply_env_overrides(cfg)

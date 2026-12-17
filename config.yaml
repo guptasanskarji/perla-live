@@ -1,0 +1,153 @@
+# Perla Voice Configuration (Optimized for Apple Silicon · 16GB RAM)
+
+wake:
+  # "phrase" = custom wake phrase ("hey perla") gated by ultra-light RMS + Silero VAD (~1% idle CPU)
+  #            Supports one-breath commands too: "Hey Perla, Chrome khol do!"
+  mode: "phrase"
+  phrase: "hey perla"
+  aliases:
+    - "hey pearla"
+    - "hey parla"
+    - "hey purla"
+    - "hey paula"
+    - "hey perler"
+    - "a perla"
+    - "perla"
+  speech_threshold: 0.004
+  min_speech_seconds: 0.25
+  end_silence_seconds: 0.75
+  model: "hey_perla"
+  threshold: 0.5
+  inference_framework: "onnx"
+
+stt:
+  # Apple Silicon Metal Whisper — runs ONLY when you speak (0% CPU while idle)
+  # Options:
+  #   "mlx-community/whisper-small-mlx"           (~480 MB, fast & light)
+  #   "mlx-community/whisper-large-v3-turbo"      (~1.6 GB, highest Hinglish accuracy)
+  model: "mlx-community/whisper-large-v3-turbo"
+  # Fast lightweight model kept warm in memory solely for standby "Hey Perla" checks (~150ms)
+  wake_model: "mlx-community/whisper-small-mlx"
+  language: "en"
+  # "translate" outputs clean English most of the time; any leftover Devanagari is romanized to Hinglish
+  task: "translate"
+  romanize_devanagari: true
+  initial_prompt: "Hey Perla, Perla, agy, Antigravity, Claude Code, terminal, GitHub, repo, Python, git, macOS, Hinglish, batao, kar do, rehne do, switch to Claude, switch to AGY, new chat."
+
+tts:
+  # Engine options:
+  #   "edge"   - Free natural neural voice (0 MB local RAM, Gemini-Live quality, needs internet)
+  #   "qwen3"  - 100% offline expressive Apple Silicon MLX Qwen3-TTS (VoiceDesign / CustomVoice)
+  #   "kokoro" - 100% offline neural voice (~150 MB RAM)
+  #   "macos"  - Built-in macOS `say` (0 MB RAM, offline, instant)
+  engine: "edge"
+  # Edge neural voice options:
+  #   "en-IN-NeerjaNeural"           (Indian English / Hinglish female)
+  #   "en-IN-NeerjaExpressiveNeural" (Warmer expressive Indian female)
+  #   "en-US-AvaMultilingualNeural"  (Conversational multilingual female)
+  #   "hi-IN-SwaraNeural"            (Hindi / Hinglish female)
+  edge_voice: "en-IN-NeerjaExpressiveNeural"
+  edge_rate: "+2%"
+  # Qwen3-TTS MLX options (100% local & free on Apple Silicon)
+  qwen3_model: "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-4bit"
+  qwen3_voice: null
+  qwen3_instruct: "A warm, friendly young Indian woman speaking naturally and cheerfully in a clear, relaxed conversational tone."
+  qwen3_lang: "auto"
+  # Kokoro offline voice options: "af_heart" (female), "bf_emma" (British female), "bm_george" (male)
+  voice: "af_heart"
+  speed: 1.05
+  lang: "en-us"
+  macos_voice: "Lekha"
+  macos_rate: 200
+  fallback_to_macos_say: true
+
+conversation:
+  # "vad" = hands-free Gemini-Live style (auto-stops when you pause speaking)
+  mode: "vad"
+  silence_threshold: 0.004
+  silence_duration: 1.8
+  initial_timeout: 8.0
+  # After Perla speaks, stays listening for follow-ups for 10s without repeating "Hey Perla"
+  follow_up_timeout: 10.0
+  max_listen_seconds: 35.0
+  continuous_mode: true
+  # Silero ONNX VAD speech gate (blocks fan/background noise & Whisper glitches, ~5 MB RAM)
+  vad_enabled: true
+  vad_threshold: 0.40
+  # Barge-in: speak while Perla is talking to interrupt immediately like Gemini Live
+  barge_in: true
+  # Auto-disable mic barge-in on MacBook Speakers (prevents self-echo); auto-enables on headphones/earbuds
+  barge_in_headphones_only: true
+  barge_in_rms_threshold: 0.030
+  barge_in_vad_threshold: 0.65
+  barge_in_frames: 3
+  barge_in_grace_seconds: 0.45
+  # Watch config.yaml and reload voice/speed/VAD/wake settings live without restarting
+  hot_reload: true
+
+audio:
+  sample_rate: 16000
+  channels: 1
+  chunk_size: 1280
+  device: null
+  # Prefer MacBook built-in mic when Bluetooth earbuds are connected (prevents AUHAL err=-50 & keeps A2DP stereo)
+  prefer_builtin_mic: true
+
+gateway:
+  # Active CLI LLM backend on startup ("agy", "claude", or any custom backend below)
+  active_backend: "agy"
+  voice_style_prompt: true
+  timeout: 180
+
+  backends:
+    agy:
+      kind: "agy"
+      binary: "agy"
+      persistent_stream: true
+      extra_args:
+        - "--conversation"
+        - "dbc2dacc-d87a-4516-8b93-e8612b4c313f"
+        - "--model"
+        - "gemini-4-neon-high"
+        - "--mode"
+        - "accept-edits"
+        - "--disable-slash-commands"
+      aliases:
+        - "antigravity"
+        - "a g y"
+        - "ag"
+        - "easy"
+        - "easy bhai"
+        - "gemini"
+
+    claude:
+      kind: "claude"
+      binary: "claude"
+      extra_args: []
+      aliases:
+        - "claude code"
+        - "claudecode"
+        - "cloud"
+        - "claud"
+
+    # Example: add ANY other CLI LLM here in 4 lines!
+    # ollama:
+    #   kind: "custom"
+    #   binary: "ollama"
+    #   command_template: ["{bin}", "run", "llama3.2", "{prompt}"]
+    #   aliases: ["local", "llama"]
+
+ui:
+  # Native macOS floating Pearl Orb on the side of your screen (~0% idle CPU, ~15 MB RAM)
+  enabled: true
+  # Position options: "top-right", "right-center", "bottom-right"
+  position: "top-right"
+
+cues:
+  enabled: true
+  wake_detected: "assets/ding.wav"
+  sending: "assets/send.wav"
+  error: "assets/error.wav"
+
+logging:
+  level: "WARNING"

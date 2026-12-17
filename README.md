@@ -1,0 +1,225 @@
+# Perla
+
+A lightweight, hands-free, Gemini-Live style voice assistant for **macOS (Apple Silicon)** that wraps **Antigravity CLI (`agy`)**, **Claude Code (`claude`)**, or any CLI LLM — with a real interactive terminal TUI, Silero VAD, voice barge-in, hot config reload, instant local desktop controls, context awareness, voice modes, notes/timers, and a native macOS Living Pearl Orb HUD.
+
+---
+
+## Highlights
+
+- **True Live PTY Mode (`perla-live`)** — Runs the real interactive `agy` or `claude` terminal UI in your window. Type normally with your keyboard OR talk hands-free; spoken prompts inject straight into the live TUI and every reply (typed or spoken) is read aloud automatically.
+- **Ultra-Light Idle Footprint** — ~0.3%–1% idle CPU on Apple Silicon (M1/M2/M3/M4), zero local LLM RAM, and ~135 MB resident memory.
+- **Hands-Free `"Hey Perla"` + One-Breath Commands** — Say `"Hey Perla"` or speak directly in one breath (`"Hey Perla, check my laptop battery"`), with continuous Gemini-Live follow-up listening.
+- **Silero ONNX VAD + Whisper Hallucination Filter** — Two-stage RMS + local Silero VAD (~5 MB RAM) blocks fan noise and typing clicks before Whisper ever runs, and filters repetition loops, silence phantoms, and stray-script glitches.
+- **Voice Barge-In** — Interrupt Perla mid-sentence just by speaking aloud; playback stops in ~2 ms while preserving your opening words in a pre-roll buffer.
+- **Hot Config Reload** — Edit `config.yaml` (TTS voice, speed, wake phrase, VAD/barge-in thresholds, Whisper prompt) and changes apply live without restarting `perla-live`.
+- **Native macOS Living Pearl Orb + Pop-Out AI Reply Bubble + Smart Menu Bar** — Compiled Cocoa/Carbon/QuartzCore floating circle orb (`ui/perla-hud`, ~0% idle CPU, zero square corners) that pulses and radiates sound ripples in real-time sync with every syllable Perla speaks, pops out a website-style glass speech bubble with live 4-bar voice waveform / thinking dots and a 3-line wrapped summary (auto-flipping left/right based on screen position, hover-to-pause auto-tuck, click-to-copy reply, clamping inside menu bar/Dock/multi-monitor bounds), supports direct single-click orb shortcut (Talk / Stop / Unmute), magnetic PiP edge snapping with saved position across restarts, Pearl/Midnight/Aurora theme presets in the Menu Bar, mirrored contextual emoji badges (`🎙️` listening, `✨` thinking, `🔊` speaking, `💻` screen watch, `⚡` instant action, `🔇` muted; badge-free when idle), hover mini buttons (Talk/Mute/Stop/Screen), and global **`⌥Space`** / **`⌥⇧M`** / **`⌥⇧S`** hotkeys.
+- **Instant Zero-LLM Commands (~1 ms)** — `"open Chrome"`, `"next tab"`, `"scroll down"`, `"zoom in"`, `"press cmd+t"`, `"again"` / `"thoda aur"` execute locally with zero LLM wait.
+- **Safety Gate + Dry-Run Desktop Control** — Coordinate clicks (`"click at 500 300"`), typing, and shortcuts pass through a safety gate requiring explicit `"confirm"` before risky actions (send, delete, pay, password, sudo), plus `"dry run on/off"` preview mode.
+- **Screen Awareness (`"screen dekho"` / `"check my screen"`)** — Captures a silent macOS screenshot into `~/.cache/perla/screenshots/` (auto-pruning older files) and passes it directly into the active session so Perla can inspect errors or UI live.
+- **Instant Selected-Text & Active-Tab Context (~30 ms)** — Say `"isko explain karo"`, `"clipboard padho"`, `"fix this error"`, or `"is tab mein kya hai"` to read the active macOS app, browser tab title/URL (Chrome/Arc/Safari/Brave), and selected text (or clipboard fallback) directly into your prompt without taking a screenshot.
+- **Voice Modes (`Normal` / `Brief` / `Study` / `Focus`)** — Switch live by voice (`"brief mode on"`, `"study mode on"`, `"focus mode on"`, `"normal mode"`) or from the Smart Menu Bar: Brief replies in 1–2 crisp coding lines, Study teaches interactively with check questions, and Focus disables follow-up listening so Perla stays quiet until `"Hey Perla"` or orb click.
+- **Hands-Free Voice Notes & Timers (~1 ms)** — Say `"note save karo..."` / `"read my notes"` to append/read timestamped Markdown notes (`~/.perla/notes.md`), or `"10 minute baad yaad dilana..."` / `"timers check karo"` / `"timer cancel karo"` for concurrent reminders with native macOS Notification banners + spoken alerts.
+- **`perla-doctor` & Latency Profiler** — One-command macOS permission/audio/model readiness check plus per-turn millisecond latency tracking (`~/.cache/perla/latency.jsonl`).
+- **Bluetooth & CoreAudio Bulletproof** — Uses native macOS `afplay` for speaker playback, `blocksize=0` native-rate capture, automatic `prefer_builtin_mic` routing (keeps AirPods/Bluetooth earbuds in crisp A2DP stereo without `PaMacCore AUHAL err='-50'`), and clean C-stderr logging (`~/.cache/perla/perla-live.log`).
+- **Free Pluggable TTS (Hinglish & English)** — **Edge Neural TTS** (`edge`, 0 MB RAM, `en-IN-NeerjaExpressiveNeural` / `en-IN-NeerjaNeural` / `en-US-AvaMultilingualNeural`), **Qwen3-TTS MLX** (`qwen3`, 100% offline expressive VoiceDesign on Apple Silicon), **Kokoro ONNX** (`kokoro`), and macOS `say` fallback.
+
+---
+
+## Architecture (`perla-live`)
+
+```text
+                       [MacBook / Bluetooth Mic]
+                                  │
+                                  ▼
+             ┌─────────────────────────────────────────┐
+             │ AudioCapture (48kHz native, blocksize=0) │
+             │   -> clean 16kHz exact 1280-sample chunks│
+             └────────────────────┬────────────────────┘
+                                  │
+                                  ▼
+             ┌─────────────────────────────────────────┐
+             │   Two-Stage Speech Gate (~1% idle CPU)  │
+             │   RMS floor  ──►  Silero ONNX VAD       │
+             └────────────────────┬────────────────────┘
+                                  │
+                     ┌────────────┴────────────┐
+                     ▼                         ▼
+        [While Speaking: Barge-In]   [Idle / Follow-up]
+         Stops afplay (~2ms) +        MLX Whisper STT
+         keeps pre-roll audio         + Hallucination Filter
+                     │                         │
+                     └────────────┬────────────┘
+                                  ▼
+               Injects prompt into live `agy`/`claude` PTY
+               (keyboard input & TUI work normally!)
+                                  │
+                                  ▼
+               Transcript watcher (`transcript.jsonl`)
+                                  │
+                                  ▼
+               Text Cleaner -> Pipelined TTS (Edge / Qwen3 / Kokoro)
+                                  │
+                                  ▼
+               Native macOS `afplay` + Floating Pearl Orb HUD
+```
+
+Also running in the background:
+- **Hot Config Watcher (`perla-config`)** — Polls `config.yaml` mtime every 1s (~0% CPU) and live-reloads TTS, STT prompt, wake phrase, VAD, and barge-in settings.
+
+---
+
+## Requirements
+
+- **macOS on Apple Silicon** (M1, M2, M3, M4 or newer)
+- **Python 3.10–3.13** (recommended: Python 3.12 via [`uv`](https://docs.astral.sh/uv/))
+- **`ffmpeg`** (`brew install ffmpeg`) — required for Edge Neural TTS decoding
+- At least one CLI agent installed: **[Antigravity CLI (`agy`)](https://antigravity.google)**, **[Claude Code (`claude`)](https://docs.anthropic.com/en/docs/claude-code)**, or any custom CLI
+- macOS **Microphone permission** granted to your terminal app (*System Settings → Privacy & Security → Microphone*)
+
+---
+
+## Quick Start
+
+```bash
+# 1. Clone and enter the repository
+git clone <your-repo-url> perla
+cd perla
+
+# 2. Create a Python 3.12 virtual environment and install in editable mode
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -e ".[dev]"
+
+# 3. (Optional) Symlink CLI entrypoints into ~/.local/bin
+ln -sfn "$PWD/.venv/bin/perla-live" ~/.local/bin/perla-live
+ln -sfn "$PWD/.venv/bin/perla-doctor" ~/.local/bin/perla-doctor
+
+# 4. (Optional) Recompile the native macOS Floating HUD + Menu Bar + Global Hotkey
+swiftc ui/PerlaHUD.swift -o ui/perla-hud -framework Cocoa -framework Carbon -framework QuartzCore
+
+# 5. Start Perla Live!
+perla-live
+```
+
+### CLI Options
+
+```bash
+# Live interactive `agy` TUI + hands-free voice + HUD (recommended)
+perla-live
+
+# Wrap Claude Code instead of agy
+perla-live --backend claude
+
+# Move HUD orb or disable HUD
+perla-live --position bottom-right
+perla-live --no-ui
+
+# Run readiness & latency diagnostics
+perla-doctor
+```
+
+---
+
+## Voice Controls
+
+| Say this | Action |
+|---|---|
+| `"Hey Perla"` | Wake Perla and start listening |
+| `"Hey Perla, <your request>"` | One-breath command (no pause needed) |
+| **`⌥Space`** (Option+Space) | **Push-to-Talk** — talk immediately without saying `"Hey Perla"` |
+| **`⌥⇧S`** (Option+Shift+S) | **Instant Stop** — stops TTS playback and cancels pending action |
+| **`⌥⇧M`** (Option+Shift+M) or menu bar / `"Mute Perla"` | **Global Mute** — pauses mic & stops TTS immediately during calls |
+| `"Open Chrome"` / `"Next tab"` / `"Scroll down"` / `"Zoom in"` / `"Again"` | **Instant local commands (~1 ms)** — zero LLM delay |
+| `"Dry run on"` / `"Dry run off"` | Preview desktop actions without touching mouse/keyboard |
+| `"Screen dekho"` / `"Check my screen"` / `"Yeh error dekho"` | **Screen awareness** — takes a silent screenshot and inspects your screen |
+| `"Isko explain karo"` / `"Clipboard padho"` / `"Is tab mein kya hai"` | **Fast active context (~30 ms)** — reads active app, tab title/URL, and clipboard/selection |
+| `"Brief mode on"` / `"Study mode on"` / `"Focus mode on"` / `"Normal mode"` | Switch Perla's response style & follow-up behavior live |
+| `"Note save karo ..."` / `"Read my notes"` | Append or read Markdown voice notes (`~/.perla/notes.md`) |
+| `"10 minute baad yaad dilana ..."` / `"Timers check karo"` / `"Timer cancel karo"` | Concurrent spoken & macOS Notification timers |
+| *(Speak while Perla is talking)* | **Barge-in** — stops playback immediately and listens |
+| `"Go to sleep"` / `"Stop"` / `"Ruko"` / `"Bye Perla"` | Exit follow-up loop and return to quiet standby |
+| `"Volume up"` / `"Volume down"` / `"Mute"` / `"Unmute"` | Instant macOS volume control (zero LLM delay) |
+
+---
+
+## Configuration (`config.yaml`)
+
+All settings live in `config.yaml` and **hot-reload automatically** while `perla-live` is running.
+
+### Environment Variable Overrides
+
+| Variable | Overrides |
+|---|---|
+| `PERLA_BACKEND` | `gateway.active_backend` |
+| `PERLA_STT_MODEL` | `stt.model` |
+| `PERLA_TTS_ENGINE` | `tts.engine` |
+| `PERLA_TTS_VOICE` | `tts.edge_voice` / `tts.voice` |
+| `PERLA_WAKE_PHRASE` | `wake.phrase` |
+| `PERLA_LOG_LEVEL` | `logging.level` |
+
+---
+
+## Project Structure
+
+```text
+perla/
+├── config.yaml                       # Live hot-reloaded configuration
+├── pyproject.toml                    # Package metadata & CLI entrypoints (perla-live, perla-doctor)
+├── ui/
+│   ├── PerlaHUD.swift                # Native macOS Living Pearl Orb + Menu Bar + Hotkeys source
+│   └── perla-hud                     # Compiled macOS HUD binary
+├── perla/
+│   ├── live_pty.py                   # Interactive PTY wrapper (perla-live) + barge-in + hot reload
+│   ├── config.py                     # Dataclass YAML + env config loader
+│   ├── doctor.py                     # `perla-doctor` readiness & latency CLI
+│   ├── audio/
+│   │   ├── capture.py                # Native-rate blocksize=0 capture + linear resampling + prefer_builtin_mic
+│   │   ├── playback.py               # Native macOS afplay interruptible playback
+│   │   ├── vad.py                    # Local Silero ONNX VAD speech detector
+│   │   └── cues.py                   # Audio chime cues (ding, send, error)
+│   ├── stt/
+│   │   └── whisper_mlx.py            # Apple Silicon MLX Whisper + dual-model cache + hallucination filter
+│   ├── tts/
+│   │   ├── edge_tts_engine.py        # Free Microsoft Edge Neural TTS
+│   │   ├── qwen3_tts.py              # Local Apple Silicon MLX Qwen3-TTS (VoiceDesign / CustomVoice)
+│   │   ├── kokoro_tts.py             # Optional 100% offline Kokoro ONNX TTS
+│   │   ├── macos_fallback.py         # Built-in macOS `say` fallback
+│   │   └── text_cleaner.py           # Strips markdown/code & splits sentences for pipelined TTS
+│   ├── actions/
+│   │   ├── commands.py               # Instant zero-LLM local macOS commands (~1 ms)
+│   │   └── safety.py                 # Safety gate (risky action confirmation + dry-run mode)
+│   ├── wake/
+│   │   └── phrase_detector.py        # Custom wake phrase + phonetic alias matcher
+│   ├── gateway/
+│   │   └── multi_cli.py              # Minimal AppleScript execution helper
+│   ├── ui/
+│   │   └── hud.py                    # Two-way IPC bridge to native macOS Perla HUD + hotkeys
+│   └── utils/
+│       ├── context.py                # Fast active-app, browser tab & clipboard/selection reader
+│       ├── modes.py                  # Normal / Brief / Study / Focus voice modes
+│       ├── notes_timers.py           # Markdown voice notes + concurrent macOS notification timers
+│       ├── latency.py                # Per-turn JSONL latency profiler
+│       └── screen.py                 # Screen awareness trigger detection & screencapture
+├── assets/                           # Clean-room synthesized cue WAV sounds
+└── tests/                            # Pytest test suite
+```
+
+---
+
+## Development & Testing
+
+```bash
+# Run the full test suite
+.venv/bin/pytest -v
+
+# Check macOS permissions, audio devices, models, and latency
+perla-doctor
+
+# Lint with ruff
+.venv/bin/ruff check perla/ tests/
+```
+
+---
+
+## License
+
+MIT License — Copyright (c) 2026 Rewati Raman Prasad. See [LICENSE](LICENSE).

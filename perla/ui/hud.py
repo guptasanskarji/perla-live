@@ -1,0 +1,182 @@
+"""Native macOS Dynamic Island floating HUD + menu bar + global hotkey bridge for Perla."""
+
+from __future__ import annotations
+
+import inspect
+import json
+import logging
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+logger = logging.getLogger(__name__)
+
+
+class PerlaHUD:
+    """
+    Manages the ultra-light native macOS Dynamic Island pill + menu bar app (`ui/perla-hud`).
+
+    Supports two-way JSON IPC:
+    - stdin:  Python -> HUD state updates, live captions, real-time mic waveform level,
+              latency summary, active voice, and dry-run status.
+    - stdout: HUD -> Python actions (`toggle_mute`, `push_to_talk`, `stop_now`,
+              `capture_screen`, `set_voice`, `toggle_dry_run`).
+    """
+
+    def __init__(
+        self,
+        base_dir: Path,
+        enabled: bool = True,
+        position: str = "top-right",
+        on_action: Optional[Callable[..., None]] = None,
+    ) -> None:
+        self.base_dir = base_dir
+        self.enabled = enabled and sys.platform == "darwin"
+        self.position = position
+        self.on_action = on_action
+        self.binary_path = base_dir / "ui" / "perla-hud"
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._reader_thread: Optional[threading.Thread] = None
+        self._write_lock = threading.Lock()
+        self._last_level_ts: float = 0.0
+
+    def start(self) -> bool:
+        """Launch the floating HUD overlay + menu bar process."""
+        if not self.enabled:
+            return False
+        if not self.binary_path.is_file():
+            logger.warning("Perla HUD binary not found at %s", self.binary_path)
+            return False
+
+        try:
+            self._proc = subprocess.Popen(
+                [str(self.binary_path), "--position", self.position],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+            self._reader_thread = threading.Thread(
+                target=self._read_actions,
+                name="perla-hud-ipc",
+                daemon=True,
+            )
+            self._reader_thread.start()
+            logger.info("Perla HUD started (pid=%d, position=%s)", self._proc.pid, self.position)
+            return True
+        except Exception as e:
+            logger.warning("Failed to start Perla HUD: %s", e)
+            self._proc = None
+            return False
+
+    def _invoke_action(self, action: str, value: Optional[str]) -> None:
+        if self.on_action is None:
+            return
+        try:
+            sig = inspect.signature(self.on_action)
+            params = [
+                p
+                for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+            if has_varargs or len(params) >= 2:
+                self.on_action(action, value)
+            else:
+                self.on_action(action)
+        except Exception as e:
+            logger.debug("HUD action handler error (%s): %s", action, e)
+
+    def _read_actions(self) -> None:
+        """Read JSON action events emitted by hover buttons, menu bar, or global hotkeys."""
+        proc = self._proc
+        if not proc or not proc.stdout:
+            return
+        try:
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    payload = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                action = payload.get("action")
+                value = payload.get("value")
+                if isinstance(action, str) and action:
+                    self._invoke_action(action, value if isinstance(value, str) else None)
+        except Exception as e:
+            logger.debug("HUD action reader stopped: %s", e)
+
+    def _send(self, payload: dict[str, Any]) -> None:
+        proc = self._proc
+        if not proc or proc.poll() is not None or not proc.stdin:
+            return
+        with self._write_lock:
+            try:
+                proc.stdin.write(json.dumps(payload) + "\n")
+                proc.stdin.flush()
+            except Exception as e:
+                logger.debug("HUD write failed: %s", e)
+
+    def send_level(self, level: float, min_interval: float = 0.06) -> None:
+        """Stream real-time mic amplitude (0.0..1.0) to the HUD waveform bars (throttled ~16 Hz)."""
+        now = time.monotonic()
+        if now - self._last_level_ts < min_interval:
+            return
+        self._last_level_ts = now
+        clamped = max(0.0, min(1.0, float(level)))
+        self._send({"level": round(clamped, 3)})
+
+    def update(
+        self,
+        state: Optional[str] = None,
+        title: Optional[str] = None,
+        subtitle: Optional[str] = None,
+        backend: Optional[str] = None,
+        *,
+        latency: Optional[str] = None,
+        voice: Optional[str] = None,
+        dry_run: Optional[bool] = None,
+        mode: Optional[str] = None,
+    ) -> None:
+        """Send a live state / caption / menu-bar metadata update to the floating HUD."""
+        payload: dict[str, Any] = {}
+        if state is not None:
+            payload["state"] = state
+        if title is not None:
+            payload["title"] = title
+        if subtitle is not None:
+            payload["subtitle"] = subtitle[:240]
+        if backend is not None:
+            payload["backend"] = backend
+        if latency is not None:
+            payload["latency"] = latency
+        if voice is not None:
+            payload["voice"] = voice
+        if dry_run is not None:
+            payload["dry_run"] = dry_run
+        if mode is not None:
+            payload["mode"] = mode
+        if payload:
+            self._send(payload)
+
+    def stop(self) -> None:
+        """Cleanly terminate the floating HUD overlay."""
+        if not self._proc:
+            return
+        try:
+            if self._proc.stdin:
+                self._proc.stdin.close()
+            self._proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                self._proc.terminate()
+            except Exception:
+                pass
+        finally:
+            self._proc = None
