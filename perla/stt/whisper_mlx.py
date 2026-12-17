@@ -227,7 +227,11 @@ def has_repetition_loop(text: str) -> bool:
     return False
 
 
-def is_hallucination(text: str, segments: Optional[list[dict[str, Any]]] = None) -> bool:
+def is_hallucination(
+    text: str,
+    segments: Optional[list[dict[str, Any]]] = None,
+    strict_segments: bool = True,
+) -> bool:
     """Return True if Whisper output looks like silence phantom, stray script, low-confidence, or loop."""
     cleaned = (text or "").strip()
     if not cleaned:
@@ -243,7 +247,7 @@ def is_hallucination(text: str, segments: Optional[list[dict[str, Any]]] = None)
     if has_repetition_loop(cleaned):
         return True
 
-    if segments:
+    if strict_segments and segments:
         for seg in segments:
             if not isinstance(seg, dict):
                 continue
@@ -397,20 +401,25 @@ class WhisperMLXEngine:
         else:
             audio_f32 = arr.astype(np.float32)
 
-        kwargs: dict[str, Any] = {
-            "condition_on_previous_text": False,
-            "no_speech_threshold": 0.6,
-            "compression_ratio_threshold": 2.4,
-            "logprob_threshold": -1.0,
-        }
-
         if fast_wake:
-            kwargs["path_or_hf_repo"] = self._wake_model_path or self._model_path or self.wake_model or self.model
-            kwargs["language"] = "en"
-            kwargs["task"] = "transcribe"
+            kwargs: dict[str, Any] = {
+                "path_or_hf_repo": self._wake_model_path or self._model_path or self.wake_model or self.model,
+                "language": "en",
+                "task": "transcribe",
+                "condition_on_previous_text": False,
+                "no_speech_threshold": 0.85,
+                "compression_ratio_threshold": 2.4,
+                "logprob_threshold": -1.5,
+            }
         else:
-            kwargs["path_or_hf_repo"] = self._model_path or self.model
-            kwargs["task"] = self.task
+            kwargs = {
+                "path_or_hf_repo": self._model_path or self.model,
+                "task": self.task,
+                "condition_on_previous_text": False,
+                "no_speech_threshold": 0.6,
+                "compression_ratio_threshold": 2.4,
+                "logprob_threshold": -1.0,
+            }
             if self.task != "translate" and self.language:
                 kwargs["language"] = self.language
 
@@ -422,7 +431,7 @@ class WhisperMLXEngine:
         text = str(result.get("text", "")).strip() if isinstance(result, dict) else str(result).strip()
         segments = result.get("segments") if isinstance(result, dict) else None
 
-        if is_hallucination(text, segments=segments):
+        if is_hallucination(text, segments=segments, strict_segments=not fast_wake):
             logger.debug("Filtered Whisper hallucination: %r", text)
             return ""
 

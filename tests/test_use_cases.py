@@ -58,7 +58,8 @@ class TestUserConfigContract:
         lower_aliases = {a.lower() for a in cfg.wake.aliases}
         assert {"perla", "hey pearl", "hey pearla"}.issubset(lower_aliases)
         assert cfg.wake.end_silence_seconds >= 0.6
-        assert 0.001 <= cfg.wake.speech_threshold <= 0.015
+        assert 0.001 <= cfg.wake.speech_threshold <= 0.004
+        assert cfg.conversation.vad_threshold <= 0.35
 
         # Dual-model Whisper + English/Roman Hinglish contract
         assert "whisper-large-v3-turbo" in cfg.stt.model
@@ -143,15 +144,29 @@ class TestCoreVoicePipelineUseCases:
         assert captured["language"] == "en"
         assert captured["task"] == "transcribe"
         assert captured["initial_prompt"] == "Hey Perla, Perla, agy"
-        assert captured["no_speech_threshold"] == 0.6
+        assert captured["no_speech_threshold"] == 0.85
+        assert captured["logprob_threshold"] == -1.5
+
+        # Soft wake speech with borderline avg_logprob is NOT discarded during fast_wake
+        class SoftWakeMLX:
+            @staticmethod
+            def transcribe(audio, **kwargs):
+                return {"text": "Hey Perla", "segments": [{"avg_logprob": -1.35, "no_speech_prob": 0.72}]}
+
+        stt._mlx_whisper = SoftWakeMLX()
+        assert stt.transcribe(np.zeros(1600, dtype=np.int16), fast_wake=True) == "Hey Perla"
+        # Same borderline segment is still filtered in strict primary mode
+        assert stt.transcribe(np.zeros(1600, dtype=np.int16), fast_wake=False) == ""
 
         # Primary query mode uses large-v3-turbo + translate
+        stt._mlx_whisper = FakeMLX()
         captured.clear()
         stt.transcribe(np.zeros(1600, dtype=np.int16), fast_wake=False)
         assert captured["path_or_hf_repo"] == "mlx-community/whisper-large-v3-turbo"
         assert captured["task"] == "translate"
         assert "language" not in captured
         assert captured["initial_prompt"] == "Hey Perla, Perla, agy"
+        assert captured["no_speech_threshold"] == 0.6
 
     def test_hallucination_echo_pty_sanitizer_and_text_cleaner_contracts(self):
         # Hallucinations blocked; real Hinglish/English passes

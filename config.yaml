@@ -15,7 +15,7 @@ wake:
     - "hey pela"
     - "a perla"
     - "perla"
-  speech_threshold: 0.004
+  speech_threshold: 0.0025
   min_speech_seconds: 0.25
   end_silence_seconds: 0.75
   model: "hey_perla"
@@ -66,7 +66,7 @@ tts:
 conversation:
   # "vad" = hands-free Gemini-Live style (auto-stops when you pause speaking)
   mode: "vad"
-  silence_threshold: 0.004
+  silence_threshold: 0.0025
   silence_duration: 1.8
   initial_timeout: 8.0
   # After Perla speaks, stays listening for follow-ups for 10s without repeating "Hey Perla"
@@ -75,7 +75,7 @@ conversation:
   continuous_mode: true
   # Silero ONNX VAD speech gate (blocks fan/background noise & Whisper glitches, ~5 MB RAM)
   vad_enabled: true
-  vad_threshold: 0.40
+  vad_threshold: 0.30
   # Barge-in: speak while Perla is talking to interrupt immediately like Gemini Live
   barge_in: true
   # Auto-disable mic barge-in on MacBook Speakers (prevents self-echo); auto-enables on headphones/earbuds

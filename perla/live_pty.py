@@ -977,169 +977,200 @@ class PerlaLivePTY:
     def _voice_worker(self) -> None:
         """Background voice loop: standby (~1% CPU) -> Hey Perla -> inject into live PTY."""
         self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}" · ⌥⇧M mute')
+        wake_pre_roll: list[np.ndarray] = []
+        idle_silence_chunks = 0
 
         while not self._stop_event.is_set():
-            if self._muted_event.is_set():
-                self.capture.drain()
-                time.sleep(0.08)
-                continue
-
-            cfg = self.config
-            wake_cfg = cfg.wake
-            conv_cfg = cfg.conversation
-            sr = cfg.audio.sample_rate
-            chunk_sec = cfg.audio.chunk_size / sr
-
-            if self._is_speaking.is_set():
-                self._monitor_barge_in()
-                continue
-
-            # 0) Push-to-Talk hotkey (⌥Space): listen directly without needing "Hey Perla"
-            if self._ptt_event.is_set():
-                self._ptt_event.clear()
-                self._barge_in_event.clear()
-                if not is_using_builtin_speakers():
-                    self.cues.play_wake(blocking=False)
-                self.capture.drain()
-                self._hud("listening", "Perla · Push-to-Talk", "Bolna shuru karo...")
-                audio = self._record_utterance(
-                    wait_timeout=conv_cfg.initial_timeout,
-                    silence_duration=conv_cfg.silence_duration,
-                )
-                if audio is None:
-                    self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+            try:
+                if self._muted_event.is_set():
+                    wake_pre_roll.clear()
+                    self.capture.drain()
+                    time.sleep(0.08)
                     continue
-                stt_t0 = time.monotonic()
-                query = self.stt.transcribe(audio, sample_rate=sr)
-                stt_ms = (time.monotonic() - stt_t0) * 1000.0
-                if not query or self._handle_quick_command(query):
-                    if not self._muted_event.is_set():
+
+                cfg = self.config
+                wake_cfg = cfg.wake
+                conv_cfg = cfg.conversation
+                sr = cfg.audio.sample_rate
+                chunk_sec = cfg.audio.chunk_size / sr
+                max_wake_pre_roll = max(1, int(0.32 / chunk_sec))
+                vad_reset_chunks = max(10, int(2.0 / chunk_sec))
+
+                if self._is_speaking.is_set():
+                    wake_pre_roll.clear()
+                    idle_silence_chunks = 0
+                    self._monitor_barge_in()
+                    continue
+
+                # 0) Push-to-Talk hotkey (⌥Space): listen directly without needing "Hey Perla"
+                if self._ptt_event.is_set():
+                    wake_pre_roll.clear()
+                    idle_silence_chunks = 0
+                    self._ptt_event.clear()
+                    self._barge_in_event.clear()
+                    if not is_using_builtin_speakers():
+                        self.cues.play_wake(blocking=False)
+                    self.capture.drain()
+                    self._hud("listening", "Perla · Push-to-Talk", "Bolna shuru karo...")
+                    audio = self._record_utterance(
+                        wait_timeout=conv_cfg.initial_timeout,
+                        silence_duration=conv_cfg.silence_duration,
+                    )
+                    if audio is None:
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+                        continue
+                    stt_t0 = time.monotonic()
+                    query = self.stt.transcribe(audio, sample_rate=sr)
+                    stt_ms = (time.monotonic() - stt_t0) * 1000.0
+                    if not query or self._handle_quick_command(query):
+                        if not self._muted_event.is_set():
+                            self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+                        continue
+                    self._dispatch_user_query(query, stt_ms=stt_ms)
                     continue
-                self._dispatch_user_query(query, stt_ms=stt_ms)
-                continue
 
-            # 1) Continuous Gemini-Live follow-up (or seamless post-barge-in capture)
-            if self._follow_up_event.is_set():
-                barge_chunks = self._barge_in_audio
-                self._barge_in_audio = None
-                self._barge_in_event.clear()
+                # 1) Continuous Gemini-Live follow-up (or seamless post-barge-in capture)
+                if self._follow_up_event.is_set():
+                    wake_pre_roll.clear()
+                    idle_silence_chunks = 0
+                    barge_chunks = self._barge_in_audio
+                    self._barge_in_audio = None
+                    self._barge_in_event.clear()
 
-                audio = self._record_utterance(
-                    wait_timeout=conv_cfg.follow_up_timeout,
-                    silence_duration=conv_cfg.silence_duration,
-                    initial_chunks=barge_chunks,
-                )
-                self._follow_up_event.clear()
-                if audio is None:
-                    self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+                    audio = self._record_utterance(
+                        wait_timeout=conv_cfg.follow_up_timeout,
+                        silence_duration=conv_cfg.silence_duration,
+                        initial_chunks=barge_chunks,
+                    )
+                    self._follow_up_event.clear()
+                    if audio is None:
+                        self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+                        continue
+                    stt_t0 = time.monotonic()
+                    text = self.stt.transcribe(audio, sample_rate=sr)
+                    stt_ms = (time.monotonic() - stt_t0) * 1000.0
+                    if not text:
+                        self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+                        continue
+                    if is_self_echo(
+                        text,
+                        self._last_spoken_text,
+                        time.monotonic() - self._last_spoken_at,
+                    ):
+                        logger.info("Ignored self-echo snippet: %r", text)
+                        self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+                        continue
+                    if self._handle_quick_command(text):
+                        continue
+                    self._dispatch_user_query(text, stt_ms=stt_ms)
                     continue
-                stt_t0 = time.monotonic()
-                text = self.stt.transcribe(audio, sample_rate=sr)
-                stt_ms = (time.monotonic() - stt_t0) * 1000.0
-                if not text:
-                    self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
-                    continue
-                if is_self_echo(
-                    text,
-                    self._last_spoken_text,
-                    time.monotonic() - self._last_spoken_at,
-                ):
-                    logger.info("Ignored self-echo snippet: %r", text)
-                    self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
-                    continue
-                if self._handle_quick_command(text):
-                    continue
-                self._dispatch_user_query(text, stt_ms=stt_ms)
-                continue
 
-            # 2) Ultra-low-CPU standby waiting for "Hey Perla" (RMS + Silero VAD gated)
-            chunk = self.capture.read_chunk()
-            if chunk is None:
-                time.sleep(0.01)
-                continue
-
-            if not self._is_speech_chunk(
-                chunk,
-                rms_threshold=wake_cfg.speech_threshold,
-                vad_threshold=conv_cfg.vad_threshold,
-                use_vad=True,
-            ):
-                continue
-
-            recorded = [chunk]
-            speech_elapsed = chunk_sec
-            silence_elapsed = 0.0
-            while not self._stop_event.is_set() and speech_elapsed < 12.0:
-                nxt = self.capture.read_chunk()
-                if nxt is None:
+                # 2) Ultra-low-CPU standby waiting for "Hey Perla" (320ms pre-roll + auto-resetting Silero VAD)
+                chunk = self.capture.read_chunk()
+                if chunk is None:
                     time.sleep(0.01)
                     continue
-                recorded.append(nxt)
-                speech_elapsed += chunk_sec
-                if self._is_speech_chunk(
-                    nxt,
+
+                wake_pre_roll.append(chunk)
+                if len(wake_pre_roll) > max_wake_pre_roll:
+                    wake_pre_roll.pop(0)
+
+                if not self._is_speech_chunk(
+                    chunk,
                     rms_threshold=wake_cfg.speech_threshold,
                     vad_threshold=conv_cfg.vad_threshold,
                     use_vad=True,
                 ):
-                    silence_elapsed = 0.0
-                else:
-                    silence_elapsed += chunk_sec
-                    if silence_elapsed >= wake_cfg.end_silence_seconds:
-                        break
-
-            if (speech_elapsed - silence_elapsed) < wake_cfg.min_speech_seconds:
-                continue
-
-            audio = np.concatenate(recorded)
-            if conv_cfg.vad_enabled and self.vad.is_loaded:
-                if not self.vad.has_speech(
-                    audio, threshold=conv_cfg.vad_threshold, min_speech_ms=160, sample_rate=sr
-                ):
+                    idle_silence_chunks += 1
+                    if idle_silence_chunks >= vad_reset_chunks:
+                        self.vad.reset()
+                        idle_silence_chunks = 0
                     continue
 
-            stt_t0 = time.monotonic()
-            text = self.stt.transcribe(audio, sample_rate=sr, fast_wake=True)
-            wake_stt_ms = (time.monotonic() - stt_t0) * 1000.0
-            if not text:
-                continue
+                idle_silence_chunks = 0
+                recorded = list(wake_pre_roll)
+                wake_pre_roll.clear()
+                speech_elapsed = len(recorded) * chunk_sec
+                silence_elapsed = 0.0
+                while not self._stop_event.is_set() and speech_elapsed < 12.0:
+                    nxt = self.capture.read_chunk()
+                    if nxt is None:
+                        time.sleep(0.01)
+                        continue
+                    recorded.append(nxt)
+                    speech_elapsed += chunk_sec
+                    if self._is_speech_chunk(
+                        nxt,
+                        rms_threshold=wake_cfg.speech_threshold,
+                        vad_threshold=conv_cfg.vad_threshold,
+                        use_vad=True,
+                    ):
+                        silence_elapsed = 0.0
+                    else:
+                        silence_elapsed += chunk_sec
+                        if silence_elapsed >= wake_cfg.end_silence_seconds:
+                            break
 
-            matched, remainder = match_wake_phrase(
-                text, phrase=wake_cfg.phrase, aliases=wake_cfg.aliases
-            )
-            if not matched:
-                continue
+                self.vad.reset()
+                if (speech_elapsed - silence_elapsed) < wake_cfg.min_speech_seconds:
+                    continue
 
-            if remainder:
-                # One-breath command: "Hey Perla, Chrome khol do"
-                if not is_using_builtin_speakers():
-                    self.cues.play_wake(blocking=False)
-                if self._handle_quick_command(remainder):
-                    continue
-                self._dispatch_user_query(remainder, stt_ms=wake_stt_ms)
-            else:
-                # On MacBook Speakers (no chime played), DO NOT drain capture buffer so words
-                # spoken right after "Hey Perla" during the ~180ms wake check are preserved!
-                if not is_using_builtin_speakers():
-                    self.cues.play_wake(blocking=False)
-                    self.capture.drain()
-                self._hud("listening", "Perla · Listening...", "Bolna shuru karo...")
-                audio = self._record_utterance(
-                    wait_timeout=conv_cfg.initial_timeout,
-                    silence_duration=conv_cfg.silence_duration,
-                )
-                if audio is None:
-                    self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
-                    continue
+                audio = np.concatenate(recorded)
+                if conv_cfg.vad_enabled and self.vad.is_loaded:
+                    if not self.vad.has_speech(
+                        audio, threshold=conv_cfg.vad_threshold, min_speech_ms=160, sample_rate=sr
+                    ):
+                        continue
+
                 stt_t0 = time.monotonic()
-                query = self.stt.transcribe(audio, sample_rate=sr)
-                query_stt_ms = (time.monotonic() - stt_t0) * 1000.0
-                if not query or self._handle_quick_command(query):
-                    if not self._muted_event.is_set():
-                        self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+                text = self.stt.transcribe(audio, sample_rate=sr, fast_wake=True)
+                wake_stt_ms = (time.monotonic() - stt_t0) * 1000.0
+                if not text:
                     continue
-                self._dispatch_user_query(query, stt_ms=query_stt_ms)
+
+                matched, remainder = match_wake_phrase(
+                    text, phrase=wake_cfg.phrase, aliases=wake_cfg.aliases
+                )
+                if not matched:
+                    logger.warning("Wake check unmatched (%dms): %r", int(wake_stt_ms), text)
+                    continue
+
+                if remainder:
+                    # One-breath command: "Hey Perla, Chrome khol do"
+                    if not is_using_builtin_speakers():
+                        self.cues.play_wake(blocking=False)
+                    if self._handle_quick_command(remainder):
+                        continue
+                    self._dispatch_user_query(remainder, stt_ms=wake_stt_ms)
+                else:
+                    # On MacBook Speakers (no chime played), DO NOT drain capture buffer so words
+                    # spoken right after "Hey Perla" during the ~180ms wake check are preserved!
+                    if not is_using_builtin_speakers():
+                        self.cues.play_wake(blocking=False)
+                        self.capture.drain()
+                    self._hud("listening", "Perla · Listening...", "Bolna shuru karo...")
+                    audio = self._record_utterance(
+                        wait_timeout=conv_cfg.initial_timeout,
+                        silence_duration=conv_cfg.silence_duration,
+                    )
+                    if audio is None:
+                        self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+                        continue
+                    stt_t0 = time.monotonic()
+                    query = self.stt.transcribe(audio, sample_rate=sr)
+                    query_stt_ms = (time.monotonic() - stt_t0) * 1000.0
+                    if not query or self._handle_quick_command(query):
+                        if not self._muted_event.is_set():
+                            self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+                        continue
+                    self._dispatch_user_query(query, stt_ms=query_stt_ms)
+            except Exception as exc:
+                logger.exception("Voice worker recovered from error: %s", exc)
+                self.vad.reset()
+                wake_pre_roll.clear()
+                if not self._muted_event.is_set() and not self._stop_event.is_set():
+                    self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}" · ⌥Space talk')
+                time.sleep(0.2)
 
     def _start_voice_stack(self) -> None:
         """Load MLX Whisper, Silero VAD, TTS, CoreAudio mic, HUD, and worker threads AFTER pty.fork()."""
