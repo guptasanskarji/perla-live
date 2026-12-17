@@ -21,6 +21,13 @@ wake:
   model: "hey_perla"
   threshold: 0.5
   inference_framework: "onnx"
+  # Optional streaming openWakeWord ONNX model (80ms frames, ~0.3% idle CPU, zero 0.75s silence wait).
+  # Automatically falls back to Silero VAD + Whisper wake when unset or model file is absent.
+  kws_model_path: null
+  kws_threshold: 0.5
+  kws_cooldown_seconds: 1.5
+  # Skip loading the ~480 MB whisper-small wake_model when a streaming KWS .onnx model is active
+  skip_wake_model_when_kws_ready: true
 
 stt:
   # Engine options:
@@ -28,6 +35,9 @@ stt:
   #   "apple"   - Native macOS 26 SpeechAnalyzer for BOTH live streaming words AND ~110-150ms ultra-fast finalization (Whisper fallback)
   #   "whisper" - Pure Apple Silicon Metal Whisper MLX (no streaming helper)
   engine: "hybrid"
+  # Smart hybrid routing: accepts crisp ~120ms Apple SpeechAnalyzer finals for clean English/commands,
+  # and automatically escalates Hinglish/ambiguous/low-confidence utterances to Whisper large-v3-turbo.
+  smart_hybrid: true
   streaming_partials: true
   apple_locale: "en_IN"
   # Apple Silicon Metal Whisper — runs ONLY when you speak (0% CPU while idle)
@@ -37,6 +47,8 @@ stt:
   model: "mlx-community/whisper-large-v3-turbo"
   # Fast lightweight model kept warm in memory solely for standby "Hey Perla" checks (~150ms)
   wake_model: "mlx-community/whisper-small-mlx"
+  # Automatically unload idle Whisper weights after N seconds (0 = keep warm; set e.g. 300 on 8GB RAM/battery)
+  idle_unload_seconds: 0
   # null = auto-detect English & Hindi accurately (Devanagari is automatically romanized to Hinglish)
   language: null
   # "transcribe" with language="en" runs a single fast encoder pass for Roman English/Hinglish;

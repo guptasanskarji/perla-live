@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -135,6 +137,7 @@ class FasterWhisperEngine:
         wake_prompt: Optional[str] = "Hey Perla, Perla.",
         device: str = "auto",
         compute_type: str = "auto",
+        idle_unload_seconds: float = 0.0,
     ) -> None:
         self.model = model
         self.wake_model = wake_model
@@ -146,6 +149,7 @@ class FasterWhisperEngine:
         self.wake_prompt = wake_prompt
         self.device = device
         self.compute_type = compute_type
+        self.idle_unload_seconds = max(0.0, float(idle_unload_seconds))
 
         self._resolved_model: str = map_mlx_model_to_faster_whisper(model)
         self._resolved_wake_model: str = (
@@ -156,6 +160,7 @@ class FasterWhisperEngine:
         self._primary_model: Any = None
         self._wake_model_inst: Any = None
         self._loaded = False
+        self._last_used_at: float = 0.0
 
     def load(self) -> None:
         """Load primary (and optional wake) CTranslate2 Whisper models into memory."""
@@ -190,6 +195,7 @@ class FasterWhisperEngine:
             self._wake_model_inst = self._primary_model
 
         self._loaded = True
+        self._last_used_at = time.monotonic()
         logger.info(
             "FasterWhisperEngine ready (model=%s, wake_model=%s, device=%s, compute_type=%s)",
             self._resolved_model,
@@ -197,6 +203,26 @@ class FasterWhisperEngine:
             dev,
             ctype,
         )
+
+    def unload_models(self) -> bool:
+        """Release loaded CTranslate2 Whisper models from RAM when idle."""
+        if not self._loaded and self._primary_model is None and self._wake_model_inst is None:
+            return False
+        self._primary_model = None
+        self._wake_model_inst = None
+        self._loaded = False
+        gc.collect()
+        logger.info("Unloaded idle FasterWhisperEngine models to reclaim RAM")
+        return True
+
+    def maybe_unload_if_idle(self, now: Optional[float] = None) -> bool:
+        """Unload cached models when idle longer than ``idle_unload_seconds`` (0 disables)."""
+        if self.idle_unload_seconds <= 0.0 or not self._loaded or self._last_used_at <= 0.0:
+            return False
+        current = time.monotonic() if now is None else float(now)
+        if (current - self._last_used_at) >= self.idle_unload_seconds:
+            return self.unload_models()
+        return False
 
     def transcribe(
         self,
@@ -207,6 +233,7 @@ class FasterWhisperEngine:
         """Transcribe int16 or float32 mono audio and apply hallucination + Hinglish filters."""
         if not self._loaded or self._primary_model is None:
             self.load()
+        self._last_used_at = time.monotonic()
 
         arr = np.asarray(audio)
         if arr.size == 0:

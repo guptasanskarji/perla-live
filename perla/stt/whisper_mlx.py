@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import re
 import sys
 import threading
+import time
 from typing import Any, Optional
 
 import numpy as np
@@ -407,6 +409,21 @@ class _DualModelCache:
             cls._installed = True
             logger.debug("Installed dual-model RAM cache on mlx_whisper.transcribe.ModelHolder")
 
+    @classmethod
+    def clear(cls) -> int:
+        """Drop all cached MLX Whisper model weights from RAM and reset ModelHolder."""
+        with cls._lock:
+            count = len(cls._models)
+            cls._models.clear()
+        mod = sys.modules.get("mlx_whisper.transcribe")
+        if mod is not None and hasattr(mod, "ModelHolder"):
+            try:
+                mod.ModelHolder.model = None
+                mod.ModelHolder.model_path = None
+            except Exception:
+                pass
+        return count
+
 
 class WhisperMLXEngine:
     """Apple Silicon Metal Whisper wrapper supporting dual wake/primary models and Hinglish translation."""
@@ -421,6 +438,7 @@ class WhisperMLXEngine:
         romanize_devanagari: bool = True,
         initial_prompt: Optional[str] = None,
         wake_prompt: Optional[str] = "Hey Perla, Perla.",
+        idle_unload_seconds: float = 0.0,
     ) -> None:
         self.model = model
         self.wake_model = wake_model
@@ -430,10 +448,12 @@ class WhisperMLXEngine:
         self.romanize_devanagari = bool(romanize_devanagari)
         self.initial_prompt = initial_prompt
         self.wake_prompt = wake_prompt
+        self.idle_unload_seconds = max(0.0, float(idle_unload_seconds))
         self._mlx_whisper: Any = None
         self._model_path: str = model
         self._wake_model_path: Optional[str] = wake_model
         self._loaded = False
+        self._last_used_at: float = 0.0
 
     @staticmethod
     def _resolve_local_model(repo_or_path: str) -> str:
@@ -490,7 +510,37 @@ class WhisperMLXEngine:
             self._wake_model_path = self._model_path
 
         self._loaded = True
+        self._last_used_at = time.monotonic()
         logger.info("WhisperMLXEngine ready (model=%s, wake_model=%s)", self.model, self.wake_model)
+
+    def unload_models(self) -> bool:
+        """Release cached Whisper MLX weights and Metal cache to reclaim RAM when idle."""
+        if not self._loaded:
+            return False
+        _DualModelCache.clear()
+        self._loaded = False
+        gc.collect()
+        try:
+            import mlx.core as mx
+
+            clear_fn = getattr(mx, "clear_cache", None)
+            if callable(clear_fn):
+                clear_fn()
+            elif hasattr(mx, "metal") and callable(getattr(mx.metal, "clear_cache", None)):
+                mx.metal.clear_cache()
+        except Exception:
+            pass
+        logger.info("Unloaded idle WhisperMLXEngine models to reclaim RAM")
+        return True
+
+    def maybe_unload_if_idle(self, now: Optional[float] = None) -> bool:
+        """Unload cached models when idle longer than ``idle_unload_seconds`` (0 disables)."""
+        if self.idle_unload_seconds <= 0.0 or not self._loaded or self._last_used_at <= 0.0:
+            return False
+        current = time.monotonic() if now is None else float(now)
+        if (current - self._last_used_at) >= self.idle_unload_seconds:
+            return self.unload_models()
+        return False
 
     def transcribe(
         self,
@@ -501,6 +551,7 @@ class WhisperMLXEngine:
         """Transcribe int16 or float32 mono audio and apply hallucination + Hinglish filters."""
         if not self._loaded or self._mlx_whisper is None:
             self.load()
+        self._last_used_at = time.monotonic()
 
         arr = np.asarray(audio)
         if arr.size == 0:

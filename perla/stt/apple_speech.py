@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -19,6 +20,466 @@ from perla.stt.whisper_mlx import WhisperMLXEngine, filter_segments
 logger = logging.getLogger(__name__)
 
 _DEFAULT_BINARY = Path(__file__).resolve().parent.parent.parent / "ui" / "perla-stt"
+
+_ASCII_WORD_RE = re.compile(r"[a-zA-Z0-9']+")
+_NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
+_VOWEL_RE = re.compile(r"[aeiouy]")
+
+# Roman-Hinglish vocabulary tokens that should always escalate to Whisper large-v3-turbo.
+_HINGLISH_CUE_TOKENS: frozenset[str] = frozenset(
+    {
+        "karo",
+        "kar",
+        "karna",
+        "kardo",
+        "krdo",
+        "karne",
+        "karta",
+        "karti",
+        "batao",
+        "bata",
+        "bataiye",
+        "dekho",
+        "dekh",
+        "samjhao",
+        "samajh",
+        "kholo",
+        "khol",
+        "band",
+        "chalu",
+        "chalao",
+        "lagao",
+        "likho",
+        "padho",
+        "bhejo",
+        "sunao",
+        "suno",
+        "ruko",
+        "chup",
+        "yaar",
+        "bhai",
+        "dost",
+        "kya",
+        "hai",
+        "hain",
+        "tha",
+        "thi",
+        "the",
+        "nahi",
+        "na",
+        "haan",
+        "han",
+        "aur",
+        "toh",
+        "matlab",
+        "mera",
+        "meri",
+        "mere",
+        "tera",
+        "tumhara",
+        "apna",
+        "apne",
+        "isko",
+        "usko",
+        "usse",
+        "yeh",
+        "ye",
+        "woh",
+        "wo",
+        "mein",
+        "par",
+        "pe",
+        "ka",
+        "ki",
+        "ke",
+        "ko",
+        "se",
+        "abhi",
+        "kal",
+        "aaj",
+        "subah",
+        "shaam",
+        "raat",
+        "kitna",
+        "kitni",
+        "kitne",
+        "kaise",
+        "kab",
+        "kahan",
+        "kyun",
+        "kyunki",
+        "baad",
+        "pehle",
+        "thoda",
+        "zyada",
+        "bahut",
+        "acha",
+        "accha",
+        "theek",
+        "thik",
+        "sahi",
+        "galat",
+        "chahiye",
+        "hoga",
+        "hogi",
+        "wala",
+        "wali",
+        "wale",
+        "dijiye",
+        "dena",
+        "lena",
+        "jana",
+        "jao",
+        "aana",
+        "bol",
+        "bolo",
+        "yaad",
+        "dilana",
+        "padhai",
+        "bas",
+        "ek",
+        "teen",
+        "paanch",
+        "das",
+        "bees",
+        "aadha",
+        "ghanta",
+        "kaunsa",
+        "kuch",
+        "sab",
+        "phir",
+        "fir",
+        "lekin",
+        "magar",
+        "sirf",
+        "bilkul",
+        "zaroor",
+        "paani",
+        "peena",
+        "kholna",
+        "bandh",
+        "rakho",
+        "rakhna",
+        "hatao",
+        "mitao",
+        "dikhao",
+        "nikalo",
+        "dalo",
+        "daalo",
+    }
+)
+
+# Known Apple en_IN phonetic garbles of Hinglish phrases that must escalate to Whisper.
+_SUSPICIOUS_GARBLE_PHRASES: tuple[str, ...] = (
+    "scream decor",
+    "screen decor",
+    "cold dough",
+    "some jow",
+    "carol",
+    "challow",
+    "so joe",
+    "go to select",
+    "go to slip",
+    "go to sleek",
+)
+
+# Single-word control/reply tokens safe to accept immediately on Apple Speech fast-path.
+_SAFE_SINGLE_WORDS: frozenset[str] = frozenset(
+    {
+        "yes",
+        "no",
+        "ok",
+        "okay",
+        "stop",
+        "cancel",
+        "confirm",
+        "mute",
+        "unmute",
+        "pause",
+        "play",
+        "louder",
+        "quieter",
+        "refresh",
+        "reload",
+        "undo",
+        "redo",
+        "copy",
+        "paste",
+        "continue",
+        "done",
+        "sure",
+        "hello",
+        "hi",
+        "thanks",
+        "help",
+    }
+)
+
+# Clear English command / question starters safe for crisp 2+ word utterances.
+_ENGLISH_COMMAND_STARTERS: frozenset[str] = frozenset(
+    {
+        "open",
+        "close",
+        "switch",
+        "check",
+        "show",
+        "explain",
+        "summarize",
+        "what",
+        "whats",
+        "what's",
+        "how",
+        "why",
+        "when",
+        "where",
+        "who",
+        "can",
+        "could",
+        "would",
+        "please",
+        "set",
+        "start",
+        "stop",
+        "run",
+        "create",
+        "delete",
+        "list",
+        "read",
+        "write",
+        "fix",
+        "debug",
+        "search",
+        "find",
+        "tell",
+        "remind",
+        "play",
+        "pause",
+        "scroll",
+        "click",
+        "volume",
+        "mute",
+        "unmute",
+        "turn",
+        "enable",
+        "disable",
+        "take",
+        "copy",
+        "paste",
+        "lock",
+        "sleep",
+        "go",
+        "brief",
+        "study",
+        "focus",
+        "normal",
+        "next",
+        "previous",
+        "weather",
+        "battery",
+        "time",
+        "date",
+        "git",
+        "pytest",
+        "python",
+        "help",
+        "hello",
+        "hi",
+        "hey",
+        "thanks",
+        "thank",
+        "look",
+        "inspect",
+        "capture",
+        "save",
+        "cancel",
+        "add",
+        "remove",
+        "remember",
+        "forget",
+        "rewrite",
+        "draft",
+    }
+)
+
+_ALLOWED_VOWELLESS_TOKENS: frozenset[str] = frozenset(
+    {
+        "npm",
+        "git",
+        "sql",
+        "cpu",
+        "gpu",
+        "ram",
+        "ssh",
+        "cli",
+        "api",
+        "url",
+        "pdf",
+        "csv",
+        "tsv",
+        "xml",
+        "html",
+        "css",
+        "js",
+        "ts",
+        "py",
+        "md",
+        "pr",
+        "ui",
+        "ux",
+        "os",
+        "io",
+        "id",
+        "ok",
+        "tv",
+        "vs",
+        "db",
+        "ip",
+        "http",
+        "https",
+        "llm",
+        "stt",
+        "tts",
+        "vad",
+        "aec",
+        "pty",
+        "hud",
+        "kws",
+        "pptx",
+        "xlsx",
+        "docx",
+        "txt",
+        "sh",
+        "zsh",
+        "rgb",
+        "led",
+        "fps",
+        "ms",
+        "kb",
+        "mb",
+        "gb",
+        "tb",
+        "pm",
+        "am",
+        "mr",
+        "mrs",
+        "dr",
+        "st",
+        "nd",
+        "rd",
+        "th",
+        "etc",
+        "btw",
+        "fyi",
+        "wip",
+        "tbd",
+        "sdk",
+        "jdk",
+        "aws",
+        "gcp",
+        "k8s",
+        "ci",
+        "cd",
+        "qa",
+        "hr",
+        "ml",
+        "dl",
+        "rl",
+        "nlp",
+        "cv",
+        "vr",
+        "mp3",
+        "mp4",
+        "png",
+        "jpg",
+        "svg",
+        "gz",
+        "dmg",
+        "cmd",
+        "pwd",
+        "ls",
+        "rm",
+        "mv",
+        "cp",
+        "rg",
+        "fd",
+        "jq",
+        "gh",
+        "npx",
+        "tsx",
+        "jsx",
+        "c",
+        "r",
+        "x",
+        "z",
+    }
+)
+
+
+def should_accept_apple_final(
+    text: str,
+    confidence: Optional[float] = None,
+    min_confidence: float = 0.72,
+) -> bool:
+    """Decide whether Apple SpeechAnalyzer's ~120ms final can be accepted immediately in hybrid mode.
+
+    Returns ``True`` for clean English commands/sentences with solid confidence and no
+    Hinglish code-switch cues or suspicious garble; returns ``False`` to escalate to
+    ``whisper-large-v3-turbo``.
+    """
+    cleaned = filter_segments(text or "", strict_segments=False)
+    if not cleaned:
+        return False
+
+    if confidence is not None:
+        try:
+            if float(confidence) < float(min_confidence):
+                return False
+        except (TypeError, ValueError):
+            return False
+
+    # Any non-ASCII / Devanagari / foreign script -> escalate to Whisper + romanizer
+    if _NON_ASCII_RE.search(cleaned):
+        return False
+
+    lower = cleaned.lower()
+    for bad in _SUSPICIOUS_GARBLE_PHRASES:
+        if bad in lower:
+            return False
+
+    words = _ASCII_WORD_RE.findall(lower)
+    if not words:
+        return False
+
+    # Escalate immediately if any Roman-Hinglish cue token appears (note: "the" is English, not Hinglish!)
+    hinglish_check = _HINGLISH_CUE_TOKENS - {"the"}
+    for tok in words:
+        if tok in hinglish_check:
+            return False
+
+    # Catch Hinglish "khol do" / "kar do" / "bol do" where bare "do" appears at sentence end
+    if len(words) >= 2 and words[-1] == "do" and words[0] not in {"how", "what", "why", "can", "to", "i", "we", "you", "they", "please"}:
+        return False
+
+    # Check for garbled consonant-only tokens (excluding numbers and known tech acronyms)
+    for tok in words:
+        plain = tok.replace("'", "")
+        if not plain or plain.isdigit() or any(ch.isdigit() for ch in plain):
+            continue
+        if len(plain) >= 3 and not _VOWEL_RE.search(plain) and plain not in _ALLOWED_VOWELLESS_TOKENS:
+            return False
+
+    # Single-word utterances: only accept unambiguous control/reply words
+    if len(words) == 1:
+        return words[0] in _SAFE_SINGLE_WORDS
+
+    # Two-word utterances: only accept clear English command/control phrases
+    if len(words) == 2:
+        if words[0] in _ENGLISH_COMMAND_STARTERS or words[1] in {"mode", "up", "down", "on", "off", "back", "forward", "status"}:
+            return True
+        return False
+
+    # 3+ word clean ASCII English utterance with no Hinglish cues or garble
+    return True
 
 
 def _to_pcm16_16k(audio: np.ndarray, sample_rate: int = 16000) -> bytes:
@@ -71,6 +532,7 @@ class AppleSpeechStreamSession:
         self.finalize_ms: Optional[int] = None
         self.latest_partial: str = ""
         self.final_text: str = ""
+        self.final_confidence: Optional[float] = None
         self.error: Optional[str] = None
 
     def start(self) -> bool:
@@ -133,6 +595,11 @@ class AppleSpeechStreamSession:
                 elif ev_type == "final":
                     text = str(msg.get("text") or "").strip()
                     self.final_text = text
+                    if msg.get("confidence") is not None:
+                        try:
+                            self.final_confidence = float(msg["confidence"])
+                        except (TypeError, ValueError):
+                            self.final_confidence = None
                     if msg.get("finalize_ms") is not None:
                         self.finalize_ms = int(msg["finalize_ms"])
                     self._done_event.set()
@@ -243,18 +710,21 @@ class AppleSpeechSTTEngine:
         locale: str = "en_IN",
         engine_mode: str = "hybrid",
         streaming_partials: bool = True,
+        smart_hybrid: bool = True,
         fallback: Optional[WhisperMLXEngine] = None,
     ) -> None:
         self.binary_path = Path(binary_path) if binary_path is not None else _DEFAULT_BINARY
         self.locale = locale
         self.engine_mode = (engine_mode or "hybrid").strip().lower()
         self.streaming_partials = bool(streaming_partials)
+        self.smart_hybrid = bool(smart_hybrid)
         self.fallback = fallback
 
         self._available: Optional[bool] = None
         self._resolved_locale: str = locale
         self._installed_locales: list[str] = []
         self._availability_detail: str = ""
+        self.last_route: str = ""
 
     # Proxy dynamic Whisper properties so PerlaLivePTY.reload_config() stays drop-in compatible
     @property
@@ -264,6 +734,30 @@ class AppleSpeechSTTEngine:
     @property
     def wake_model(self) -> Optional[str]:
         return self.fallback.wake_model if self.fallback is not None else None
+
+    @wake_model.setter
+    def wake_model(self, value: Optional[str]) -> None:
+        if self.fallback is not None:
+            self.fallback.wake_model = value
+
+    @property
+    def idle_unload_seconds(self) -> float:
+        return self.fallback.idle_unload_seconds if self.fallback is not None else 0.0
+
+    @idle_unload_seconds.setter
+    def idle_unload_seconds(self, value: float) -> None:
+        if self.fallback is not None:
+            self.fallback.idle_unload_seconds = max(0.0, float(value))
+
+    def unload_models(self) -> bool:
+        if self.fallback is not None and hasattr(self.fallback, "unload_models"):
+            return bool(self.fallback.unload_models())
+        return False
+
+    def maybe_unload_if_idle(self, now: Optional[float] = None) -> bool:
+        if self.fallback is not None and hasattr(self.fallback, "maybe_unload_if_idle"):
+            return bool(self.fallback.maybe_unload_if_idle(now=now))
+        return False
 
     @property
     def language(self) -> Optional[str]:
@@ -463,6 +957,7 @@ class AppleSpeechSTTEngine:
         sample_rate: int = 16000,
         fast_wake: bool = False,
         stream_final: Optional[str] = None,
+        stream_confidence: Optional[float] = None,
     ) -> str:
         """Transcribe utterance using configured engine mode with seamless Whisper MLX fallback."""
         t0 = time.monotonic()
@@ -470,6 +965,7 @@ class AppleSpeechSTTEngine:
         # Standby wake-phrase check stays on warm ~150ms whisper-small-mlx so Hinglish
         # one-breath commands ("Hey Perla, Chrome khol do") preserve 100% accuracy.
         if fast_wake:
+            self.last_route = "whisper_wake"
             if self.fallback is not None:
                 return self.fallback.transcribe(audio, sample_rate=sample_rate, fast_wake=True)
             return self._transcribe_apple_oneshot(audio, sample_rate=sample_rate)
@@ -477,6 +973,7 @@ class AppleSpeechSTTEngine:
         mode = self.engine_mode
 
         if mode == "whisper":
+            self.last_route = "whisper"
             if self.fallback is not None:
                 return self.fallback.transcribe(audio, sample_rate=sample_rate, fast_wake=False)
             return ""
@@ -485,27 +982,45 @@ class AppleSpeechSTTEngine:
 
         if mode == "apple":
             if cleaned_stream:
+                self.last_route = "apple_stream"
                 logger.debug("Apple Speech stream final reused in %.1fms", (time.monotonic() - t0) * 1000.0)
                 return cleaned_stream
             apple_text = self._transcribe_apple_oneshot(audio, sample_rate=sample_rate)
             if apple_text:
+                self.last_route = "apple_oneshot"
                 return apple_text
             if self.fallback is not None:
+                self.last_route = "whisper_fallback"
                 logger.info("Apple Speech empty/unavailable; seamlessly falling back to Whisper MLX")
                 return self.fallback.transcribe(audio, sample_rate=sample_rate, fast_wake=False)
             return ""
 
         # mode == "hybrid" (default):
-        # Live words already streamed to HUD via macOS 26 SpeechAnalyzer; finalize with
-        # Whisper MLX for full English + Hinglish accuracy, falling back to Apple stream if needed.
+        # Smart hybrid routing accepts crisp ~120ms Apple SpeechAnalyzer finals for clean English
+        # & commands, while automatically escalating Hinglish/ambiguous/low-confidence utterances
+        # to Whisper large-v3-turbo.
+        if self.smart_hybrid and cleaned_stream and should_accept_apple_final(
+            cleaned_stream, confidence=stream_confidence
+        ):
+            self.last_route = "apple_smart_hybrid"
+            logger.debug(
+                "Smart hybrid accepted Apple Speech final in %.1fms: %r",
+                (time.monotonic() - t0) * 1000.0,
+                cleaned_stream,
+            )
+            return cleaned_stream
+
         if self.fallback is not None:
             try:
                 whisper_text = self.fallback.transcribe(audio, sample_rate=sample_rate, fast_wake=False)
                 if whisper_text:
+                    self.last_route = "whisper_hybrid_escalated"
                     return whisper_text
             except Exception as exc:
                 logger.warning("Whisper MLX finalization failed (%s); falling back to Apple Speech", exc)
 
         if cleaned_stream:
+            self.last_route = "apple_fallback"
             return cleaned_stream
+        self.last_route = "apple_oneshot"
         return self._transcribe_apple_oneshot(audio, sample_rate=sample_rate)

@@ -33,15 +33,21 @@ class WakeConfig:
     model: str = "hey_perla"
     threshold: float = 0.5
     inference_framework: str = "onnx"
+    kws_model_path: Optional[str] = None
+    kws_threshold: float = 0.5
+    kws_cooldown_seconds: float = 1.5
+    skip_wake_model_when_kws_ready: bool = True
 
 
 @dataclass
 class STTConfig:
     engine: str = "hybrid"
+    smart_hybrid: bool = True
     streaming_partials: bool = True
     apple_locale: str = "en_IN"
     model: str = "mlx-community/whisper-large-v3-turbo"
     wake_model: Optional[str] = "mlx-community/whisper-small-mlx"
+    idle_unload_seconds: float = 0.0
     batch_size: int = 12
     language: Optional[str] = None
     task: str = "transcribe"

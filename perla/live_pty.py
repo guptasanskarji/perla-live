@@ -48,12 +48,14 @@ from perla.audio.capture import AudioCapture
 from perla.audio.cues import AudioCues
 from perla.audio.playback import AudioPlayback
 from perla.audio.vad import SileroVAD
+from perla.audio.wake_word import StreamingWakeWordDetector
 from perla.brain import StandaloneBrain, is_standalone_backend
 from perla.config import PerlaConfig, load_config
 from perla.gateway.claude_watcher import ClaudeTranscriptWatcher
 from perla.gateway.multi_cli import MultiCLIGateway
 from perla.memory import PersonalMemoryManager
 from perla.stt.apple_speech import AppleSpeechSTTEngine
+from perla.stt.endpointing import compute_adaptive_silence_timeout
 from perla.stt.whisper_mlx import WhisperMLXEngine
 from perla.tts.backchannels import BackchannelBank, BackchannelTimer
 from perla.tts.edge_tts_engine import EdgeTTSEngine
@@ -411,6 +413,7 @@ class PerlaLivePTY:
         self._turn_stt_ms: Optional[float] = None
         self._turn_sent_ts: float = 0.0
         self._last_stream_final: Optional[str] = None
+        self._last_stream_confidence: Optional[float] = None
         self._last_stream_finalize_ms: Optional[float] = None
         self._active_backchannel: Optional[BackchannelTimer] = None
         self._backchannel_lock = threading.Lock()
@@ -469,6 +472,15 @@ class PerlaLivePTY:
         self.playback = AudioPlayback()
         self.cues = AudioCues(config.cues, self.playback, base_dir)
         self.vad = SileroVAD(base_dir=base_dir, sample_rate=config.audio.sample_rate)
+        self.kws = StreamingWakeWordDetector(
+            model_path=config.wake.kws_model_path,
+            base_dir=base_dir,
+            threshold=config.wake.kws_threshold,
+            cooldown_seconds=config.wake.kws_cooldown_seconds,
+            sample_rate=config.audio.sample_rate,
+            frame_samples=config.audio.chunk_size,
+            inference_framework=config.wake.inference_framework,
+        )
         self.hud = PerlaHUD(
             base_dir=base_dir,
             enabled=config.ui.enabled,
@@ -489,6 +501,7 @@ class PerlaLivePTY:
                 romanize_devanagari=config.stt.romanize_devanagari,
                 initial_prompt=config.stt.initial_prompt,
                 wake_prompt=wake_short,
+                idle_unload_seconds=config.stt.idle_unload_seconds,
             )
         else:
             whisper_stt = WhisperMLXEngine(
@@ -500,12 +513,14 @@ class PerlaLivePTY:
                 romanize_devanagari=config.stt.romanize_devanagari,
                 initial_prompt=config.stt.initial_prompt,
                 wake_prompt=wake_short,
+                idle_unload_seconds=config.stt.idle_unload_seconds,
             )
             self.stt = AppleSpeechSTTEngine(
                 binary_path=base_dir / "ui" / "perla-stt",
                 locale=config.stt.apple_locale,
                 engine_mode=config.stt.engine,
                 streaming_partials=config.stt.streaming_partials,
+                smart_hybrid=config.stt.smart_hybrid,
                 fallback=whisper_stt,
             )
         self.tts = self._init_tts(config)
@@ -583,6 +598,7 @@ class PerlaLivePTY:
             old_mode = self.stt.engine_mode
             self.stt.engine_mode = (new_cfg.stt.engine or "hybrid").strip().lower()
             self.stt.streaming_partials = bool(new_cfg.stt.streaming_partials)
+            self.stt.smart_hybrid = bool(new_cfg.stt.smart_hybrid)
             self.stt.locale = new_cfg.stt.apple_locale
             if (
                 self.stt.engine_mode in ("apple", "hybrid")
@@ -593,6 +609,10 @@ class PerlaLivePTY:
         self.stt.task = new_cfg.stt.task
         self.stt.romanize_devanagari = new_cfg.stt.romanize_devanagari
         self.stt.initial_prompt = new_cfg.stt.initial_prompt
+        if hasattr(self.stt, "idle_unload_seconds"):
+            self.stt.idle_unload_seconds = max(0.0, float(new_cfg.stt.idle_unload_seconds))
+        self.kws.threshold = float(new_cfg.wake.kws_threshold)
+        self.kws.cooldown_seconds = max(0.0, float(new_cfg.wake.kws_cooldown_seconds))
         new_wake_tokens = new_cfg.wake.phrase.strip().split()
         if new_wake_tokens:
             self.stt.wake_prompt = f"{new_cfg.wake.phrase.strip().title()}, {new_wake_tokens[-1].title()}."
@@ -1549,19 +1569,42 @@ class PerlaLivePTY:
             return p_remainder, extra_ms
         return fast_remainder, extra_ms
 
+    def _prepare_kws_and_wake_model(self) -> bool:
+        """Initialize optional streaming KWS model; skip 480MB wake_model when KWS is active."""
+        ready = self.kws.load()
+        skipped_wake_model = False
+        if ready and self.config.wake.skip_wake_model_when_kws_ready:
+            if hasattr(self.stt, "wake_model"):
+                self.stt.wake_model = None
+                skipped_wake_model = True
+            logger.info(
+                "Streaming KWS active (%s); skipped loading secondary whisper wake_model to save ~480MB RAM",
+                self.kws.status_detail,
+            )
+        log_event(
+            "kws_init",
+            ready=ready,
+            skipped_wake_model=skipped_wake_model,
+            detail=self.kws.status_detail,
+        )
+        return ready
+
     def _transcribe_utterance(
         self,
         audio: np.ndarray,
         sample_rate: int,
         stream_final: Optional[str] = None,
+        stream_confidence: Optional[float] = None,
     ) -> str:
         """Transcribe recorded audio, passing any live-streamed Apple Speech final when supported."""
         if isinstance(self.stt, AppleSpeechSTTEngine):
+            conf = self._last_stream_confidence if stream_confidence is None else stream_confidence
             return self.stt.transcribe(
                 audio,
                 sample_rate=sample_rate,
                 fast_wake=False,
                 stream_final=stream_final,
+                stream_confidence=conf,
             )
         return self.stt.transcribe(audio, sample_rate=sample_rate)
 
@@ -1570,6 +1613,7 @@ class PerlaLivePTY:
         wait_timeout: float,
         silence_duration: float,
         initial_chunks: Optional[list[np.ndarray]] = None,
+        pre_roll_chunks: Optional[list[np.ndarray]] = None,
     ) -> Optional[np.ndarray]:
         """Record speech until user pauses; streams live partial words to HUD when enabled."""
         cfg = self.config
@@ -1580,14 +1624,15 @@ class PerlaLivePTY:
         max_sec = cfg.conversation.max_listen_seconds
 
         self._last_stream_final = None
+        self._last_stream_confidence = None
         self._last_stream_finalize_ms = None
 
         self.vad.reset()
         speech_started = bool(initial_chunks)
         onset_frames = 0
         recorded: list[np.ndarray] = list(initial_chunks) if initial_chunks else []
-        pre_roll: list[np.ndarray] = []
         max_pre_roll = max(1, int(0.4 / chunk_sec))
+        pre_roll: list[np.ndarray] = list(pre_roll_chunks[-max_pre_roll:]) if pre_roll_chunks else []
         wait_elapsed = 0.0
         silence_elapsed = 0.0
         speech_elapsed = len(recorded) * chunk_sec
@@ -1673,8 +1718,11 @@ class PerlaLivePTY:
                         silence_elapsed = 0.0
                     else:
                         silence_elapsed += chunk_sec
-                    effective_silence = (
-                        min(silence_duration, 0.80) if speech_elapsed < 3.5 else silence_duration
+                    effective_silence = compute_adaptive_silence_timeout(
+                        partial_text=last_partial_sent[0],
+                        speech_duration=speech_elapsed,
+                        base_short=min(silence_duration, 0.80),
+                        base_long=silence_duration,
                     )
                     if (silence_elapsed + 1e-6) >= effective_silence or speech_elapsed >= max_sec:
                         break
@@ -1696,12 +1744,21 @@ class PerlaLivePTY:
         finally:
             recording_active[0] = False
             if stream_session is not None:
-                if completed_speech and (cfg.stt.engine or "hybrid").strip().lower() == "apple":
+                engine_mode = (cfg.stt.engine or "hybrid").strip().lower()
+                if completed_speech and engine_mode == "apple":
                     t_fin = time.monotonic()
                     self._last_stream_final = stream_session.finish(timeout=2.5) or None
+                    self._last_stream_confidence = getattr(stream_session, "final_confidence", None)
+                    self._last_stream_finalize_ms = (time.monotonic() - t_fin) * 1000.0
+                elif completed_speech and engine_mode == "hybrid" and cfg.stt.smart_hybrid:
+                    # Smart hybrid: finalize Apple Speech (~120ms) so clean English skips ~1.8s Whisper pass
+                    t_fin = time.monotonic()
+                    fin_text = stream_session.finish(timeout=0.5)
+                    self._last_stream_final = (fin_text or stream_session.latest_partial or "").strip() or None
+                    self._last_stream_confidence = getattr(stream_session, "final_confidence", None)
                     self._last_stream_finalize_ms = (time.monotonic() - t_fin) * 1000.0
                 else:
-                    # Hybrid mode: keep latest live partial as fallback & abort helper immediately (0ms delay)
+                    # Non-smart hybrid / cancelled: keep latest live partial as fallback & abort immediately
                     if completed_speech and stream_session.latest_partial:
                         self._last_stream_final = stream_session.latest_partial
                     stream_session.abort()
@@ -1890,7 +1947,9 @@ class PerlaLivePTY:
                     self._dispatch_user_query(text, stt_ms=stt_ms)
                     continue
 
-                # 2) Ultra-low-CPU standby waiting for "Hey Perla" (320ms pre-roll + auto-resetting Silero VAD)
+                # 2) Ultra-low-CPU standby waiting for "Hey Perla"
+                #    Mode A: Streaming KWS (.onnx) -> 80ms frame scoring + zero 0.75s silence wait!
+                #    Mode B: Automatic fallback -> 320ms pre-roll + auto-resetting Silero VAD + Whisper wake
                 chunk = self.capture.read_chunk()
                 if chunk is None:
                     time.sleep(0.01)
@@ -1899,6 +1958,58 @@ class PerlaLivePTY:
                 wake_pre_roll.append(chunk)
                 if len(wake_pre_roll) > max_wake_pre_roll:
                     wake_pre_roll.pop(0)
+
+                if self.kws.is_ready:
+                    kws_hit, kws_score = self.kws.process_frame(chunk)
+                    if not kws_hit:
+                        idle_silence_chunks += 1
+                        if idle_silence_chunks >= vad_reset_chunks:
+                            idle_silence_chunks = 0
+                            if hasattr(self.stt, "maybe_unload_if_idle"):
+                                self.stt.maybe_unload_if_idle()
+                        continue
+
+                    idle_silence_chunks = 0
+                    handoff_pre_roll = list(wake_pre_roll)
+                    wake_pre_roll.clear()
+                    logger.info("Streaming KWS triggered (score=%.3f)", kws_score)
+                    log_event("kws_wake", score=round(kws_score, 3))
+                    if not is_using_builtin_speakers():
+                        self.cues.play_wake(blocking=False)
+                        self.capture.drain()
+                    self._hud("listening", "Perla · Listening...", "Bolna shuru karo...")
+                    audio = self._record_utterance(
+                        wait_timeout=conv_cfg.initial_timeout,
+                        silence_duration=conv_cfg.silence_duration,
+                        pre_roll_chunks=handoff_pre_roll,
+                    )
+                    if audio is None:
+                        logger.warning("Dropped utterance (%s)", "kws_post_wake_no_speech")
+                        self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+                        continue
+                    preview = self._last_stream_final
+                    fin_ms = self._last_stream_finalize_ms or 0.0
+                    self._hud("processing", "Perla · Transcribing...", preview or "Typing your prompt...")
+                    stt_t0 = time.monotonic()
+                    query = self._transcribe_utterance(audio, sample_rate=sr, stream_final=preview)
+                    query_stt_ms = fin_ms + (time.monotonic() - stt_t0) * 1000.0
+                    if not query:
+                        if not self._muted_event.is_set():
+                            self._hud("action", "Perla · Didn't catch that", "Dobara bol do...")
+                        continue
+                    # Strip leading wake phrase if rolling pre-roll included the tail of "Hey Perla"
+                    w_matched, w_rem = match_wake_phrase(
+                        query, phrase=wake_cfg.phrase, aliases=wake_cfg.aliases
+                    )
+                    if w_matched:
+                        query = w_rem
+                    if not query:
+                        self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+                        continue
+                    if self._handle_quick_command(query):
+                        continue
+                    self._dispatch_user_query(query, stt_ms=query_stt_ms)
+                    continue
 
                 if not self._is_speech_chunk(
                     chunk,
@@ -1910,6 +2021,8 @@ class PerlaLivePTY:
                     if idle_silence_chunks >= vad_reset_chunks:
                         self.vad.reset()
                         idle_silence_chunks = 0
+                        if hasattr(self.stt, "maybe_unload_if_idle"):
+                            self.stt.maybe_unload_if_idle()
                     continue
 
                 idle_silence_chunks = 0
@@ -2056,6 +2169,7 @@ class PerlaLivePTY:
                 mode=self.modes.name,
             )
 
+            self._prepare_kws_and_wake_model()
             self.stt.load()
             if self.config.conversation.vad_enabled:
                 self.vad.load()
