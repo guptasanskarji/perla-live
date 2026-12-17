@@ -243,6 +243,8 @@ class PerlaLivePTY:
             chunk_size=config.audio.chunk_size,
             device=config.audio.device,
             prefer_builtin_mic=config.audio.prefer_builtin_mic,
+            hardware_aec=config.audio.hardware_aec,
+            aec_binary=base_dir / "ui" / "perla-aec",
         )
         self.playback = AudioPlayback()
         self.cues = AudioCues(config.cues, self.playback, base_dir)

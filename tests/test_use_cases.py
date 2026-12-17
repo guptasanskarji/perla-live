@@ -81,6 +81,7 @@ class TestUserConfigContract:
         assert cfg.conversation.barge_in_speaker_mode == "adaptive"
         assert cfg.conversation.hot_reload is True
         assert cfg.audio.prefer_builtin_mic is True
+        assert cfg.audio.hardware_aec is True
 
     def test_audio_cue_assets_are_valid_wav_files(self):
         for name in ("ding.wav", "send.wav", "error.wav"):
@@ -485,6 +486,56 @@ class TestAdaptiveBargeIn:
         # Quick stop commands ("wait", "ruko", "stop speaking") stop without hitting agy
         assert app._handle_quick_command("wait") is True
         assert app._handle_quick_command("stop speaking") is True
+
+    def test_hardware_aec_source_compiled_binary_and_audio_capture_integration(self, tmp_path: Path, monkeypatch):
+        swift_src = REPO_ROOT / "ui" / "PerlaAEC.swift"
+        binary = REPO_ROOT / "ui" / "perla-aec"
+        assert swift_src.is_file()
+        assert binary.is_file() and os.access(binary, os.X_OK)
+        assert binary.stat().st_mtime >= swift_src.stat().st_mtime - 2.0, (
+            "ui/perla-aec binary is older than ui/PerlaAEC.swift — recompile with swiftc!"
+        )
+
+        src = swift_src.read_text(encoding="utf-8")
+        assert "kAudioUnitSubType_VoiceProcessingIO" in src
+        assert "kAUVoiceIOProperty_OtherAudioDuckingConfiguration" in src
+
+        # Live binary smoke test: streams real 16 kHz mono int16 PCM and exits cleanly
+        if sys.platform == "darwin":
+            proc = subprocess.run([str(binary), "--duration", "0.35"], capture_output=True, timeout=6.0)
+            assert proc.returncode == 0, f"perla-aec failed: rc={proc.returncode} err={proc.stderr!r}"
+            assert len(proc.stdout) >= 4000, f"Too few PCM bytes from perla-aec: {len(proc.stdout)}"
+
+        # AudioCapture cleanly slices raw 16kHz PCM stdout chunks from an AEC helper & stops cleanly
+        fake_aec = tmp_path / "fake-aec"
+        fake_aec.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys, time\n"
+            "sys.stdout.buffer.write((b'\\x01\\x00' * 2560))\n"
+            "sys.stdout.buffer.flush()\n"
+            "sys.stdin.read()\n",
+            encoding="utf-8",
+        )
+        fake_aec.chmod(0o755)
+
+        monkeypatch.setattr("perla.audio.capture._is_builtin_speaker_output", lambda: True)
+        cap = AudioCapture(sample_rate=16000, chunk_size=1280, hardware_aec=True, aec_binary=fake_aec)
+        cap.start()
+        try:
+            assert cap.using_hardware_aec is True
+            c1 = cap.read_chunk(timeout=1.0)
+            c2 = cap.read_chunk(timeout=1.0)
+            assert c1 is not None and c1.shape == (1280,) and c1.dtype == np.int16
+            assert c2 is not None and c2.shape == (1280,) and c2.dtype == np.int16
+            assert int(c1[0]) == 1
+        finally:
+            cap.stop()
+            assert cap.using_hardware_aec is False
+
+        # Automatic fallback: on Bluetooth earbuds (_is_builtin_speaker_output=False), AEC is skipped to preserve A2DP
+        monkeypatch.setattr("perla.audio.capture._is_builtin_speaker_output", lambda: False)
+        cap_bt = AudioCapture(sample_rate=16000, chunk_size=1280, hardware_aec=True, aec_binary=fake_aec)
+        assert cap_bt._should_use_hardware_aec() is False
 
 
 # =============================================================================

@@ -100,6 +100,7 @@ class AudioConfig:
     chunk_size: int = 1280
     device: Optional[int | str] = None
     prefer_builtin_mic: bool = True
+    hardware_aec: bool = True
 
 
 @dataclass

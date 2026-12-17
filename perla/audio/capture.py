@@ -1,10 +1,15 @@
-"""Native-rate microphone audio capture with linear resampling and built-in mic routing."""
+"""Native-rate microphone audio capture with macOS hardware AEC (VoiceProcessingIO) + PortAudio fallback."""
 
 from __future__ import annotations
 
 import logging
+import os
 import queue
+import subprocess
+import sys
 import threading
+import time
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -13,10 +18,23 @@ import sounddevice as sd
 logger = logging.getLogger(__name__)
 
 _BUILTIN_MIC_KEYWORDS = ("macbook", "built-in", "internal", "mac mini", "mac studio", "imac")
+_BUILTIN_SPEAKER_KEYWORDS = ("macbook", "built-in", "internal", "speakers")
+_DEFAULT_AEC_BINARY = Path(__file__).resolve().parent.parent.parent / "ui" / "perla-aec"
+
+
+def _is_builtin_speaker_output() -> bool:
+    """Return True when default macOS output is built-in MacBook Speakers (where hardware AEC shines)."""
+    try:
+        out_dev = sd.default.device[1] if isinstance(sd.default.device, (list, tuple)) else sd.default.device
+        info = sd.query_devices(out_dev, kind="output")
+        name = str(info.get("name", "")).lower()
+        return any(kw in name for kw in _BUILTIN_SPEAKER_KEYWORDS)
+    except Exception:
+        return True
 
 
 class AudioCapture:
-    """Streams audio from macOS CoreAudio at hardware native rate and emits exact 16 kHz chunks."""
+    """Streams clean 16 kHz mono int16 audio chunks via macOS VoiceProcessingIO AEC or PortAudio fallback."""
 
     def __init__(
         self,
@@ -25,6 +43,8 @@ class AudioCapture:
         chunk_size: int = 1280,
         device: Optional[int | str] = None,
         prefer_builtin_mic: bool = True,
+        hardware_aec: bool = True,
+        aec_binary: Optional[Path] = None,
         max_queue_chunks: int = 200,
     ) -> None:
         self.sample_rate = int(sample_rate)
@@ -32,12 +52,35 @@ class AudioCapture:
         self.chunk_size = int(chunk_size)
         self.device = device
         self.prefer_builtin_mic = bool(prefer_builtin_mic)
+        self.hardware_aec = bool(hardware_aec)
+        self.aec_binary = Path(aec_binary) if aec_binary is not None else _DEFAULT_AEC_BINARY
 
         self._hw_sample_rate: int = self.sample_rate
         self._pending: np.ndarray = np.empty(0, dtype=np.int16)
         self._queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=max_queue_chunks)
         self._lock = threading.Lock()
         self._stream: Optional[sd.InputStream] = None
+        self._aec_proc: Optional[subprocess.Popen[bytes]] = None
+        self._aec_thread: Optional[threading.Thread] = None
+        self._stop_aec = threading.Event()
+        self._using_hardware_aec: bool = False
+
+    @property
+    def using_hardware_aec(self) -> bool:
+        return self._using_hardware_aec
+
+    def _enqueue_chunk(self, chunk: np.ndarray) -> None:
+        try:
+            self._queue.put_nowait(chunk)
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait(chunk)
+            except queue.Full:
+                pass
 
     def _resolve_input_device(self) -> Optional[int | str]:
         """Select input device; when ``prefer_builtin_mic`` is set, prefer Mac's built-in mic."""
@@ -80,17 +123,7 @@ class AudioCapture:
             while offset <= limit:
                 chunk = buf[offset : offset + self.chunk_size].copy()
                 offset += self.chunk_size
-                try:
-                    self._queue.put_nowait(chunk)
-                except queue.Full:
-                    try:
-                        self._queue.get_nowait()
-                    except queue.Empty:
-                        pass
-                    try:
-                        self._queue.put_nowait(chunk)
-                    except queue.Full:
-                        pass
+                self._enqueue_chunk(chunk)
             self._pending = buf[offset:].copy()
 
     def _audio_callback(self, indata: np.ndarray, frames: int, time_info, status) -> None:
@@ -99,9 +132,75 @@ class AudioCapture:
         mono = indata[:, 0] if indata.ndim > 1 else indata
         self._push_samples(mono)
 
+    def _should_use_hardware_aec(self) -> bool:
+        if not self.hardware_aec or sys.platform != "darwin":
+            return False
+        if self.sample_rate != 16000 or self.channels != 1 or self.device is not None:
+            return False
+        if not (self.aec_binary.is_file() and os.access(self.aec_binary, os.X_OK)):
+            return False
+        # Keep Bluetooth earbuds in crisp A2DP stereo by using hardware AEC only on built-in speakers
+        return _is_builtin_speaker_output()
+
+    def _aec_reader_loop(self, proc: subprocess.Popen[bytes]) -> None:
+        assert proc.stdout is not None
+        bytes_per_chunk = self.chunk_size * 2
+        raw_buf = bytearray()
+        try:
+            while not self._stop_aec.is_set():
+                data = proc.stdout.read(bytes_per_chunk)
+                if not data:
+                    break
+                raw_buf.extend(data)
+                while len(raw_buf) >= bytes_per_chunk:
+                    frame = bytes(raw_buf[:bytes_per_chunk])
+                    del raw_buf[:bytes_per_chunk]
+                    chunk = np.frombuffer(frame, dtype=np.int16).copy()
+                    self._enqueue_chunk(chunk)
+        except Exception as exc:
+            logger.debug("Hardware AEC reader exited: %s", exc)
+
+    def _start_hardware_aec(self) -> bool:
+        """Start native macOS VoiceProcessingIO AEC subprocess. Returns True on success."""
+        try:
+            proc = subprocess.Popen(
+                [str(self.aec_binary)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+            # Brief health check so broken binaries immediately fall back to PortAudio
+            time.sleep(0.08)
+            if proc.poll() is not None:
+                logger.warning("perla-aec exited early (rc=%s); falling back to PortAudio", proc.returncode)
+                return False
+
+            self._stop_aec.clear()
+            self._aec_proc = proc
+            self._hw_sample_rate = self.sample_rate
+            self._using_hardware_aec = True
+            self._aec_thread = threading.Thread(
+                target=self._aec_reader_loop,
+                args=(proc,),
+                name="perla-aec-reader",
+                daemon=True,
+            )
+            self._aec_thread.start()
+            logger.info("AudioCapture started with macOS VoiceProcessingIO hardware AEC (%s)", self.aec_binary)
+            return True
+        except Exception as exc:
+            logger.warning("Hardware AEC startup failed (%s); falling back to PortAudio", exc)
+            self._using_hardware_aec = False
+            return False
+
     def start(self) -> None:
-        """Open and start the CoreAudio InputStream with ``blocksize=0`` for Bluetooth stability."""
-        if self._stream is not None:
+        """Start microphone capture (macOS VoiceProcessingIO hardware AEC when on speakers, else PortAudio)."""
+        if self._stream is not None or self._aec_proc is not None:
+            return
+
+        self.drain()
+        if self._should_use_hardware_aec() and self._start_hardware_aec():
             return
 
         dev = self._resolve_input_device()
@@ -115,7 +214,7 @@ class AudioCapture:
             logger.debug("Falling back to %d Hz capture rate: %s", self.sample_rate, exc)
 
         self._hw_sample_rate = hw_rate
-        self.drain()
+        self._using_hardware_aec = False
         self._stream = sd.InputStream(
             device=dev,
             samplerate=hw_rate,
@@ -125,7 +224,7 @@ class AudioCapture:
             callback=self._audio_callback,
         )
         self._stream.start()
-        logger.info("AudioCapture started (device=%s, hw_rate=%d -> %d Hz)", dev, hw_rate, self.sample_rate)
+        logger.info("AudioCapture started via PortAudio (device=%s, hw_rate=%d -> %d Hz)", dev, hw_rate, self.sample_rate)
 
     def read_chunk(self, timeout: float = 0.0) -> Optional[np.ndarray]:
         """Pop the next fixed-size ``int16`` chunk, or return ``None`` if unavailable."""
@@ -147,7 +246,39 @@ class AudioCapture:
                 break
 
     def stop(self) -> None:
-        """Stop and close the active input stream cleanly."""
+        """Stop and close the active AEC subprocess or PortAudio input stream cleanly."""
+        self._stop_aec.set()
+        proc = self._aec_proc
+        self._aec_proc = None
+        self._using_hardware_aec = False
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=0.8)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=0.3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+
+        thread = self._aec_thread
+        self._aec_thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.5)
+
         stream = self._stream
         self._stream = None
         if stream is not None:

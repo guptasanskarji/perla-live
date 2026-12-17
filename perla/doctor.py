@@ -170,7 +170,7 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
             }
         )
 
-    # 7. Native Floating HUD + Hotkeys
+    # 7. Native Floating HUD + Hotkeys & Hardware AEC
     hud_bin = base_dir / "ui" / "perla-hud"
     checks.append(
         {
@@ -179,9 +179,26 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
             "detail": "Compiled (⌥Space PTT, ⌥⇧M mute, ⌥⇧S stop)"
             if hud_bin.is_file()
             else "ui/perla-hud binary missing",
-            "fix": "swiftc ui/PerlaHUD.swift -o ui/perla-hud -framework Cocoa -framework Carbon"
+            "fix": "swiftc ui/PerlaHUD.swift -o ui/perla-hud -framework Cocoa -framework Carbon -framework QuartzCore"
             if not hud_bin.is_file()
             else "",
+        }
+    )
+
+    aec_bin = base_dir / "ui" / "perla-aec"
+    aec_ok = aec_bin.is_file() or not cfg.audio.hardware_aec
+    checks.append(
+        {
+            "name": "Hardware AEC (VoiceProcessingIO)",
+            "ok": aec_ok,
+            "detail": (
+                "Compiled (ui/perla-aec, Gemini-Live style speaker echo cancellation)"
+                if aec_bin.is_file()
+                else "Disabled in config (PortAudio fallback)"
+            ),
+            "fix": ""
+            if aec_ok
+            else "swiftc ui/PerlaAEC.swift -o ui/perla-aec -framework AudioToolbox -framework CoreAudio -framework Foundation",
         }
     )
 

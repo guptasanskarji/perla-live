@@ -98,6 +98,8 @@ audio:
   device: null
   # Prefer MacBook built-in mic when Bluetooth earbuds are connected (prevents AUHAL err=-50 & keeps A2DP stereo)
   prefer_builtin_mic: true
+  # Native macOS VoiceProcessingIO Hardware AEC on MacBook Speakers (Gemini-Live style echo cancellation)
+  hardware_aec: true
 
 gateway:
   # Active CLI LLM backend on startup ("agy", "claude", or any custom backend below)
