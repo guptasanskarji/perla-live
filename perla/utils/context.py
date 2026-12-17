@@ -1,7 +1,8 @@
-"""Fast macOS context awareness: active app, browser tab URL/title, and selected text / clipboard."""
+"""Fast macOS/Windows context awareness: active app/window, browser tab URL/title, and clipboard."""
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import re
 import subprocess
@@ -89,8 +90,29 @@ def _run_osascript(script: str, timeout: float = 2.0) -> str:
     return ""
 
 
+def _get_windows_foreground_title() -> str:
+    """Read active Windows foreground window title via user32 GetForegroundWindow + GetWindowTextW."""
+    try:
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return ""
+        user32 = windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        length = int(user32.GetWindowTextLengthW(hwnd))
+        buf = ctypes.create_unicode_buffer(max(length + 1, 256))
+        user32.GetWindowTextW(hwnd, buf, len(buf))
+        return (buf.value or "").strip()
+    except Exception as e:
+        logger.debug("Windows active window title read failed: %s", e)
+        return ""
+
+
 def get_frontmost_app() -> str:
-    """Return the active macOS frontmost application name (zero Accessibility needed)."""
+    """Return the active frontmost application name (macOS) or foreground window title (Windows)."""
+    if sys.platform == "win32":
+        return _get_windows_foreground_title()
     return _run_osascript(
         'tell application "System Events" to get name of first application process whose frontmost is true'
     )
@@ -129,6 +151,25 @@ def get_active_browser_tab(frontmost_app: str = "") -> tuple[str, str, str]:
     Return (browser_name, tab_title, tab_url).
     Prefers `frontmost_app` if it is a browser; otherwise checks running browsers in priority order.
     """
+    if sys.platform == "win32":
+        win_title = (frontmost_app or _get_windows_foreground_title()).strip()
+        if not win_title:
+            return "", "", ""
+        win_browsers = (
+            ("Google Chrome", (" - google chrome", " — google chrome")),
+            ("Microsoft Edge", (" - microsoft edge", " — microsoft edge", " - microsoft\u200b edge")),
+            ("Brave Browser", (" - brave", " — brave")),
+            ("Mozilla Firefox", (" - mozilla firefox", " — mozilla firefox")),
+            ("Arc", (" - arc", " — arc")),
+        )
+        lowered = win_title.lower()
+        for browser_name, suffixes in win_browsers:
+            for suffix in suffixes:
+                if lowered.endswith(suffix):
+                    page_title = win_title[: len(win_title) - len(suffix)].strip(" -—|")
+                    return browser_name, page_title or win_title, ""
+        return "", "", ""
+
     candidates: list[str] = []
     if frontmost_app in _BROWSER_APPS:
         candidates.append(frontmost_app)
@@ -146,8 +187,38 @@ def get_active_browser_tab(frontmost_app: str = "") -> tuple[str, str, str]:
     return "", "", ""
 
 
+def _read_windows_clipboard(timeout: float = 1.5) -> str:
+    """Read plain text from Windows clipboard via PowerShell Get-Clipboard with tkinter fallback."""
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "Get-Clipboard"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if proc.returncode == 0:
+            return (proc.stdout or "").rstrip("\r\n")
+    except Exception as e:
+        logger.debug("PowerShell Get-Clipboard failed: %s", e)
+
+    try:
+        import tkinter as tk
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            return str(root.clipboard_get() or "")
+        finally:
+            root.destroy()
+    except Exception as e:
+        logger.debug("tkinter clipboard fallback failed: %s", e)
+    return ""
+
+
 def read_clipboard(timeout: float = 1.5) -> str:
-    """Read plain text from macOS clipboard via `pbpaste`."""
+    """Read plain text from clipboard (`pbpaste` on macOS, PowerShell/tkinter on Windows)."""
+    if sys.platform == "win32":
+        return _read_windows_clipboard(timeout=timeout)
     if sys.platform != "darwin":
         return ""
     try:
@@ -252,4 +323,5 @@ def build_context_prompt(user_text: str, ctx: ActiveContext) -> str:
     if not parts:
         return request
     header = " | ".join(parts)
-    return f"[Mac Context — {header}] User request: {request}"
+    label = "Windows Context" if sys.platform == "win32" else "Mac Context"
+    return f"[{label} — {header}] User request: {request}"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -40,14 +41,22 @@ class AudioCues:
         path = self._resolve(rel_or_abs)
         if path is None:
             return
+        if sys.platform == "darwin":
+            try:
+                proc = subprocess.Popen(
+                    ["afplay", str(path)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if blocking:
+                    proc.wait(timeout=3.0)
+            except Exception as exc:
+                logger.debug("Cue playback failed for %s: %s", path, exc)
+            return
+
         try:
-            proc = subprocess.Popen(
-                ["afplay", str(path)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            if blocking:
-                proc.wait(timeout=3.0)
+            player = self.playback or AudioPlayback()
+            player.play_file(path, blocking=blocking)
         except Exception as exc:
             logger.debug("Cue playback failed for %s: %s", path, exc)
 

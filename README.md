@@ -1,6 +1,6 @@
 # Perla
 
-A lightweight, hands-free, Gemini-Live style voice assistant for **macOS (Apple Silicon)** that wraps **Antigravity CLI (`agy`)**, **Claude Code (`claude`)**, or any CLI LLM — with a real interactive terminal TUI, Silero VAD, voice barge-in, hot config reload, instant local desktop controls, context awareness, voice modes, notes/timers, and a native macOS Living Pearl Orb HUD.
+A lightweight, hands-free, Gemini-Live style voice assistant for **macOS (Apple Silicon)** and **Windows 10/11** that wraps **Antigravity CLI (`agy`)**, **Claude Code (`claude`)**, or any CLI LLM — with a real interactive terminal TUI, Silero VAD, voice barge-in, hot config reload, instant local desktop controls, context awareness, voice modes, notes/timers, and a floating Living Pearl Orb HUD.
 
 ---
 
@@ -71,11 +71,11 @@ Also running in the background:
 
 ## Requirements
 
-- **macOS on Apple Silicon** (M1, M2, M3, M4 or newer)
+- **macOS on Apple Silicon** (M1, M2, M3, M4 or newer) **or Windows 10 / 11** (CPU `int8` or NVIDIA CUDA `float16`)
 - **Python 3.10–3.13** (recommended: Python 3.12 via [`uv`](https://docs.astral.sh/uv/))
-- **`ffmpeg`** (`brew install ffmpeg`) — required for Edge Neural TTS decoding
+- **`ffmpeg`** (`brew install ffmpeg` on macOS, `winget install Gyan.FFmpeg` on Windows) — required for Edge Neural TTS decoding
 - At least one CLI agent installed: **[Antigravity CLI (`agy`)](https://antigravity.google)**, **[Claude Code (`claude`)](https://docs.anthropic.com/en/docs/claude-code)**, or any custom CLI
-- macOS **Microphone permission** granted to your terminal app (*System Settings → Privacy & Security → Microphone*)
+- Microphone permission granted to your terminal app (*macOS: System Settings → Privacy & Security → Microphone*; *Windows: Settings → Privacy & security → Microphone*)
 
 ---
 
@@ -101,6 +101,29 @@ swiftc -parse-as-library -O ui/PerlaSTT.swift -o ui/perla-stt -framework Speech 
 
 # 5. Start Perla Live!
 perla-live
+```
+
+### Windows Setup (Windows 10 / 11)
+
+Perla automatically switches to **Faster-Whisper (CTranslate2)** (CUDA `float16` if available, else CPU `int8`), **Windows ConPTY (`pywinpty`)**, **`sounddevice`** playback, **Pillow** silent screen capture, **`pyautogui`** desktop controls, and the pure-stdlib **Tkinter Living Pearl Orb HUD** on Windows:
+
+```powershell
+# 1. Install ffmpeg (required for Edge Neural TTS)
+winget install Gyan.FFmpeg
+
+# 2. Clone and enter the repository
+git clone <your-repo-url> perla
+cd perla
+
+# 3. Create a Python 3.12 virtual environment and install platform-appropriate deps
+uv venv --python 3.12 .venv
+uv pip install --python .venv\Scripts\python.exe -e .
+
+# 4. Run diagnostics (checks Mic, Faster-Whisper, Silero VAD, Edge TTS, Windows HUD, pywinpty, CLI)
+.venv\Scripts\perla-doctor.exe
+
+# 5. Start Perla Live!
+.venv\Scripts\perla-live.exe
 ```
 
 ### CLI Options
@@ -186,6 +209,7 @@ perla/
 │   │   └── cues.py                   # Audio chime cues (ding, send, error)
 │   ├── stt/
 │   │   ├── apple_speech.py           # Native macOS 26 SpeechAnalyzer streaming STT + hybrid/Whisper fallback
+│   │   ├── faster_whisper_engine.py  # Windows/Linux Faster-Whisper (CUDA float16 / CPU int8) + Hinglish filter
 │   │   └── whisper_mlx.py            # Apple Silicon MLX Whisper + dual-model cache + hallucination filter
 │   ├── tts/
 │   │   ├── edge_tts_engine.py        # Free Microsoft Edge Neural TTS
@@ -201,7 +225,8 @@ perla/
 │   ├── gateway/
 │   │   └── multi_cli.py              # Minimal AppleScript execution helper
 │   ├── ui/
-│   │   └── hud.py                    # Two-way IPC bridge to native macOS Perla HUD + hotkeys
+│   │   ├── hud.py                    # Two-way IPC bridge to Perla HUD (macOS Swift / Windows Tkinter)
+│   │   └── windows_hud.py            # Lightweight pure-stdlib Tkinter Living Pearl Orb HUD for Windows
 │   └── utils/
 │       ├── context.py                # Fast active-app, browser tab & clipboard/selection reader
 │       ├── modes.py                  # Normal / Brief / Study / Focus voice modes

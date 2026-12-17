@@ -213,8 +213,44 @@ def _extract_reminder_label(original: str) -> str:
     return ""
 
 
+def send_windows_notification(title: str, message: str) -> None:
+    """Trigger a lightweight non-blocking Windows tray balloon notification via PowerShell."""
+    if sys.platform != "win32":
+        return
+    safe_title = title.replace("'", "''").replace("\r", " ").replace("\n", " ")
+    safe_msg = message.replace("'", "''").replace("\r", " ").replace("\n", " ")
+    ps_script = (
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$n = New-Object System.Windows.Forms.NotifyIcon; "
+        "$n.Icon = [System.Drawing.SystemIcons]::Information; "
+        f"$n.BalloonTipTitle = '{safe_title}'; "
+        f"$n.BalloonTipText = '{safe_msg}'; "
+        "$n.Visible = $true; "
+        "$n.ShowBalloonTip(5000); "
+        "Start-Sleep -Milliseconds 5200; "
+        "$n.Dispose()"
+    )
+    try:
+        popen_kwargs: dict[str, object] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if create_no_window:
+            popen_kwargs["creationflags"] = create_no_window
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+            **popen_kwargs,  # type: ignore[arg-type]
+        )
+    except Exception as e:
+        logger.debug("Windows notification failed: %s", e)
+
+
 def send_macos_notification(title: str, message: str) -> None:
-    """Display a native macOS Notification banner with a subtle Glass chime (0 MB extra RAM)."""
+    """Display a native desktop notification (macOS osascript banner or Windows PowerShell balloon)."""
+    if sys.platform == "win32":
+        send_windows_notification(title, message)
+        return
     if sys.platform != "darwin":
         return
     safe_title = title.replace("\\", "\\\\").replace('"', '\\"')

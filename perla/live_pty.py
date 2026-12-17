@@ -12,25 +12,33 @@ from __future__ import annotations
 
 import argparse
 import difflib
-import fcntl
 import json
 import logging
 import os
-import pty
 import queue
 import re
 import select
 import shutil
 import signal
 import struct
+import subprocess
 import sys
-import termios
 import threading
 import time
-import tty
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
+
+if sys.platform != "win32":
+    import fcntl
+    import pty
+    import termios
+    import tty
+else:
+    fcntl = None  # type: ignore[assignment]
+    pty = None  # type: ignore[assignment]
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
 
 import numpy as np
 
@@ -61,6 +69,8 @@ logger = logging.getLogger("perla_live")
 
 
 def _set_pty_winsize(fd: int, rows: int, cols: int) -> None:
+    if sys.platform == "win32" or fcntl is None or termios is None:
+        return
     try:
         winsize = struct.pack("HHHH", rows, cols, 0, 0)
         fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
@@ -69,6 +79,9 @@ def _set_pty_winsize(fd: int, rows: int, cols: int) -> None:
 
 
 def _get_tty_winsize() -> tuple[int, int]:
+    if sys.platform == "win32" or fcntl is None or termios is None:
+        size = shutil.get_terminal_size((120, 32))
+        return max(1, size.lines), max(1, size.columns)
     try:
         data = fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\x00" * 8)
         rows, cols, _, _ = struct.unpack("HHHH", data)
@@ -269,16 +282,64 @@ def match_sleep_command(text: str) -> bool:
 
 
 def is_using_builtin_speakers() -> bool:
-    """Return True when default macOS audio output is built-in laptop/Mac speakers."""
+    """Return True when default audio output is built-in speakers (macOS or Windows)."""
     try:
         import sounddevice as sd
 
         default_out = sd.default.device[1]
         info = sd.query_devices(default_out, kind="output")
         name = str(info.get("name", "")).lower() if isinstance(info, dict) else ""
+        if sys.platform == "win32":
+            if any(h in name for h in ("headphone", "headset", "earbud", "airpod", "buds", "bluetooth")):
+                return False
+            return any(
+                m in name
+                for m in ("speaker", "realtek", "high definition audio", "built-in", "internal")
+            )
         return any(m in name for m in ("macbook", "built-in", "imac", "mac mini", "mac studio"))
     except Exception:
         return True
+
+
+def _adjust_system_volume(action: str) -> None:
+    """Adjust system output volume/mute using AppleScript on macOS or PowerShell on Windows."""
+    if sys.platform == "darwin":
+        scripts = {
+            "up": "set volume output volume ((output volume of (get volume settings)) + 15)",
+            "down": "set volume output volume ((output volume of (get volume settings)) - 15)",
+            "mute": "set volume with output muted",
+            "unmute": "set volume without output muted",
+        }
+        script = scripts.get(action)
+        if script:
+            MultiCLIGateway._osascript(script)
+        return
+
+    if sys.platform == "win32":
+        key_cmds = {
+            "up": "1..4 | ForEach-Object { $w.SendKeys([char]175) }",
+            "down": "1..4 | ForEach-Object { $w.SendKeys([char]174) }",
+            "mute": "$w.SendKeys([char]173)",
+            "unmute": "$w.SendKeys([char]173)",
+        }
+        snippet = key_cmds.get(action)
+        if not snippet:
+            return
+        ps_cmd = f"$w = New-Object -ComObject WScript.Shell; {snippet}"
+        try:
+            popen_kwargs: dict[str, Any] = {
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if create_no_window:
+                popen_kwargs["creationflags"] = create_no_window
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+                **popen_kwargs,
+            )
+        except Exception as exc:
+            logger.debug("Windows volume adjustment failed (%s): %s", action, exc)
 
 
 def is_self_echo(
@@ -343,6 +404,7 @@ class PerlaLivePTY:
         self.profiler = LatencyProfiler()
 
         self._master_fd: Optional[int] = None
+        self._win_pty: Any = None
         self._write_lock = threading.Lock()
         self._config_lock = threading.Lock()
         self._tts_lock = threading.Lock()
@@ -370,23 +432,37 @@ class PerlaLivePTY:
         )
         wake_tokens = config.wake.phrase.strip().split()
         wake_short = f"{config.wake.phrase.strip().title()}, {wake_tokens[-1].title()}." if wake_tokens else "Hey Perla, Perla."
-        whisper_stt = WhisperMLXEngine(
-            model=config.stt.model,
-            wake_model=config.stt.wake_model,
-            batch_size=config.stt.batch_size,
-            language=config.stt.language,
-            task=config.stt.task,
-            romanize_devanagari=config.stt.romanize_devanagari,
-            initial_prompt=config.stt.initial_prompt,
-            wake_prompt=wake_short,
-        )
-        self.stt = AppleSpeechSTTEngine(
-            binary_path=base_dir / "ui" / "perla-stt",
-            locale=config.stt.apple_locale,
-            engine_mode=config.stt.engine,
-            streaming_partials=config.stt.streaming_partials,
-            fallback=whisper_stt,
-        )
+        if sys.platform == "win32":
+            from perla.stt.faster_whisper_engine import FasterWhisperEngine
+
+            self.stt: Any = FasterWhisperEngine(
+                model=config.stt.model,
+                wake_model=config.stt.wake_model,
+                batch_size=config.stt.batch_size,
+                language=config.stt.language,
+                task=config.stt.task,
+                romanize_devanagari=config.stt.romanize_devanagari,
+                initial_prompt=config.stt.initial_prompt,
+                wake_prompt=wake_short,
+            )
+        else:
+            whisper_stt = WhisperMLXEngine(
+                model=config.stt.model,
+                wake_model=config.stt.wake_model,
+                batch_size=config.stt.batch_size,
+                language=config.stt.language,
+                task=config.stt.task,
+                romanize_devanagari=config.stt.romanize_devanagari,
+                initial_prompt=config.stt.initial_prompt,
+                wake_prompt=wake_short,
+            )
+            self.stt = AppleSpeechSTTEngine(
+                binary_path=base_dir / "ui" / "perla-stt",
+                locale=config.stt.apple_locale,
+                engine_mode=config.stt.engine,
+                streaming_partials=config.stt.streaming_partials,
+                fallback=whisper_stt,
+            )
         self.tts = self._init_tts(config)
 
     def _stat_config_mtime(self) -> int:
@@ -746,11 +822,20 @@ class PerlaLivePTY:
 
     def _inject_prompt(self, text: str) -> None:
         """Type spoken text directly into the live `agy`/`claude` PTY and press Enter."""
-        fd = self._master_fd
-        if fd is None:
-            return
         clean = _sanitize_pty_prompt(text)
         if not clean:
+            return
+        if self._win_pty is not None:
+            with self._write_lock:
+                try:
+                    self._win_pty.write(clean)
+                    time.sleep(0.05)
+                    self._win_pty.write("\r")
+                except Exception as e:
+                    logger.debug("Windows ConPTY inject failed: %s", e)
+            return
+        fd = self._master_fd
+        if fd is None:
             return
         with self._write_lock:
             try:
@@ -852,7 +937,7 @@ class PerlaLivePTY:
                 except Exception as e:
                     logger.warning("TTS failed (%s), using macOS fallback", e)
 
-            if cfg.tts.fallback_to_macos_say and not self._barge_in_event.is_set():
+            if sys.platform == "darwin" and cfg.tts.fallback_to_macos_say and not self._barge_in_event.is_set():
                 MacOSFallbackTTS.speak(
                     cleaned,
                     voice=cfg.tts.macos_voice,
@@ -968,23 +1053,19 @@ class PerlaLivePTY:
             self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}"')
             return True
         if lower in ("volume up", "increase volume", "louder"):
-            MultiCLIGateway._osascript(
-                "set volume output volume ((output volume of (get volume settings)) + 15)"
-            )
+            _adjust_system_volume("up")
             return True
         if lower in ("volume down", "decrease volume", "quieter", "lower volume"):
-            MultiCLIGateway._osascript(
-                "set volume output volume ((output volume of (get volume settings)) - 15)"
-            )
+            _adjust_system_volume("down")
             return True
         if lower in ("mute perla", "perla mute"):
             self.toggle_mute(True)
             return True
         if lower in ("mute", "mute volume"):
-            MultiCLIGateway._osascript("set volume with output muted")
+            _adjust_system_volume("mute")
             return True
         if lower in ("unmute", "unmute volume"):
-            MultiCLIGateway._osascript("set volume without output muted")
+            _adjust_system_volume("unmute")
             return True
         return False
 
@@ -1543,9 +1624,121 @@ class PerlaLivePTY:
         except Exception as e:
             logger.warning("Perla voice stack startup failed: %s", e)
 
+    def _run_windows_pty(self, cmd: list[str]) -> int:
+        """Run interactive `agy`/`claude` inside Windows ConPTY (`pywinpty`) with live voice I/O."""
+        try:
+            import winpty
+        except ImportError:
+            sys.stderr.write(
+                "ERROR: pywinpty is required on Windows for live PTY mode. "
+                "Install with: uv pip install pywinpty\n"
+            )
+            return 1
+
+        rows, cols = _get_tty_winsize()
+        try:
+            proc = winpty.PtyProcess.spawn(cmd, dimensions=(rows, cols))
+        except TypeError:
+            proc = winpty.PtyProcess.spawn(cmd)
+
+        self._win_pty = proc
+        threading.Thread(
+            target=self._start_voice_stack,
+            name="perla-startup",
+            daemon=True,
+        ).start()
+
+        def _read_pty_output() -> None:
+            while not self._stop_event.is_set():
+                try:
+                    data = proc.read(4096)
+                except EOFError:
+                    break
+                except Exception:
+                    if not proc.isalive():
+                        break
+                    time.sleep(0.01)
+                    continue
+                if not data:
+                    if not proc.isalive():
+                        break
+                    continue
+                try:
+                    if isinstance(data, bytes):
+                        sys.stdout.buffer.write(data)
+                        sys.stdout.buffer.flush()
+                    else:
+                        sys.stdout.write(data)
+                        sys.stdout.flush()
+                except Exception:
+                    break
+
+        reader = threading.Thread(target=_read_pty_output, name="perla-winpty-out", daemon=True)
+        reader.start()
+
+        special_keys = {
+            "H": "\x1b[A",  # Up
+            "P": "\x1b[B",  # Down
+            "M": "\x1b[C",  # Right
+            "K": "\x1b[D",  # Left
+            "G": "\x1b[H",  # Home
+            "O": "\x1b[F",  # End
+            "S": "\x1b[3~",  # Delete
+        }
+
+        exit_code = 0
+        try:
+            is_tty = sys.stdin.isatty()
+            msvcrt_mod: Any = None
+            if is_tty:
+                try:
+                    import msvcrt as msvcrt_mod
+                except ImportError:
+                    msvcrt_mod = None
+
+            while proc.isalive():
+                if msvcrt_mod is not None and msvcrt_mod.kbhit():
+                    ch = msvcrt_mod.getwch()
+                    if ch in ("\x00", "\xe0"):
+                        code = msvcrt_mod.getwch()
+                        seq = special_keys.get(code, "")
+                        if seq:
+                            with self._write_lock:
+                                proc.write(seq)
+                    else:
+                        with self._write_lock:
+                            proc.write(ch)
+                else:
+                    time.sleep(0.01)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self._stop_event.set()
+            try:
+                if proc.isalive():
+                    proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.close()
+            except Exception:
+                pass
+            self._win_pty = None
+            raw_exit = getattr(proc, "exitstatus", None)
+            exit_code = int(raw_exit) if isinstance(raw_exit, int) else 0
+            self.notes_timers.cancel_all()
+            self.capture.stop()
+            self.playback.stop()
+            self.hud.stop()
+
+        return exit_code
+
     def run(self) -> int:
         """Fork real interactive `agy`/`claude` in PTY FIRST, then start voice stack cleanly."""
         cmd = _build_interactive_cmd(self.config, self.backend)
+
+        if sys.platform == "win32":
+            return self._run_windows_pty(cmd)
 
         # Fork BEFORE initializing CoreAudio, Metal/MLX, ONNX, or threads!
         # This prevents macOS AUHAL err='-50' and multiprocessing leaked-semaphore warnings.

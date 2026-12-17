@@ -1,4 +1,4 @@
-"""Instant zero-LLM macOS command & desktop action engine (~1 ms local execution)."""
+"""Instant zero-LLM macOS/Windows command & desktop action engine (~1 ms local execution)."""
 
 from __future__ import annotations
 
@@ -38,6 +38,38 @@ APP_ALIASES: dict[str, str] = {
     "cursor": "Cursor",
 }
 
+# Friendly aliases -> Windows launch targets for `cmd /c start "" <target>`
+WINDOWS_APP_ALIASES: dict[str, str] = {
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "edge": "msedge",
+    "microsoft edge": "msedge",
+    "vs code": "code",
+    "vscode": "code",
+    "code": "code",
+    "terminal": "wt",
+    "windows terminal": "wt",
+    "cmd": "cmd",
+    "powershell": "powershell",
+    "notepad": "notepad",
+    "notes": "notepad",
+    "explorer": "explorer",
+    "file explorer": "explorer",
+    "finder": "explorer",
+    "spotify": "spotify",
+    "slack": "slack",
+    "calculator": "calc",
+    "settings": "ms-settings:",
+    "system settings": "ms-settings:",
+    "cursor": "cursor",
+    "whatsapp": "whatsapp:",
+    "zoom": "zoom",
+}
+
+
+def _active_app_aliases() -> dict[str, str]:
+    return WINDOWS_APP_ALIASES if sys.platform == "win32" else APP_ALIASES
+
 _REPEAT_PHRASES = {
     "again",
     "do it again",
@@ -56,7 +88,9 @@ _PRESS_RE = re.compile(r"^press\s+([a-z0-9+ -]+)$", re.I)
 
 
 def has_accessibility_permission() -> bool:
-    """Return True if macOS Accessibility (AXIsProcessTrusted) is granted."""
+    """Return True if desktop automation is permitted (always True on Windows; AXIsProcessTrusted on macOS)."""
+    if sys.platform == "win32":
+        return True
     if sys.platform != "darwin":
         return False
     try:
@@ -147,7 +181,7 @@ class InstantCommandEngine:
         if lower in _REPEAT_PHRASES and self._last_repeatable is not None:
             return True
         m = _OPEN_APP_RE.match(cleaned) or _HINGLISH_OPEN_RE.match(cleaned)
-        if m and m.group(1).strip().lower() in APP_ALIASES:
+        if m and m.group(1).strip().lower() in _active_app_aliases():
             return True
         if _PRESS_RE.match(lower) or _CLICK_AT_RE.match(lower) or _TYPE_RE.match(cleaned):
             return True
@@ -278,6 +312,109 @@ class InstantCommandEngine:
             script = f'tell application "System Events" to keystroke "{safe_k}"{using_clause}'
         return self._run_osascript(script)
 
+    def _win_open_app(self, target: str) -> tuple[bool, str]:
+        """Launch a Windows application or URI target non-blockingly."""
+        try:
+            subprocess.Popen(
+                ["cmd", "/c", "start", "", target],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True, ""
+        except Exception as e:
+            return False, str(e)
+
+    def _win_scroll(self, delta_lines: int) -> tuple[bool, str]:
+        """Scroll vertically on Windows via pyautogui."""
+        try:
+            import pyautogui
+        except ImportError:
+            return (
+                False,
+                "Windows scroll ke liye pyautogui missing hai. Install karo: uv pip install pyautogui",
+            )
+        try:
+            pyautogui.scroll(int(delta_lines) * 40)
+            return True, ""
+        except Exception as e:
+            return False, str(e)
+
+    def _win_click(self, x: int, y: int, double: bool = False) -> tuple[bool, str]:
+        """Click at screen coordinates on Windows via pyautogui."""
+        try:
+            import pyautogui
+        except ImportError:
+            return (
+                False,
+                "Windows click ke liye pyautogui missing hai. Install karo: uv pip install pyautogui",
+            )
+        try:
+            if double:
+                pyautogui.doubleClick(int(x), int(y))
+            else:
+                pyautogui.click(int(x), int(y))
+            return True, ""
+        except Exception as e:
+            return False, str(e)
+
+    def _win_type_text(self, text: str) -> tuple[bool, str]:
+        """Type text on Windows via pyautogui."""
+        try:
+            import pyautogui
+        except ImportError:
+            return (
+                False,
+                "Windows typing ke liye pyautogui missing hai. Install karo: uv pip install pyautogui",
+            )
+        try:
+            pyautogui.write(text, interval=0.01)
+            return True, ""
+        except Exception as e:
+            return False, str(e)
+
+    def _win_keystroke(self, key: str, modifiers: list[str]) -> tuple[bool, str]:
+        """Press a key or hotkey combination on Windows via pyautogui."""
+        try:
+            import pyautogui
+        except ImportError:
+            return (
+                False,
+                "Windows shortcuts ke liye pyautogui missing hai. Install karo: uv pip install pyautogui",
+            )
+        key_map = {
+            "enter": "enter",
+            "return": "enter",
+            "escape": "esc",
+            "esc": "esc",
+            "tab": "tab",
+            "space": "space",
+            "up": "up",
+            "down": "down",
+            "left": "left",
+            "right": "right",
+        }
+        mod_map = {
+            "cmd": "ctrl",
+            "command": "ctrl",
+            "ctrl": "ctrl",
+            "control": "ctrl",
+            "shift": "shift",
+            "opt": "alt",
+            "option": "alt",
+            "alt": "alt",
+            "win": "win",
+        }
+        mapped_mods = [mod_map[m.lower()] for m in modifiers if m.lower() in mod_map]
+        mapped_key = key_map.get(key.lower(), key.lower())
+        try:
+            if mapped_mods:
+                pyautogui.hotkey(*mapped_mods, mapped_key)
+            else:
+                pyautogui.press(mapped_key)
+            return True, ""
+        except Exception as e:
+            return False, str(e)
+
     def _execute_action(
         self,
         action_kind: str,
@@ -309,27 +446,43 @@ class InstantCommandEngine:
 
         ok = False
         err = ""
-        if action_kind == "open_app":
-            app_name = params["app"]
-            proc = subprocess.run(["open", "-a", app_name], capture_output=True, text=True, timeout=4.0)
-            ok = proc.returncode == 0
-            err = (proc.stderr or "").strip()
-        elif action_kind == "scroll":
-            ok, err = self._cg_scroll(params["delta"])
-            if ok:
-                self._last_repeatable = (action_kind, params)
-        elif action_kind == "shortcut":
-            ok, err = self._keystroke(params["key"], params.get("modifiers", []))
-            if ok and params.get("repeatable"):
-                self._last_repeatable = (action_kind, params)
-        elif action_kind == "click":
-            ok, err = self._cg_click(params["x"], params["y"], double=params.get("double", False))
-        elif action_kind == "type_text":
-            if not has_accessibility_permission():
-                ok, err = False, "Type karne ke liye macOS Accessibility permission chahiye."
-            else:
-                safe_t = params["text"].replace("\\", "\\\\").replace('"', '\\"')
-                ok, err = self._run_osascript(f'tell application "System Events" to keystroke "{safe_t}"')
+        if sys.platform == "win32":
+            if action_kind == "open_app":
+                ok, err = self._win_open_app(params["app"])
+            elif action_kind == "scroll":
+                ok, err = self._win_scroll(params["delta"])
+                if ok:
+                    self._last_repeatable = (action_kind, params)
+            elif action_kind == "shortcut":
+                ok, err = self._win_keystroke(params["key"], params.get("modifiers", []))
+                if ok and params.get("repeatable"):
+                    self._last_repeatable = (action_kind, params)
+            elif action_kind == "click":
+                ok, err = self._win_click(params["x"], params["y"], double=params.get("double", False))
+            elif action_kind == "type_text":
+                ok, err = self._win_type_text(params["text"])
+        else:
+            if action_kind == "open_app":
+                app_name = params["app"]
+                proc = subprocess.run(["open", "-a", app_name], capture_output=True, text=True, timeout=4.0)
+                ok = proc.returncode == 0
+                err = (proc.stderr or "").strip()
+            elif action_kind == "scroll":
+                ok, err = self._cg_scroll(params["delta"])
+                if ok:
+                    self._last_repeatable = (action_kind, params)
+            elif action_kind == "shortcut":
+                ok, err = self._keystroke(params["key"], params.get("modifiers", []))
+                if ok and params.get("repeatable"):
+                    self._last_repeatable = (action_kind, params)
+            elif action_kind == "click":
+                ok, err = self._cg_click(params["x"], params["y"], double=params.get("double", False))
+            elif action_kind == "type_text":
+                if not has_accessibility_permission():
+                    ok, err = False, "Type karne ke liye macOS Accessibility permission chahiye."
+                else:
+                    safe_t = params["text"].replace("\\", "\\\\").replace('"', '\\"')
+                    ok, err = self._run_osascript(f'tell application "System Events" to keystroke "{safe_t}"')
 
         if ok:
             return InstantCommandResult(
@@ -390,33 +543,43 @@ class InstantCommandEngine:
             return self._execute_action("scroll", {"delta": 14}, "scroll up more")
 
         # 4. Tabs & Zoom shortcuts
+        primary_mod = "ctrl" if sys.platform == "win32" else "cmd"
         if lower in ("next tab", "agla tab"):
+            if sys.platform == "win32":
+                return self._execute_action(
+                    "shortcut", {"key": "tab", "modifiers": ["ctrl"], "repeatable": True}, "next tab"
+                )
             return self._execute_action(
                 "shortcut", {"key": "]", "modifiers": ["cmd", "shift"], "repeatable": True}, "next tab"
             )
         if lower in ("previous tab", "prev tab", "pichla tab"):
+            if sys.platform == "win32":
+                return self._execute_action(
+                    "shortcut", {"key": "tab", "modifiers": ["ctrl", "shift"], "repeatable": True}, "previous tab"
+                )
             return self._execute_action(
                 "shortcut", {"key": "[", "modifiers": ["cmd", "shift"], "repeatable": True}, "previous tab"
             )
         if lower in ("new tab", "naya tab"):
-            return self._execute_action("shortcut", {"key": "t", "modifiers": ["cmd"]}, "new tab")
+            return self._execute_action("shortcut", {"key": "t", "modifiers": [primary_mod]}, "new tab")
         if lower in ("zoom in", "bada karo"):
             return self._execute_action(
-                "shortcut", {"key": "=", "modifiers": ["cmd"], "repeatable": True}, "zoom in"
+                "shortcut", {"key": "=", "modifiers": [primary_mod], "repeatable": True}, "zoom in"
             )
         if lower in ("zoom out", "chhota karo"):
             return self._execute_action(
-                "shortcut", {"key": "-", "modifiers": ["cmd"], "repeatable": True}, "zoom out"
+                "shortcut", {"key": "-", "modifiers": [primary_mod], "repeatable": True}, "zoom out"
             )
         if lower in ("reset zoom",):
-            return self._execute_action("shortcut", {"key": "0", "modifiers": ["cmd"]}, "reset zoom")
+            return self._execute_action("shortcut", {"key": "0", "modifiers": [primary_mod]}, "reset zoom")
 
-        # 5. Open known macOS apps
+        # 5. Open known desktop apps
         m = _OPEN_APP_RE.match(cleaned) or _HINGLISH_OPEN_RE.match(cleaned)
         if m:
             raw_app = m.group(1).strip().lower()
-            if raw_app in APP_ALIASES:
-                app_name = APP_ALIASES[raw_app]
+            aliases = _active_app_aliases()
+            if raw_app in aliases:
+                app_name = aliases[raw_app]
                 return self._execute_action("open_app", {"app": app_name}, f"open {app_name}")
 
         # 6. Explicit key combo: "press cmd+t", "press enter", "press escape"

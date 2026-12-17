@@ -1,4 +1,4 @@
-"""Native macOS Dynamic Island floating HUD + menu bar + global hotkey bridge for Perla."""
+"""Floating HUD + menu bar + global hotkey bridge for Perla (macOS Swift HUD / Windows Tkinter HUD)."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ class PerlaHUD:
         on_action: Optional[Callable[..., None]] = None,
     ) -> None:
         self.base_dir = base_dir
-        self.enabled = enabled and sys.platform == "darwin"
+        self.enabled = enabled and sys.platform in ("darwin", "win32")
         self.position = position
         self.on_action = on_action
         self.binary_path = base_dir / "ui" / "perla-hud"
@@ -43,17 +43,28 @@ class PerlaHUD:
         self._write_lock = threading.Lock()
         self._last_level_ts: float = 0.0
 
+    def _resolve_launch_command(self) -> Optional[list[str]]:
+        """Return the platform-specific HUD command, or None if unavailable."""
+        if sys.platform == "darwin":
+            if not self.binary_path.is_file():
+                logger.warning("Perla HUD binary not found at %s", self.binary_path)
+                return None
+            return [str(self.binary_path), "--position", self.position]
+        if sys.platform == "win32":
+            return [sys.executable, "-m", "perla.ui.windows_hud", "--position", self.position]
+        return None
+
     def start(self) -> bool:
         """Launch the floating HUD overlay + menu bar process."""
         if not self.enabled:
             return False
-        if not self.binary_path.is_file():
-            logger.warning("Perla HUD binary not found at %s", self.binary_path)
+        cmd = self._resolve_launch_command()
+        if not cmd:
             return False
 
         try:
             self._proc = subprocess.Popen(
-                [str(self.binary_path), "--position", self.position],
+                cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,

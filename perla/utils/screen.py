@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Optional
@@ -60,7 +61,7 @@ def capture_screen(
     timeout: float = 5.0,
 ) -> tuple[Optional[Path], Optional[str]]:
     """
-    Silently capture the main macOS display using `screencapture -x`.
+    Silently capture the main display (`screencapture -x` on macOS, `PIL.ImageGrab` on Windows).
 
     Returns:
         (image_path, None) on success, or (None, reason) on failure/missing permission.
@@ -72,6 +73,34 @@ def capture_screen(
         return None, f"Could not create screenshot folder: {e}"
 
     dest = target_dir / f"screen_{int(time.time() * 1000)}.png"
+
+    if sys.platform == "win32":
+        try:
+            from PIL import ImageGrab
+        except ImportError:
+            return None, "Pillow missing hai Windows screenshot ke liye. Install karo: uv pip install pillow"
+        try:
+            img = ImageGrab.grab()
+            img.save(dest)
+        except Exception as e:
+            if dest.exists():
+                try:
+                    dest.unlink()
+                except OSError:
+                    pass
+            return None, f"Windows screen capture failed: {e}"
+
+        if not dest.is_file() or dest.stat().st_size == 0:
+            if dest.exists():
+                try:
+                    dest.unlink()
+                except OSError:
+                    pass
+            return None, "Failed to save Windows screenshot."
+
+        _prune_old_screenshots(target_dir, keep=keep_last)
+        return dest, None
+
     try:
         proc = subprocess.run(
             ["screencapture", "-x", str(dest)],

@@ -1,8 +1,9 @@
-"""`perla-doctor` — One-command readiness & latency diagnostic for Perla on macOS."""
+"""`perla-doctor` — One-command readiness & latency diagnostic for Perla (macOS & Windows)."""
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import shutil
 import sys
@@ -15,6 +16,10 @@ from perla.audio.vad import find_silero_vad_model
 from perla.config import load_config
 from perla.live_pty import is_using_builtin_speakers
 from perla.stt.apple_speech import AppleSpeechSTTEngine
+from perla.stt.faster_whisper_engine import (
+    map_mlx_model_to_faster_whisper,
+    select_device_and_compute_type,
+)
 from perla.utils.latency import LatencyProfiler
 from perla.utils.screen import capture_screen
 
@@ -33,24 +38,28 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
         prefer_builtin_mic=cfg.audio.prefer_builtin_mic,
     )
     resolved_dev = cap._resolve_input_device()
+    mic_fix = (
+        "Windows Settings > Privacy & security > Microphone -> enable desktop apps"
+        if sys.platform == "win32"
+        else "System Settings > Privacy & Security > Microphone -> enable your terminal/VS Code"
+    )
     checks.append(
         {
             "name": "Microphone",
             "ok": mic_ok,
             "detail": f"{mic_detail} (active_dev={resolved_dev}, prefer_builtin_mic={cfg.audio.prefer_builtin_mic})",
-            "fix": "System Settings > Privacy & Security > Microphone -> enable your terminal/VS Code"
-            if not mic_ok
-            else "",
+            "fix": mic_fix if not mic_ok else "",
         }
     )
 
     # 2. Output speakers vs headphones (barge-in auto mode)
     on_speakers = is_using_builtin_speakers()
+    speaker_label = "Built-in Speakers" if sys.platform == "win32" else "MacBook Speakers"
     if not cfg.conversation.barge_in:
         barge_mode = "disabled"
     elif on_speakers:
         if cfg.conversation.barge_in_headphones_only or cfg.conversation.barge_in_speaker_mode == "off":
-            barge_mode = "paused on MacBook Speakers (headphones only)"
+            barge_mode = f"paused on {speaker_label} (headphones only)"
         elif cfg.conversation.barge_in_speaker_mode == "adaptive":
             barge_mode = "adaptive speaker-safe (pause-gap + echo-spike)"
         else:
@@ -61,10 +70,146 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
         {
             "name": "Audio Output & Barge-in",
             "ok": True,
-            "detail": f"{'MacBook Speakers' if on_speakers else 'Headphones/External'} | barge-in: {barge_mode}",
+            "detail": f"{speaker_label if on_speakers else 'Headphones/External'} | barge-in: {barge_mode}",
             "fix": "",
         }
     )
+
+    if sys.platform == "win32":
+        # 3. Screen Capture (Pillow)
+        if check_screen:
+            img, err = capture_screen(keep_last=5)
+            if img is not None:
+                try:
+                    img.unlink()
+                except OSError:
+                    pass
+                checks.append(
+                    {
+                        "name": "Screen Capture",
+                        "ok": True,
+                        "detail": "Ready (PIL.ImageGrab works silently)",
+                        "fix": "",
+                    }
+                )
+            else:
+                checks.append(
+                    {
+                        "name": "Screen Capture",
+                        "ok": False,
+                        "detail": err or "Screen capture failed",
+                        "fix": "uv pip install pillow",
+                    }
+                )
+
+        # 4. Faster-Whisper STT
+        fw_ok = importlib.util.find_spec("faster_whisper") is not None
+        fw_dev, fw_ctype = select_device_and_compute_type()
+        fw_model = map_mlx_model_to_faster_whisper(cfg.stt.model)
+        checks.append(
+            {
+                "name": "Faster-Whisper STT",
+                "ok": fw_ok,
+                "detail": (
+                    f"Ready (model={fw_model}, device={fw_dev}, compute_type={fw_ctype})"
+                    if fw_ok
+                    else "faster-whisper not installed"
+                ),
+                "fix": "" if fw_ok else "uv pip install faster-whisper",
+            }
+        )
+
+        # 5. Silero ONNX VAD
+        vad_path = find_silero_vad_model(base_dir)
+        checks.append(
+            {
+                "name": "Silero ONNX VAD",
+                "ok": vad_path is not None,
+                "detail": f"Ready ({vad_path.name})" if vad_path else "silero_vad.onnx not found",
+                "fix": "Place silero_vad.onnx in models/" if not vad_path else "",
+            }
+        )
+
+        # 6. TTS engine (Edge TTS / Kokoro)
+        tts_engine = cfg.tts.engine.lower()
+        if tts_engine == "kokoro":
+            m_ok = (base_dir / "models" / "kokoro-v1.0.onnx").is_file()
+            checks.append(
+                {
+                    "name": "TTS Engine",
+                    "ok": m_ok,
+                    "detail": (
+                        f"Kokoro Offline ({cfg.tts.voice}, lang={cfg.tts.lang})"
+                        if m_ok
+                        else "Kokoro model missing in models/"
+                    ),
+                    "fix": "" if m_ok else "Models auto-download on first start",
+                }
+            )
+        else:
+            edge_mod_ok = importlib.util.find_spec("edge_tts") is not None
+            ff_ok = bool(shutil.which("ffmpeg"))
+            tts_ok = edge_mod_ok and ff_ok
+            detail = (
+                f"Edge Neural ({cfg.tts.edge_voice}, rate={cfg.tts.edge_rate})"
+                if tts_ok
+                else ("edge-tts missing" if not edge_mod_ok else "ffmpeg missing for Edge TTS")
+            )
+            fix = "" if tts_ok else ("uv pip install edge-tts" if not edge_mod_ok else "winget install Gyan.FFmpeg")
+            checks.append(
+                {
+                    "name": "TTS Engine",
+                    "ok": tts_ok,
+                    "detail": detail,
+                    "fix": fix,
+                }
+            )
+
+        # 7. Windows HUD (Tkinter)
+        tk_ok = importlib.util.find_spec("tkinter") is not None
+        checks.append(
+            {
+                "name": "Windows HUD",
+                "ok": tk_ok,
+                "detail": "Ready (perla.ui.windows_hud Tkinter Floating Pearl Orb)"
+                if tk_ok
+                else "tkinter not available in this Python build",
+                "fix": "" if tk_ok else "Install Python from python.org with Tcl/Tk enabled",
+            }
+        )
+
+        # 8. Windows ConPTY (pywinpty)
+        winpty_ok = importlib.util.find_spec("winpty") is not None
+        checks.append(
+            {
+                "name": "Windows ConPTY (pywinpty)",
+                "ok": winpty_ok,
+                "detail": "Ready (pywinpty installed for live TUI wrapper)"
+                if winpty_ok
+                else "pywinpty not installed",
+                "fix": "" if winpty_ok else "uv pip install pywinpty",
+            }
+        )
+
+        # 9. CLI Backends
+        agy_path = shutil.which("agy")
+        claude_path = shutil.which("claude")
+        checks.append(
+            {
+                "name": "CLI Backends",
+                "ok": bool(agy_path or claude_path),
+                "detail": f"agy={'OK' if agy_path else 'missing'}, claude={'OK' if claude_path else 'missing'}",
+                "fix": "" if (agy_path or claude_path) else "Install agy or claude CLI and add it to PATH",
+            }
+        )
+
+        profiler = LatencyProfiler()
+        latency = profiler.summarize(limit=20)
+        return {
+            "ok": all(c["ok"] for c in checks),
+            "checks": checks,
+            "latency": latency,
+        }
 
     # 3. macOS Screen Recording permission
     if check_screen:
@@ -266,7 +411,7 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="perla-doctor — Check Perla macOS permissions, audio, VAD, TTS, and latency",
+        description="perla-doctor — Check Perla permissions, audio, STT, VAD, TTS, HUD, and latency",
         prog="perla-doctor",
     )
     parser.add_argument(
