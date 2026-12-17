@@ -75,7 +75,7 @@ class ConversationConfig:
     silence_threshold: float = 0.004
     silence_duration: float = 1.8
     initial_timeout: float = 8.0
-    follow_up_timeout: float = 10.0
+    follow_up_timeout: float = 15.0
     max_listen_seconds: float = 35.0
     continuous_mode: bool = True
     vad_enabled: bool = True

@@ -623,7 +623,7 @@ class TestLocalActionsDoctorAndModels:
         assert seen["language"] == "en"
         assert seen["task"] == "transcribe"
         assert seen["path_or_hf_repo"] == "mlx-community/whisper-small-mlx"
-        assert seen["initial_prompt"] == "Hey Perla, Perla, agy"
+        assert seen["initial_prompt"] == "Hey Perla, Perla."
 
         seen.clear()
         stt.transcribe(np.zeros(1600, dtype=np.int16), fast_wake=False)

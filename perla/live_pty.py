@@ -253,6 +253,8 @@ class PerlaLivePTY:
             position=config.ui.position,
             on_action=self.handle_hud_action,
         )
+        wake_tokens = config.wake.phrase.strip().split()
+        wake_short = f"{config.wake.phrase.strip().title()}, {wake_tokens[-1].title()}." if wake_tokens else "Hey Perla, Perla."
         self.stt = WhisperMLXEngine(
             model=config.stt.model,
             wake_model=config.stt.wake_model,
@@ -261,6 +263,7 @@ class PerlaLivePTY:
             task=config.stt.task,
             romanize_devanagari=config.stt.romanize_devanagari,
             initial_prompt=config.stt.initial_prompt,
+            wake_prompt=wake_short,
         )
         self.tts = self._init_tts(config)
 
@@ -324,6 +327,9 @@ class PerlaLivePTY:
         self.stt.task = new_cfg.stt.task
         self.stt.romanize_devanagari = new_cfg.stt.romanize_devanagari
         self.stt.initial_prompt = new_cfg.stt.initial_prompt
+        new_wake_tokens = new_cfg.wake.phrase.strip().split()
+        if new_wake_tokens:
+            self.stt.wake_prompt = f"{new_cfg.wake.phrase.strip().title()}, {new_wake_tokens[-1].title()}."
 
         # Lazily load Silero VAD if it was enabled via hot reload
         if new_cfg.conversation.vad_enabled and not self.vad.is_loaded:

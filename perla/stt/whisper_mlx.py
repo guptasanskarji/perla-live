@@ -316,6 +316,7 @@ class WhisperMLXEngine:
         task: str = "translate",
         romanize_devanagari: bool = True,
         initial_prompt: Optional[str] = None,
+        wake_prompt: Optional[str] = "Hey Perla, Perla.",
     ) -> None:
         self.model = model
         self.wake_model = wake_model
@@ -324,6 +325,7 @@ class WhisperMLXEngine:
         self.task = task
         self.romanize_devanagari = bool(romanize_devanagari)
         self.initial_prompt = initial_prompt
+        self.wake_prompt = wake_prompt
         self._mlx_whisper: Any = None
         self._model_path: str = model
         self._wake_model_path: Optional[str] = wake_model
@@ -411,6 +413,9 @@ class WhisperMLXEngine:
                 "compression_ratio_threshold": 2.4,
                 "logprob_threshold": -1.5,
             }
+            # Use focused 2-word wake prompt ONLY so whisper-small never hallucinates unrelated words
+            if self.wake_prompt:
+                kwargs["initial_prompt"] = self.wake_prompt
         else:
             kwargs = {
                 "path_or_hf_repo": self._model_path or self.model,
@@ -422,10 +427,8 @@ class WhisperMLXEngine:
             }
             if self.task != "translate" and self.language:
                 kwargs["language"] = self.language
-
-        # Always pass initial_prompt (including fast_wake!) so Whisper recognizes "Hey Perla" reliably
-        if self.initial_prompt:
-            kwargs["initial_prompt"] = self.initial_prompt
+            if self.initial_prompt:
+                kwargs["initial_prompt"] = self.initial_prompt
 
         result = self._mlx_whisper.transcribe(audio_f32, **kwargs)
         text = str(result.get("text", "")).strip() if isinstance(result, dict) else str(result).strip()

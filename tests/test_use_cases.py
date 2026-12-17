@@ -75,6 +75,7 @@ class TestUserConfigContract:
 
         # Conversation safety & Bluetooth stability contract
         assert cfg.conversation.silence_duration >= 1.5
+        assert cfg.conversation.follow_up_timeout >= 15.0
         assert cfg.conversation.vad_enabled is True
         assert cfg.conversation.barge_in is True
         assert cfg.conversation.barge_in_speaker_mode == "adaptive"
@@ -133,7 +134,8 @@ class TestCoreVoicePipelineUseCases:
             model="mlx-community/whisper-large-v3-turbo",
             wake_model="mlx-community/whisper-small-mlx",
             task="translate",
-            initial_prompt="Hey Perla, Perla, agy",
+            initial_prompt="Hey Perla, Perla, agy, Antigravity, Hinglish, batao",
+            wake_prompt="Hey Perla, Perla.",
         )
         stt._mlx_whisper = FakeMLX()
         stt._loaded = True
@@ -143,7 +145,10 @@ class TestCoreVoicePipelineUseCases:
         assert captured["path_or_hf_repo"] == "mlx-community/whisper-small-mlx"
         assert captured["language"] == "en"
         assert captured["task"] == "transcribe"
-        assert captured["initial_prompt"] == "Hey Perla, Perla, agy"
+        # fast_wake uses ONLY the focused short wake_prompt (never leaks "batao"/"Hinglish")
+        assert captured["initial_prompt"] == "Hey Perla, Perla."
+        assert "batao" not in captured["initial_prompt"].lower()
+        assert "hinglish" not in captured["initial_prompt"].lower()
         assert captured["no_speech_threshold"] == 0.85
         assert captured["logprob_threshold"] == -1.5
 
@@ -158,14 +163,14 @@ class TestCoreVoicePipelineUseCases:
         # Same borderline segment is still filtered in strict primary mode
         assert stt.transcribe(np.zeros(1600, dtype=np.int16), fast_wake=False) == ""
 
-        # Primary query mode uses large-v3-turbo + translate
+        # Primary query mode uses large-v3-turbo + translate + full initial_prompt
         stt._mlx_whisper = FakeMLX()
         captured.clear()
         stt.transcribe(np.zeros(1600, dtype=np.int16), fast_wake=False)
         assert captured["path_or_hf_repo"] == "mlx-community/whisper-large-v3-turbo"
         assert captured["task"] == "translate"
         assert "language" not in captured
-        assert captured["initial_prompt"] == "Hey Perla, Perla, agy"
+        assert captured["initial_prompt"] == "Hey Perla, Perla, agy, Antigravity, Hinglish, batao"
         assert captured["no_speech_threshold"] == 0.6
 
     def test_hallucination_echo_pty_sanitizer_and_text_cleaner_contracts(self):

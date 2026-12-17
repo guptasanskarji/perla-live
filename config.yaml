@@ -69,8 +69,8 @@ conversation:
   silence_threshold: 0.0025
   silence_duration: 1.8
   initial_timeout: 8.0
-  # After Perla speaks, stays listening for follow-ups for 10s without repeating "Hey Perla"
-  follow_up_timeout: 10.0
+  # After Perla speaks, stays listening for follow-ups for 15s without repeating "Hey Perla"
+  follow_up_timeout: 15.0
   max_listen_seconds: 35.0
   continuous_mode: true
   # Silero ONNX VAD speech gate (blocks fan/background noise & Whisper glitches, ~5 MB RAM)
