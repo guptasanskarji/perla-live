@@ -276,20 +276,26 @@ class _DualModelCache:
             if mod is None or not hasattr(mod, "ModelHolder"):
                 return
             holder = mod.ModelHolder
+            load_fn = getattr(mod, "load_model", None)
             orig_get = holder.get_model
 
-            def cached_get_model(path_or_hf_repo: str, dtype: Any):
-                key = (path_or_hf_repo, dtype)
+            @classmethod  # type: ignore[misc]
+            def cached_get_model(holder_cls: Any, model_path: str, dtype: Any):
+                key = (model_path, dtype)
                 with cls._lock:
                     cached = cls._models.get(key)
-                if cached is not None:
-                    return cached
-                model = orig_get(path_or_hf_repo, dtype)
-                with cls._lock:
-                    cls._models[key] = model
-                return model
+                if cached is None:
+                    if callable(load_fn):
+                        cached = load_fn(model_path, dtype=dtype)
+                    else:
+                        cached = orig_get(model_path, dtype)
+                    with cls._lock:
+                        cls._models[key] = cached
+                holder_cls.model = cached
+                holder_cls.model_path = model_path
+                return cached
 
-            holder.get_model = staticmethod(cached_get_model)
+            holder.get_model = cached_get_model
             cls._installed = True
             logger.debug("Installed dual-model RAM cache on mlx_whisper.transcribe.ModelHolder")
 
@@ -315,7 +321,23 @@ class WhisperMLXEngine:
         self.romanize_devanagari = bool(romanize_devanagari)
         self.initial_prompt = initial_prompt
         self._mlx_whisper: Any = None
+        self._model_path: str = model
+        self._wake_model_path: Optional[str] = wake_model
         self._loaded = False
+
+    @staticmethod
+    def _resolve_local_model(repo_or_path: str) -> str:
+        """Resolve local HF snapshot directory once so live turns never touch the network."""
+        try:
+            from pathlib import Path
+
+            if Path(repo_or_path).exists():
+                return repo_or_path
+            from huggingface_hub import snapshot_download
+
+            return snapshot_download(repo_or_path, local_files_only=True)
+        except Exception:
+            return repo_or_path
 
     def load(self) -> None:
         if self._loaded and self._mlx_whisper is not None:
@@ -324,6 +346,36 @@ class WhisperMLXEngine:
 
         self._mlx_whisper = mlx_whisper
         _DualModelCache.install()
+        self._model_path = self._resolve_local_model(self.model)
+
+        # Warm up primary + wake models on Metal at startup so first "Hey Perla" is ~180ms
+        silent = np.zeros(8000, dtype=np.float32)
+        warm_kwargs: dict[str, Any] = {
+            "path_or_hf_repo": self._model_path,
+            "condition_on_previous_text": False,
+        }
+        if self.language:
+            warm_kwargs["language"] = self.language
+        try:
+            mlx_whisper.transcribe(silent, **warm_kwargs)
+        except Exception as exc:
+            logger.debug("Primary Whisper warmup skipped: %s", exc)
+
+        if self.wake_model and self.wake_model != self.model:
+            self._wake_model_path = self._resolve_local_model(self.wake_model)
+            try:
+                mlx_whisper.transcribe(
+                    silent,
+                    path_or_hf_repo=self._wake_model_path,
+                    language="en",
+                    task="transcribe",
+                    condition_on_previous_text=False,
+                )
+            except Exception as exc:
+                logger.debug("Wake Whisper warmup skipped: %s", exc)
+        else:
+            self._wake_model_path = self._model_path
+
         self._loaded = True
         logger.info("WhisperMLXEngine ready (model=%s, wake_model=%s)", self.model, self.wake_model)
 
@@ -347,19 +399,24 @@ class WhisperMLXEngine:
 
         kwargs: dict[str, Any] = {
             "condition_on_previous_text": False,
+            "no_speech_threshold": 0.6,
+            "compression_ratio_threshold": 2.4,
+            "logprob_threshold": -1.0,
         }
 
         if fast_wake:
-            kwargs["path_or_hf_repo"] = self.wake_model or self.model
+            kwargs["path_or_hf_repo"] = self._wake_model_path or self._model_path or self.wake_model or self.model
             kwargs["language"] = "en"
             kwargs["task"] = "transcribe"
         else:
-            kwargs["path_or_hf_repo"] = self.model
+            kwargs["path_or_hf_repo"] = self._model_path or self.model
             kwargs["task"] = self.task
             if self.task != "translate" and self.language:
                 kwargs["language"] = self.language
-            if self.initial_prompt:
-                kwargs["initial_prompt"] = self.initial_prompt
+
+        # Always pass initial_prompt (including fast_wake!) so Whisper recognizes "Hey Perla" reliably
+        if self.initial_prompt:
+            kwargs["initial_prompt"] = self.initial_prompt
 
         result = self._mlx_whisper.transcribe(audio_f32, **kwargs)
         text = str(result.get("text", "")).strip() if isinstance(result, dict) else str(result).strip()

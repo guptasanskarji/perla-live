@@ -11,6 +11,8 @@ wake:
     - "hey purla"
     - "hey paula"
     - "hey perler"
+    - "hey pearl"
+    - "hey pela"
     - "a perla"
     - "perla"
   speech_threshold: 0.004

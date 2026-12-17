@@ -615,6 +615,7 @@ class TestLocalActionsDoctorAndModels:
             model="mlx-community/whisper-large-v3-turbo",
             wake_model="mlx-community/whisper-small-mlx",
             task="translate",
+            initial_prompt="Hey Perla, Perla, agy",
         )
         stt._mlx_whisper = FakeMLX()
         stt._loaded = True
@@ -622,6 +623,7 @@ class TestLocalActionsDoctorAndModels:
         assert seen["language"] == "en"
         assert seen["task"] == "transcribe"
         assert seen["path_or_hf_repo"] == "mlx-community/whisper-small-mlx"
+        assert seen["initial_prompt"] == "Hey Perla, Perla, agy"
 
         seen.clear()
         stt.transcribe(np.zeros(1600, dtype=np.int16), fast_wake=False)
