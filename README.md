@@ -220,6 +220,23 @@ perla-doctor
 
 ---
 
+## Testing & Regression Guard
+
+Perla ships with a full **Use-Case & UI Regression Contract Suite** (`tests/test_perla.py` + `tests/test_use_cases.py`) plus an automatic `pre-commit` guard so new features never break existing settings, wake-word accuracy, voice modes, or the compiled macOS Swift HUD:
+
+```bash
+# Run all fast unit, config-contract, and compiled Swift UI smoke tests (~6s)
+./scripts/verify.sh
+
+# Run only UI contracts & compiled Swift HUD binary smoke tests (left/right/themes)
+./scripts/verify.sh --ui
+
+# Run full suite PLUS real spoken-audio "Hey Perla" MLX Whisper wake E2E
+./scripts/verify.sh --live
+```
+
+---
+
 ## License
 
 MIT License — Copyright (c) 2026 Rewati Raman Prasad. See [LICENSE](LICENSE).

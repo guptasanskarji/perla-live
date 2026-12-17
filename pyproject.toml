@@ -64,3 +64,8 @@ select = ["E", "F", "W", "I"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-m 'not live'"
+markers = [
+    "ui: compiled Swift HUD binary and UI contract regression tests",
+    "live: real local MLX Whisper spoken-audio end-to-end tests",
+]
