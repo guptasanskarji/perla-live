@@ -77,7 +77,7 @@ class TestUserConfigContract:
         assert cfg.conversation.silence_duration >= 1.5
         assert cfg.conversation.vad_enabled is True
         assert cfg.conversation.barge_in is True
-        assert cfg.conversation.barge_in_headphones_only is True
+        assert cfg.conversation.barge_in_speaker_mode == "adaptive"
         assert cfg.conversation.hot_reload is True
         assert cfg.audio.prefer_builtin_mic is True
 
@@ -313,6 +313,173 @@ class TestAllFeatureUseCases:
         assert mgr.handle("remind me in 0.05 seconds to stretch").matched is True
         time.sleep(0.15)
         assert len(fired) == 1 and "stretch" in fired[0][1]
+
+
+# =============================================================================
+# 3B. ADAPTIVE VOICE BARGE-IN UNIT & INTEGRATION TESTS
+# =============================================================================
+
+
+class TestAdaptiveBargeIn:
+    """Unit & live-PTY integration tests for interrupting Perla on headphones AND MacBook speakers."""
+
+    def test_headphones_barge_in_requires_sustained_speech_after_grace(self):
+        from perla.audio.barge_in import AdaptiveBargeInDetector, BargeInSettings
+
+        det = AdaptiveBargeInDetector(BargeInSettings(required_frames=3, grace_seconds=0.45))
+
+        # Inside grace window -> never interrupts
+        for t in (0.1, 0.2, 0.3, 0.4):
+            assert (
+                det.evaluate(
+                    mic_rms=0.08, vad_prob=0.95, tts_rms=0.20, elapsed_since_speak=t, using_speakers=False
+                )
+                is False
+            )
+
+        # Quiet or low-VAD frames -> no trigger
+        assert (
+            det.evaluate(
+                mic_rms=0.01, vad_prob=0.95, tts_rms=0.20, elapsed_since_speak=0.6, using_speakers=False
+            )
+            is False
+        )
+        assert (
+            det.evaluate(
+                mic_rms=0.05, vad_prob=0.30, tts_rms=0.20, elapsed_since_speak=0.7, using_speakers=False
+            )
+            is False
+        )
+
+        # 3 consecutive real speech frames -> interrupts on 3rd frame!
+        assert (
+            det.evaluate(
+                mic_rms=0.04, vad_prob=0.80, tts_rms=0.20, elapsed_since_speak=0.8, using_speakers=False
+            )
+            is False
+        )
+        assert (
+            det.evaluate(
+                mic_rms=0.04, vad_prob=0.80, tts_rms=0.20, elapsed_since_speak=0.9, using_speakers=False
+            )
+            is False
+        )
+        assert (
+            det.evaluate(
+                mic_rms=0.04, vad_prob=0.80, tts_rms=0.20, elapsed_since_speak=1.0, using_speakers=False
+            )
+            is True
+        )
+
+    def test_speakers_adaptive_rejects_self_echo_bleed(self):
+        from perla.audio.barge_in import AdaptiveBargeInDetector, BargeInSettings
+
+        det = AdaptiveBargeInDetector(BargeInSettings(speaker_mode="adaptive", required_frames=3, grace_seconds=0.45))
+
+        # Calibrate speaker bleed during grace window (~0.030 RMS bleed)
+        for t in (0.1, 0.2, 0.3, 0.4):
+            assert (
+                det.evaluate(
+                    mic_rms=0.030, vad_prob=0.85, tts_rms=0.18, elapsed_since_speak=t, using_speakers=True
+                )
+                is False
+            )
+        assert 0.025 <= det.echo_rms_ema <= 0.035
+
+        # 20 frames of steady speaker echo (even with high VAD!) must NEVER falsely interrupt Perla
+        for i in range(20):
+            assert (
+                det.evaluate(
+                    mic_rms=0.032,
+                    vad_prob=0.90,
+                    tts_rms=0.18,
+                    elapsed_since_speak=0.6 + i * 0.08,
+                    using_speakers=True,
+                )
+                is False
+            )
+
+    def test_speakers_adaptive_triggers_on_loud_voice_over_spike(self):
+        from perla.audio.barge_in import AdaptiveBargeInDetector, BargeInSettings
+
+        det = AdaptiveBargeInDetector(BargeInSettings(speaker_mode="adaptive", required_frames=3, grace_seconds=0.45))
+
+        # Calibrate echo baseline (~0.028 RMS)
+        for t in (0.1, 0.2, 0.3):
+            det.evaluate(mic_rms=0.028, vad_prob=0.80, tts_rms=0.15, elapsed_since_speak=t, using_speakers=True)
+
+        # User speaks louder/closer over speakers (~0.085 RMS > 0.028 * 1.9) -> triggers on 3rd frame
+        results = [
+            det.evaluate(
+                mic_rms=0.085, vad_prob=0.88, tts_rms=0.15, elapsed_since_speak=0.7 + i * 0.08, using_speakers=True
+            )
+            for i in range(3)
+        ]
+        assert results == [False, False, True]
+
+    def test_speakers_adaptive_triggers_during_inter_word_pause_gap(self):
+        from perla.audio.barge_in import AdaptiveBargeInDetector, BargeInSettings
+
+        det = AdaptiveBargeInDetector(BargeInSettings(speaker_mode="adaptive", required_frames=2, grace_seconds=0.45))
+
+        # During a pause between Perla's words (tts_rms < 0.015), normal speaking volume interrupts cleanly
+        assert (
+            det.evaluate(
+                mic_rms=0.022, vad_prob=0.78, tts_rms=0.002, elapsed_since_speak=0.8, using_speakers=True
+            )
+            is False
+        )
+        assert (
+            det.evaluate(
+                mic_rms=0.022, vad_prob=0.78, tts_rms=0.002, elapsed_since_speak=0.9, using_speakers=True
+            )
+            is True
+        )
+
+    def test_speakers_off_mode_never_interrupts_on_speakers(self):
+        from perla.audio.barge_in import AdaptiveBargeInDetector, BargeInSettings
+
+        det = AdaptiveBargeInDetector(BargeInSettings(speaker_mode="off", required_frames=1, grace_seconds=0.0))
+        assert (
+            det.evaluate(mic_rms=0.50, vad_prob=0.99, tts_rms=0.0, elapsed_since_speak=1.0, using_speakers=True)
+            is False
+        )
+
+    def test_live_pty_monitor_barge_in_stops_playback_and_preserves_pre_roll(self, tmp_path: Path, monkeypatch):
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text(
+            "ui:\n  enabled: false\nconversation:\n  vad_enabled: false\n  barge_in: true\n"
+            '  barge_in_speaker_mode: "adaptive"\n  barge_in_frames: 2\n  barge_in_grace_seconds: 0.0\n'
+        )
+        app = PerlaLivePTY(load_config(cfg_path), tmp_path, backend="agy", config_path=cfg_path)
+        app.hud = MagicMock()
+        app.playback = MagicMock()
+        app._is_speaking.set()
+        app._speak_started_at = time.monotonic() - 1.0
+        app._current_tts_rms = 0.001  # Speaker pause gap
+
+        # Feed 3 chunks of clear user voice (RMS ~ 0.15) into mock capture
+        loud_chunk = np.full(1280, 5000, dtype=np.int16)
+        chunks = iter([loud_chunk, loud_chunk, loud_chunk])
+        monkeypatch.setattr(app.capture, "read_chunk", lambda timeout=0.0: next(chunks, None))
+        monkeypatch.setattr("perla.live_pty.is_using_builtin_speakers", lambda: True)
+
+        orig_trigger = app.trigger_barge_in
+
+        def _trigger_and_clear(pre_roll=None):
+            orig_trigger(pre_roll=pre_roll)
+            app._is_speaking.clear()
+
+        app.trigger_barge_in = _trigger_and_clear  # type: ignore[method-assign]
+        app._monitor_barge_in()
+
+        assert app._barge_in_event.is_set() is True
+        assert app._barge_in_audio is not None and len(app._barge_in_audio) >= 2
+        app.playback.stop.assert_called_once()
+
+        # Quick stop commands ("wait", "ruko", "stop speaking") stop without hitting agy
+        assert app._handle_quick_command("wait") is True
+        assert app._handle_quick_command("stop speaking") is True
 
 
 # =============================================================================

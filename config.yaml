@@ -78,10 +78,14 @@ conversation:
   vad_threshold: 0.30
   # Barge-in: speak while Perla is talking to interrupt immediately like Gemini Live
   barge_in: true
-  # Auto-disable mic barge-in on MacBook Speakers (prevents self-echo); auto-enables on headphones/earbuds
-  barge_in_headphones_only: true
+  # Speaker barge-in mode: "adaptive" (echo-safe on MacBook Speakers + full on earbuds), "off" (earbuds only), "always"
+  barge_in_speaker_mode: "adaptive"
+  barge_in_headphones_only: false
   barge_in_rms_threshold: 0.030
   barge_in_vad_threshold: 0.65
+  barge_in_speaker_min_rms: 0.045
+  barge_in_speaker_vad_threshold: 0.72
+  barge_in_speaker_spike_ratio: 1.9
   barge_in_frames: 3
   barge_in_grace_seconds: 0.45
   # Watch config.yaml and reload voice/speed/VAD/wake settings live without restarting

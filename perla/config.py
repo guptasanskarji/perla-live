@@ -81,9 +81,13 @@ class ConversationConfig:
     vad_enabled: bool = True
     vad_threshold: float = 0.40
     barge_in: bool = True
-    barge_in_headphones_only: bool = True
+    barge_in_headphones_only: bool = False
+    barge_in_speaker_mode: str = "adaptive"
     barge_in_rms_threshold: float = 0.030
     barge_in_vad_threshold: float = 0.65
+    barge_in_speaker_min_rms: float = 0.045
+    barge_in_speaker_vad_threshold: float = 0.72
+    barge_in_speaker_spike_ratio: float = 1.9
     barge_in_frames: int = 3
     barge_in_grace_seconds: float = 0.45
     hot_reload: bool = True

@@ -34,6 +34,7 @@ from typing import Optional
 import numpy as np
 
 from perla.actions import InstantCommandEngine, SafetyGate
+from perla.audio.barge_in import AdaptiveBargeInDetector, BargeInSettings
 from perla.audio.capture import AudioCapture
 from perla.audio.cues import AudioCues
 from perla.audio.playback import AudioPlayback
@@ -217,6 +218,7 @@ class PerlaLivePTY:
         self._follow_up_event = threading.Event()
         self._barge_in_audio: Optional[list[np.ndarray]] = None
         self._speak_started_at: float = 0.0
+        self._current_tts_rms: float = 0.0
         self._last_spoken_text: str = ""
         self._last_spoken_at: float = 0.0
         self._turn_stt_ms: Optional[float] = None
@@ -628,6 +630,7 @@ class PerlaLivePTY:
         while self.playback.is_playing:
             if self._stop_event.is_set() or self._barge_in_event.is_set():
                 self.playback.stop()
+                self._current_tts_rms = 0.0
                 return False
             if arr.size > 0:
                 idx = int((time.monotonic() - t_start) * sr)
@@ -635,8 +638,10 @@ class PerlaLivePTY:
                     seg = arr[idx : min(idx + win, arr.size)]
                     if seg.size > 0:
                         rms = float(np.sqrt(np.mean(seg ** 2)))
+                        self._current_tts_rms = rms
                         self.hud.send_level(min(1.0, rms * 5.0), min_interval=0.04)
             time.sleep(0.025)
+        self._current_tts_rms = 0.0
         self.hud.send_level(0.0, min_interval=0.0)
         return not self._barge_in_event.is_set()
 
@@ -822,8 +827,12 @@ class PerlaLivePTY:
             "thanks perla",
             "bye perla",
             "stop",
+            "stop speaking",
             "ruko",
+            "wait",
+            "ek minute",
             "chup",
+            "be quiet",
         ):
             self._follow_up_event.clear()
             self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}"')
@@ -928,17 +937,40 @@ class PerlaLivePTY:
                 return None
         return audio
 
-    def _monitor_barge_in(self) -> None:
-        """While Perla speaks, watch mic for sustained human speech to interrupt playback."""
+    def _build_barge_in_detector(self) -> AdaptiveBargeInDetector:
         conv = self.config.conversation
-        if not conv.barge_in or (conv.barge_in_headphones_only and is_using_builtin_speakers()):
+        speaker_mode = (
+            "off"
+            if conv.barge_in_headphones_only
+            else (conv.barge_in_speaker_mode or "adaptive")
+        )
+        return AdaptiveBargeInDetector(
+            BargeInSettings(
+                enabled=conv.barge_in,
+                speaker_mode=speaker_mode,
+                headphone_rms_threshold=conv.barge_in_rms_threshold,
+                headphone_vad_threshold=conv.barge_in_vad_threshold,
+                speaker_min_rms=conv.barge_in_speaker_min_rms,
+                speaker_vad_threshold=conv.barge_in_speaker_vad_threshold,
+                speaker_spike_ratio=conv.barge_in_speaker_spike_ratio,
+                required_frames=conv.barge_in_frames,
+                grace_seconds=conv.barge_in_grace_seconds,
+            )
+        )
+
+    def _monitor_barge_in(self) -> None:
+        """While Perla speaks, watch mic for user speech (adaptive echo-safe on MacBook Speakers)."""
+        conv = self.config.conversation
+        on_speakers = is_using_builtin_speakers()
+        detector = self._build_barge_in_detector()
+
+        if not conv.barge_in or (on_speakers and detector.settings.speaker_mode == "off"):
             self.capture.drain()
             time.sleep(0.05)
             return
 
         pre_roll: list[np.ndarray] = []
         max_pre_roll = max(4, conv.barge_in_frames + 3)
-        consecutive = 0
         self.vad.reset()
 
         while self._is_speaking.is_set() and not self._stop_event.is_set():
@@ -951,28 +983,34 @@ class PerlaLivePTY:
             if len(pre_roll) > max_pre_roll:
                 pre_roll.pop(0)
 
-            # Skip brief grace window right after TTS playback starts
-            if (time.monotonic() - self._speak_started_at) < conv.barge_in_grace_seconds:
-                consecutive = 0
-                continue
+            f32 = chunk.astype(np.float32) / 32768.0
+            mic_rms = float(np.sqrt(np.mean(f32 ** 2)))
+            vad_prob = (
+                self.vad.speech_prob(chunk, sample_rate=self.config.audio.sample_rate)
+                if (conv.vad_enabled and self.vad.is_loaded)
+                else 1.0
+            )
+            elapsed = time.monotonic() - self._speak_started_at
 
-            if self._is_speech_chunk(
-                chunk,
-                rms_threshold=conv.barge_in_rms_threshold,
-                vad_threshold=conv.barge_in_vad_threshold,
-                use_vad=True,
+            if detector.evaluate(
+                mic_rms=mic_rms,
+                vad_prob=vad_prob,
+                tts_rms=self._current_tts_rms,
+                elapsed_since_speak=elapsed,
+                using_speakers=on_speakers,
             ):
-                consecutive += 1
-                if consecutive >= conv.barge_in_frames:
-                    logger.info("Barge-in detected (%d speech frames)", consecutive)
-                    self.trigger_barge_in(pre_roll=pre_roll)
-                    # Wait briefly for speaker thread to clear _is_speaking
-                    deadline = time.monotonic() + 0.35
-                    while self._is_speaking.is_set() and time.monotonic() < deadline:
-                        time.sleep(0.01)
-                    return
-            else:
-                consecutive = 0
+                logger.info(
+                    "Barge-in detected (speakers=%s, mic_rms=%.4f, echo_ema=%.4f, tts_rms=%.4f)",
+                    on_speakers,
+                    mic_rms,
+                    detector.echo_rms_ema,
+                    self._current_tts_rms,
+                )
+                self.trigger_barge_in(pre_roll=pre_roll)
+                deadline = time.monotonic() + 0.35
+                while self._is_speaking.is_set() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                return
 
     def _voice_worker(self) -> None:
         """Background voice loop: standby (~1% CPU) -> Hey Perla -> inject into live PTY."""

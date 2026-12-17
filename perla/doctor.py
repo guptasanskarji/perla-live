@@ -45,11 +45,17 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
 
     # 2. Output speakers vs headphones (barge-in auto mode)
     on_speakers = is_using_builtin_speakers()
-    barge_mode = (
-        "auto-paused on MacBook Speakers (zero self-echo)"
-        if (on_speakers and cfg.conversation.barge_in_headphones_only)
-        else "active"
-    )
+    if not cfg.conversation.barge_in:
+        barge_mode = "disabled"
+    elif on_speakers:
+        if cfg.conversation.barge_in_headphones_only or cfg.conversation.barge_in_speaker_mode == "off":
+            barge_mode = "paused on MacBook Speakers (headphones only)"
+        elif cfg.conversation.barge_in_speaker_mode == "adaptive":
+            barge_mode = "adaptive speaker-safe (pause-gap + echo-spike)"
+        else:
+            barge_mode = "always active"
+    else:
+        barge_mode = "active (headphones/external)"
     checks.append(
         {
             "name": "Audio Output & Barge-in",
