@@ -22,6 +22,7 @@ from perla.stt.faster_whisper_engine import (
     map_mlx_model_to_faster_whisper,
     select_device_and_compute_type,
 )
+from perla.utils.autostart import install_autostart, uninstall_autostart
 from perla.utils.latency import LatencyProfiler
 from perla.utils.logging_manager import get_log_health
 from perla.utils.notes_timers import NotesAndTimersManager
@@ -504,9 +505,29 @@ def main() -> None:
         action="store_true",
         help="Skip live screencapture permission probe",
     )
+    parser.add_argument(
+        "--install-autostart",
+        action="store_true",
+        help="Install opt-in login autostart (macOS LaunchAgent / Windows Startup headless launcher)",
+    )
+    parser.add_argument(
+        "--uninstall-autostart",
+        action="store_true",
+        help="Remove opt-in login autostart launcher",
+    )
     args = parser.parse_args()
 
-    report = run_doctor(Path(args.config), check_screen=not args.no_screen_check)
+    cfg_path = Path(args.config)
+    if args.install_autostart:
+        ok, target, msg = install_autostart(config_path=cfg_path)
+        print(msg)
+        sys.exit(0 if ok else 1)
+    if args.uninstall_autostart:
+        ok, target, msg = uninstall_autostart()
+        print(msg)
+        sys.exit(0 if ok else 1)
+
+    report = run_doctor(cfg_path, check_screen=not args.no_screen_check)
     if args.json:
         print(json.dumps(report, indent=2))
         sys.exit(0 if report["ok"] else 1)

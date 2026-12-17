@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
 import queue
@@ -10,7 +11,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 import sounddevice as sd
@@ -318,3 +319,54 @@ class AudioCapture:
             return True, f"{name} ({sr} Hz)"
         except Exception as exc:
             return False, f"No input device available ({exc})"
+
+
+def is_windows_wasapi_available() -> bool:
+    """Return True on Windows when optional `pyaudiowpatch` WASAPI loopback support is installed."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return importlib.util.find_spec("pyaudiowpatch") is not None
+    except Exception:
+        return False
+
+
+def get_windows_loopback_device() -> Optional[dict[str, Any]]:
+    """Discover default Windows WASAPI loopback device via optional `pyaudiowpatch` (safe None fallback)."""
+    if not is_windows_wasapi_available():
+        return None
+    pa = None
+    try:
+        import pyaudiowpatch as pyaudio  # type: ignore[import-not-found]
+
+        pa = pyaudio.PyAudio()
+        if hasattr(pa, "get_default_wasapi_loopback"):
+            info = pa.get_default_wasapi_loopback()
+            return dict(info) if isinstance(info, dict) else None
+    except Exception as exc:
+        logger.debug("Windows WASAPI loopback discovery unavailable: %s", exc)
+    finally:
+        if pa is not None:
+            try:
+                pa.terminate()
+            except Exception:
+                pass
+    return None
+
+
+def get_windows_comms_input_device() -> Optional[int]:
+    """Return preferred Windows communications/microphone-array input device index when present."""
+    if sys.platform != "win32":
+        return None
+    try:
+        devices = sd.query_devices()
+    except Exception:
+        return None
+    comms_keywords = ("communications", "microphone array", "headset", "hands-free")
+    for idx, dev in enumerate(devices):
+        if int(dev.get("max_input_channels", 0)) <= 0:
+            continue
+        name = str(dev.get("name", "")).lower()
+        if any(kw in name for kw in comms_keywords):
+            return idx
+    return None

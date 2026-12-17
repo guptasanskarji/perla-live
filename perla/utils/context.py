@@ -497,6 +497,92 @@ def _read_browser_tab(app_name: str) -> tuple[str, str]:
     return "", ""
 
 
+def _normalize_browser_url(raw: str) -> str:
+    """Validate and normalize an extracted browser address-bar string to an http(s) URL."""
+    val = (raw or "").strip().strip('"').strip("'")
+    if not val or " " in val:
+        return ""
+    lower = val.lower()
+    # Ignore internal browser / non-web schemes
+    if lower.startswith(("about:", "chrome:", "edge:", "brave:", "arc:", "moz-extension:", "file:", "javascript:", "data:", "view-source:")):
+        return ""
+    if "://" not in val:
+        # Chrome/Edge UIA address bar frequently omits https:// (e.g. "youtube.com/watch?v=abc")
+        if "." not in val.split("/")[0] and not lower.startswith("localhost"):
+            return ""
+        val = f"https://{val}"
+    try:
+        parsed = urllib.parse.urlparse(val)
+    except Exception:
+        return ""
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return ""
+    return val
+
+
+_WINDOWS_UIA_URL_PS_SCRIPT = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class PerlaWin32 { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }'
+$hwnd = [PerlaWin32]::GetForegroundWindow()
+if ($hwnd -eq [IntPtr]::Zero) { exit 0 }
+$win = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+if ($null -eq $win) { exit 0 }
+$cond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::Edit
+)
+$edits = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+foreach ($el in $edits) {
+    $name = ($el.Current.Name + '').ToLowerInvariant()
+    $aid = ($el.Current.AutomationId + '').ToLowerInvariant()
+    if ($name -match 'address|url|search with' -or $aid -match 'urlbar|address|omnibox') {
+        $pat = $null
+        if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pat)) {
+            $val = $pat.Current.Value
+            if ($val) { Write-Output $val; exit 0 }
+        }
+    }
+}
+"""
+
+
+def _get_windows_browser_url(timeout: float = 1.5) -> str:
+    """Read the focused Windows browser address-bar URL via lightweight .NET UIAutomationClient."""
+    if sys.platform != "win32":
+        return ""
+    run_kwargs: dict[str, object] = {
+        "capture_output": True,
+        "text": True,
+        "timeout": max(0.3, float(timeout)),
+    }
+    create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if create_no_window:
+        run_kwargs["creationflags"] = create_no_window
+    try:
+        proc = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                _WINDOWS_UIA_URL_PS_SCRIPT,
+            ],
+            **run_kwargs,  # type: ignore[arg-type]
+        )
+        if proc.returncode != 0:
+            return ""
+        for line in (proc.stdout or "").splitlines():
+            url = _normalize_browser_url(line)
+            if url:
+                return url
+    except Exception as e:
+        logger.debug("Windows browser URL UIA read failed: %s", e)
+    return ""
+
+
 def get_active_browser_tab(frontmost_app: str = "") -> tuple[str, str, str]:
     """
     Return (browser_name, tab_title, tab_url).
@@ -518,7 +604,8 @@ def get_active_browser_tab(frontmost_app: str = "") -> tuple[str, str, str]:
             for suffix in suffixes:
                 if lowered.endswith(suffix):
                     page_title = win_title[: len(win_title) - len(suffix)].strip(" -—|")
-                    return browser_name, page_title or win_title, ""
+                    tab_url = _get_windows_browser_url(timeout=1.5)
+                    return browser_name, page_title or win_title, tab_url
         return "", "", ""
 
     candidates: list[str] = []

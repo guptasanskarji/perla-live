@@ -42,7 +42,13 @@ else:
 
 import numpy as np
 
-from perla.actions import InstantCommandEngine, RoutineManager, SafetyGate
+from perla.actions import (
+    InstantCommandEngine,
+    RoutineManager,
+    SafetyGate,
+    is_diagnostics_request,
+    run_voice_diagnostics,
+)
 from perla.audio.barge_in import AdaptiveBargeInDetector, BargeInSettings
 from perla.audio.capture import AudioCapture
 from perla.audio.cues import AudioCues
@@ -378,8 +384,28 @@ def is_self_echo(
     return f" {joined} " in f" {spoken_joined} "
 
 
+def resolve_launch_backend(
+    cli_backend: Optional[str],
+    config: PerlaConfig,
+    *,
+    headless: bool = False,
+) -> str:
+    """Resolve effective backend for CLI launch.
+
+    In ``--headless`` mode, always prefers Standalone Streaming Brain (``config.brain.provider``
+    or ``"auto"``) so no interactive terminal PTY is ever attached.
+    """
+    cleaned = (cli_backend or "").strip().lower()
+    if headless:
+        if cleaned and is_standalone_backend(cleaned):
+            return cleaned
+        configured_brain = (config.brain.provider or "auto").strip().lower()
+        return configured_brain if is_standalone_backend(configured_brain) else "auto"
+    return cleaned or (config.gateway.active_backend or "agy").strip().lower()
+
+
 class PerlaLivePTY:
-    """Runs real interactive `agy`/`claude` inside a PTY with live voice I/O + macOS HUD."""
+    """Runs real interactive `agy`/`claude` inside a PTY, Standalone Brain, or Headless HUD/Tray mode."""
 
     def __init__(
         self,
@@ -388,14 +414,20 @@ class PerlaLivePTY:
         backend: str = "agy",
         speak_typed: bool = True,
         config_path: Optional[Path] = None,
+        headless: bool = False,
     ) -> None:
         self.config = config
         self.base_dir = base_dir
         self.config_path = config_path or (base_dir / "config.yaml")
-        self.backend = backend
-        self.is_standalone = is_standalone_backend(backend)
+        self.headless = bool(headless)
+        self.backend = (
+            resolve_launch_backend(backend, config, headless=True)
+            if self.headless
+            else backend
+        )
+        self.is_standalone = True if self.headless else is_standalone_backend(self.backend)
         self.speak_typed = speak_typed
-        self.conversation_id = _extract_agy_conversation_id(config) if backend == "agy" else None
+        self.conversation_id = _extract_agy_conversation_id(config) if self.backend == "agy" else None
 
         self._stop_event = threading.Event()
         self._is_speaking = threading.Event()
@@ -816,6 +848,29 @@ class PerlaLivePTY:
                 name="perla-screen",
                 daemon=True,
             ).start()
+        elif action == "run_diagnostics":
+            threading.Thread(
+                target=self._handle_diagnostics_request,
+                name="perla-diagnostics",
+                daemon=True,
+            ).start()
+        elif action == "quit":
+            self._stop_event.set()
+
+    def _handle_diagnostics_request(self) -> str:
+        """Run in-process `perla-doctor` checks safely and speak a concise summary aloud."""
+        self._hud("processing", "Perla · Diagnostics...", "System aur audio check chal raha hai...")
+        report, spoken = run_voice_diagnostics(self.config_path, check_screen=False)
+        ok = bool(report.get("ok"))
+        log_event("voice_diagnostics", ok=ok, check_count=len(report.get("checks") or []))
+        self._hud(
+            "action" if ok else "error",
+            "Perla · Diagnostics OK" if ok else "Perla · Diagnostics Warning",
+            spoken,
+        )
+        if spoken and not self._muted_event.is_set():
+            self._speak_queue.put(spoken)
+        return spoken
 
     def _on_timer_fired(self, title: str, message: str) -> None:
         """Notify HUD + speak aloud when a hands-free timer/reminder finishes."""
@@ -1475,6 +1530,10 @@ class PerlaLivePTY:
 
     def _handle_quick_command(self, text: str) -> bool:
         """Handle instant local sleep/volume/mode commands without cluttering agy."""
+        if is_diagnostics_request(text):
+            self._handle_diagnostics_request()
+            return True
+
         target_mode, is_mode_query = parse_mode_command(text)
         if is_mode_query:
             msg = self.modes.status_message()
@@ -2153,7 +2212,8 @@ class PerlaLivePTY:
             log_event(
                 "startup",
                 backend=self.backend,
-                mode="standalone" if self.is_standalone else "pty",
+                mode="headless" if self.headless else ("standalone" if self.is_standalone else "pty"),
+                headless=self.headless,
                 tts_engine=self.config.tts.engine,
                 stt_engine=self.config.stt.engine,
             )
@@ -2225,18 +2285,26 @@ class PerlaLivePTY:
         shutdown_logging()
 
     def _run_standalone(self) -> int:
-        """Run Perla's built-in Standalone Streaming Brain (no external CLI PTY needed)."""
+        """Run Perla's built-in Standalone Streaming Brain or Headless Menu-Bar/Tray mode."""
         providers = self.brain.get_provider_chain(provider_override=self.backend) if self.brain else []
         chain_desc = ", ".join(f"{p.name} ({p.model})" for p in providers) if providers else "none configured"
 
-        with self._stdout_lock:
-            sys.stdout.write(
-                f"\nPerla Live · Standalone Streaming Brain (backend={self.backend})\n"
-                f"Providers : {chain_desc}\n"
-                f'Voice     : Say "{self.config.wake.phrase.title()}" or press ⌥Space (type below anytime; "exit" or Ctrl+C to quit)\n'
-                f"Logs      : {Path(self.config.logging.dir).expanduser()} (auto-cleaned every {self.config.logging.cleanup_interval_minutes}m)\n\n"
-            )
-            sys.stdout.flush()
+        if not self.headless:
+            with self._stdout_lock:
+                sys.stdout.write(
+                    f"\nPerla Live · Standalone Streaming Brain (backend={self.backend})\n"
+                    f"Providers : {chain_desc}\n"
+                    f'Voice     : Say "{self.config.wake.phrase.title()}" or press ⌥Space (type below anytime; "exit" or Ctrl+C to quit)\n'
+                    f"Logs      : {Path(self.config.logging.dir).expanduser()} (auto-cleaned every {self.config.logging.cleanup_interval_minutes}m)\n\n"
+                )
+                sys.stdout.flush()
+
+        prev_sigterm = None
+        if self.headless and hasattr(signal, "SIGTERM"):
+            try:
+                prev_sigterm = signal.signal(signal.SIGTERM, lambda _s, _f: self._stop_event.set())
+            except Exception:
+                prev_sigterm = None
 
         threading.Thread(
             target=self._start_voice_stack,
@@ -2245,7 +2313,7 @@ class PerlaLivePTY:
         ).start()
 
         try:
-            if sys.stdin.isatty():
+            if not self.headless and sys.stdin.isatty():
                 while not self._stop_event.is_set():
                     try:
                         line = input("You> ")
@@ -2261,10 +2329,15 @@ class PerlaLivePTY:
                     self._dispatch_user_query(cleaned)
             else:
                 while not self._stop_event.is_set():
-                    time.sleep(0.2)
+                    self._stop_event.wait(timeout=0.25)
         except KeyboardInterrupt:
             pass
         finally:
+            if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+                try:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                except Exception:
+                    pass
             self._cleanup_runtime()
         return 0
 
@@ -2511,6 +2584,11 @@ def main() -> None:
         action="store_true",
         help="Disable floating HUD",
     )
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run headless menu-bar / tray voice assistant without attaching an interactive terminal PTY",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.WARNING)
@@ -2522,8 +2600,14 @@ def main() -> None:
     if args.no_ui:
         config.ui.enabled = False
 
-    backend = args.backend or config.gateway.active_backend or "agy"
-    app = PerlaLivePTY(config, base_dir, backend=backend, config_path=config_path)
+    backend = resolve_launch_backend(args.backend, config, headless=bool(args.headless))
+    app = PerlaLivePTY(
+        config,
+        base_dir,
+        backend=backend,
+        config_path=config_path,
+        headless=bool(args.headless),
+    )
     sys.exit(app.run())
 
 

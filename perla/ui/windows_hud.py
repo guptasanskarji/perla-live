@@ -8,13 +8,14 @@ Speaks the exact same JSONL stdin/stdout IPC protocol as `ui/perla-hud`:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import math
 import queue
 import sys
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 TRANSPARENT_KEY = "#010203"
 
@@ -198,6 +199,329 @@ def format_action_event(action: str, value: Optional[str] = None) -> str:
     return json.dumps(payload)
 
 
+# Active animation states run smooth ~28 FPS; idle/muted throttle down to ~8 FPS for near-0% CPU.
+_ACTIVE_ANIMATION_STATES: frozenset[str] = frozenset({"listening", "speaking", "processing", "screen"})
+ACTIVE_TICK_MS = 35   # ~28.5 FPS during active voice/thinking
+IDLE_TICK_MS = 125    # ~8 FPS during idle/muted/static states
+
+
+def compute_tick_interval_ms(state: str) -> int:
+    """Return animation timer interval in milliseconds (~8 FPS idle, ~28 FPS active)."""
+    st = (state or "idle").strip().lower()
+    return ACTIVE_TICK_MS if st in _ACTIVE_ANIMATION_STATES else IDLE_TICK_MS
+
+
+def compute_orb_geometry(
+    state: str,
+    phase: float,
+    level: float,
+    orb_size: int = 84,
+) -> dict[str, Any]:
+    """Compute pure geometry and styling for the persistent Living Pearl Orb canvas items."""
+    st = (state or "idle").strip().lower()
+    cx = orb_size / 2.0
+    cy = orb_size / 2.0
+    pal = get_state_palette(st)
+
+    breathe = math.sin(phase) * (2.5 if st != "idle" else 1.2)
+    level_boost = max(0.0, min(1.0, float(level))) * 9.0 if st in ("listening", "speaking") else 0.0
+
+    r_outer = min(cx - 2.0, 29.0 + breathe + level_boost)
+    r_core = 23.0 + (breathe * 0.4) + (level_boost * 0.25)
+
+    return {
+        "outer_coords": (cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer),
+        "outer_outline": pal["glow"],
+        "outer_width": 2.5 if st in ("listening", "speaking") else 1.5,
+        "core_coords": (cx - r_core, cy - r_core, cx + r_core, cy + r_core),
+        "core_fill": pal["core"],
+        "core_outline": pal["ring"],
+        "spec_coords": (
+            cx - r_core * 0.55,
+            cy - r_core * 0.62,
+            cx - r_core * 0.1,
+            cy - r_core * 0.22,
+        ),
+        "badge_coords": (cx, cy + 1.0),
+        "badge_text": pal.get("badge", ""),
+    }
+
+
+class OrbCanvasRenderer:
+    """Low-CPU persistent Canvas renderer that updates shape IDs via coords()/itemconfig().
+
+    Never calls ``canvas.delete("all")`` per frame — creates the 4 canvas items exactly once.
+    """
+
+    def __init__(self, canvas: Any, orb_size: int = 84) -> None:
+        self.canvas = canvas
+        self.orb_size = int(orb_size)
+        self.outer_id: Optional[int] = None
+        self.core_id: Optional[int] = None
+        self.spec_id: Optional[int] = None
+        self.badge_id: Optional[int] = None
+        self._last_state_style: Optional[tuple[str, float, str, str, str]] = None
+
+    @property
+    def is_initialized(self) -> bool:
+        return self.outer_id is not None
+
+    def render(self, state: str, phase: float, level: float) -> None:
+        geom = compute_orb_geometry(state, phase, level, orb_size=self.orb_size)
+        if not self.is_initialized:
+            self.outer_id = self.canvas.create_oval(
+                *geom["outer_coords"],
+                outline=geom["outer_outline"],
+                width=geom["outer_width"],
+            )
+            self.core_id = self.canvas.create_oval(
+                *geom["core_coords"],
+                fill=geom["core_fill"],
+                outline=geom["core_outline"],
+                width=3,
+            )
+            self.spec_id = self.canvas.create_oval(
+                *geom["spec_coords"],
+                fill="#FFFFFF",
+                outline="",
+            )
+            self.badge_id = self.canvas.create_text(
+                *geom["badge_coords"],
+                text=geom["badge_text"],
+                font=("Segoe UI Emoji", 12),
+                fill="#111827",
+            )
+            self._last_state_style = (
+                geom["outer_outline"],
+                geom["outer_width"],
+                geom["core_fill"],
+                geom["core_outline"],
+                geom["badge_text"],
+            )
+            return
+
+        self.canvas.coords(self.outer_id, *geom["outer_coords"])
+        self.canvas.coords(self.core_id, *geom["core_coords"])
+        self.canvas.coords(self.spec_id, *geom["spec_coords"])
+        self.canvas.coords(self.badge_id, *geom["badge_coords"])
+
+        style_key = (
+            geom["outer_outline"],
+            geom["outer_width"],
+            geom["core_fill"],
+            geom["core_outline"],
+            geom["badge_text"],
+        )
+        if style_key != self._last_state_style:
+            self.canvas.itemconfig(
+                self.outer_id,
+                outline=geom["outer_outline"],
+                width=geom["outer_width"],
+            )
+            self.canvas.itemconfig(
+                self.core_id,
+                fill=geom["core_fill"],
+                outline=geom["core_outline"],
+            )
+            self.canvas.itemconfig(self.badge_id, text=geom["badge_text"])
+            self._last_state_style = style_key
+
+
+# Win32 RegisterHotKey constants (zero external dependencies)
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_NOREPEAT = 0x4000
+VK_SPACE = 0x20
+VK_M = 0x4D
+WM_HOTKEY = 0x0312
+PM_REMOVE = 0x0001
+
+
+class _WinMSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", ctypes.c_void_p),
+        ("message", ctypes.c_uint),
+        ("wParam", ctypes.c_size_t),
+        ("lParam", ctypes.c_ssize_t),
+        ("time", ctypes.c_uint),
+        ("pt_x", ctypes.c_long),
+        ("pt_y", ctypes.c_long),
+    ]
+
+
+class WindowsHotkeyManager:
+    """Zero-dependency Windows global hotkeys via `user32.RegisterHotKey` / `UnregisterHotKey`.
+
+    Bindings:
+      - ``Ctrl+Shift+Space`` (id=1) -> ``push_to_talk`` (toggle listen)
+      - ``Ctrl+Shift+M``     (id=2) -> ``toggle_mute``
+    """
+
+    HOTKEY_LISTEN_ID = 1
+    HOTKEY_MUTE_ID = 2
+
+    DEFAULT_BINDINGS: tuple[tuple[int, int, int, str], ...] = (
+        (HOTKEY_LISTEN_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_SPACE, "push_to_talk"),
+        (HOTKEY_MUTE_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_M, "toggle_mute"),
+    )
+
+    def __init__(
+        self,
+        on_action: Callable[[str], None],
+        *,
+        user32: Optional[Any] = None,
+    ) -> None:
+        self.on_action = on_action
+        self._injected_user32 = user32
+        self._stop_event = threading.Event()
+        self._ready_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._registered_ids: list[int] = []
+
+    @property
+    def registered_ids(self) -> list[int]:
+        return list(self._registered_ids)
+
+    def _get_user32(self) -> Any:
+        if self._injected_user32 is not None:
+            return self._injected_user32
+        if sys.platform != "win32":
+            return None
+        windll = getattr(ctypes, "windll", None)
+        return getattr(windll, "user32", None) if windll is not None else None
+
+    def start(self) -> bool:
+        """Start background Win32 hotkey message loop. Returns True if at least one hotkey registered."""
+        if self._thread is not None and self._thread.is_alive():
+            return bool(self._registered_ids)
+        user32 = self._get_user32()
+        if user32 is None:
+            return False
+
+        self._stop_event.clear()
+        self._ready_event.clear()
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            args=(user32,),
+            name="perla-win-hotkeys",
+            daemon=True,
+        )
+        self._thread.start()
+        self._ready_event.wait(timeout=1.0)
+        return bool(self._registered_ids)
+
+    def _run_loop(self, user32: Any) -> None:
+        id_to_action: dict[int, str] = {}
+        try:
+            for hk_id, mods, vk, action in self.DEFAULT_BINDINGS:
+                try:
+                    ok = bool(user32.RegisterHotKey(None, hk_id, mods, vk))
+                except Exception:
+                    ok = False
+                if ok:
+                    self._registered_ids.append(hk_id)
+                    id_to_action[hk_id] = action
+        finally:
+            self._ready_event.set()
+
+        if not self._registered_ids:
+            return
+
+        msg = _WinMSG()
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    has_msg = bool(user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE))
+                except Exception:
+                    break
+                if has_msg:
+                    if msg.message == WM_HOTKEY:
+                        action = id_to_action.get(int(msg.wParam))
+                        if action:
+                            try:
+                                self.on_action(action)
+                            except Exception:
+                                pass
+                else:
+                    time.sleep(0.025)
+        finally:
+            for hk_id in list(self._registered_ids):
+                try:
+                    user32.UnregisterHotKey(None, hk_id)
+                except Exception:
+                    pass
+            self._registered_ids.clear()
+
+    def stop(self) -> None:
+        """Unregister all hotkeys and join the listener thread cleanly."""
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        self._thread = None
+
+
+class WindowsTrayController:
+    """Optional Windows system-tray icon using `pystray` when installed; clean no-op fallback otherwise."""
+
+    def __init__(self, on_action: Callable[[str, Optional[str]], None]) -> None:
+        self.on_action = on_action
+        self._icon: Any = None
+        self._active: bool = False
+
+    @property
+    def is_active(self) -> bool:
+        return self._active and self._icon is not None
+
+    def start(self) -> bool:
+        """Start `pystray` tray icon in detached thread if `pystray` + `PIL` are installed."""
+        if self._active:
+            return True
+        try:
+            import pystray  # type: ignore[import-not-found]
+            from PIL import Image, ImageDraw
+        except ImportError:
+            return False
+
+        try:
+            img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(img)
+            draw.ellipse((6, 6, 58, 58), fill=(56, 189, 248, 255), outline=(255, 255, 255, 255), width=4)
+            draw.ellipse((16, 14, 30, 28), fill=(255, 255, 255, 220))
+
+            mode_submenu = pystray.Menu(
+                pystray.MenuItem("Normal Mode", lambda _i, _m: self.on_action("set_mode", "normal")),
+                pystray.MenuItem("Brief Mode", lambda _i, _m: self.on_action("set_mode", "brief")),
+                pystray.MenuItem("Study Mode", lambda _i, _m: self.on_action("set_mode", "study")),
+                pystray.MenuItem("Focus Mode", lambda _i, _m: self.on_action("set_mode", "focus")),
+            )
+            menu = pystray.Menu(
+                pystray.MenuItem("Talk (Ctrl+Shift+Space)", lambda _i, _m: self.on_action("push_to_talk", None)),
+                pystray.MenuItem("Mute / Unmute (Ctrl+Shift+M)", lambda _i, _m: self.on_action("toggle_mute", None)),
+                pystray.MenuItem("Mode", mode_submenu),
+                pystray.MenuItem("Diagnostics", lambda _i, _m: self.on_action("run_diagnostics", None)),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Quit Perla", lambda _i, _m: self.on_action("quit", None)),
+            )
+            self._icon = pystray.Icon("perla", img, "Perla Voice Assistant", menu)
+            self._icon.run_detached()
+            self._active = True
+            return True
+        except Exception:
+            self._icon = None
+            self._active = False
+            return False
+
+    def stop(self) -> None:
+        icon = self._icon
+        self._icon = None
+        self._active = False
+        if icon is not None:
+            try:
+                icon.stop()
+            except Exception:
+                pass
+
+
 class WindowsPerlaHUD:
     """Borderless always-on-top Tkinter Living Pearl Orb + Auto-Flipping Reply Bubble for Windows."""
 
@@ -253,6 +577,9 @@ class WindowsPerlaHUD:
             bd=0,
         )
         self.canvas.pack(fill="both", expand=True)
+        self._renderer = OrbCanvasRenderer(self.canvas, orb_size=self.ORB_WINDOW_SIZE)
+        self._hotkeys = WindowsHotkeyManager(on_action=lambda act: self._emit(act))
+        self._tray = WindowsTrayController(on_action=self._on_tray_action)
 
         # Drag / single-click / context-menu bindings
         self.canvas.bind("<ButtonPress-1>", self._on_press)
@@ -313,6 +640,7 @@ class WindowsPerlaHUD:
         self._menu.add_command(label="Stop Speaking", command=lambda: self._emit("stop_now"))
         self._menu.add_command(label="Mute / Unmute", command=lambda: self._emit("toggle_mute"))
         self._menu.add_command(label="Check Screen", command=lambda: self._emit("capture_screen"))
+        self._menu.add_command(label="Diagnostics", command=lambda: self._emit("run_diagnostics"))
         self._menu.add_separator()
         mode_menu = tk.Menu(self._menu, tearoff=0)
         for m_name, m_label in (
@@ -326,6 +654,8 @@ class WindowsPerlaHUD:
                 command=lambda val=m_name: self._emit("set_mode", val),
             )
         self._menu.add_cascade(label="Voice Mode", menu=mode_menu)
+        self._menu.add_separator()
+        self._menu.add_command(label="Quit Perla", command=lambda: self._on_tray_action("quit", None))
 
         self._reader_thread = threading.Thread(
             target=self._stdin_reader,
@@ -333,6 +663,11 @@ class WindowsPerlaHUD:
             daemon=True,
         )
         self._reader_thread.start()
+
+    def _on_tray_action(self, action: str, value: Optional[str] = None) -> None:
+        self._emit(action, value)
+        if action == "quit":
+            self._inbox.put(None)
 
     def _emit(self, action: str, value: Optional[str] = None) -> None:
         try:
@@ -437,57 +772,7 @@ class WindowsPerlaHUD:
                     self._hide_bubble()
 
     def _draw_orb(self) -> None:
-        self.canvas.delete("all")
-        cx = self.ORB_WINDOW_SIZE / 2.0
-        cy = self.ORB_WINDOW_SIZE / 2.0
-        pal = get_state_palette(self.state)
-
-        breathe = math.sin(self._phase) * (2.5 if self.state != "idle" else 1.2)
-        level_boost = self.level * 9.0 if self.state in ("listening", "speaking") else 0.0
-
-        # Outer ripple ring
-        r_outer = min(cx - 2.0, 29.0 + breathe + level_boost)
-        self.canvas.create_oval(
-            cx - r_outer,
-            cy - r_outer,
-            cx + r_outer,
-            cy + r_outer,
-            outline=pal["glow"],
-            width=2.5 if self.state in ("listening", "speaking") else 1.5,
-        )
-
-        # Core pearl orb
-        r_core = 23.0 + (breathe * 0.4) + (level_boost * 0.25)
-        self.canvas.create_oval(
-            cx - r_core,
-            cy - r_core,
-            cx + r_core,
-            cy + r_core,
-            fill=pal["core"],
-            outline=pal["ring"],
-            width=3,
-        )
-
-        # Specular highlight for pearl look
-        self.canvas.create_oval(
-            cx - r_core * 0.55,
-            cy - r_core * 0.62,
-            cx - r_core * 0.1,
-            cy - r_core * 0.22,
-            fill="#FFFFFF",
-            outline="",
-        )
-
-        # Contextual badge (never shown when idle)
-        badge = pal.get("badge", "")
-        if badge:
-            self.canvas.create_text(
-                cx,
-                cy + 1,
-                text=badge,
-                font=("Segoe UI Emoji", 12),
-                fill="#111827",
-            )
+        self._renderer.render(self.state, self._phase, self.level)
 
     def _tick(self) -> None:
         while True:
@@ -496,6 +781,7 @@ class WindowsPerlaHUD:
             except queue.Empty:
                 break
             if msg is None:
+                self._shutdown_helpers()
                 self.root.quit()
                 return
             self._apply_message(msg)
@@ -508,15 +794,26 @@ class WindowsPerlaHUD:
         ):
             self._hide_bubble()
 
-        self._phase = (self._phase + 0.16) % (2.0 * math.pi)
+        interval_ms = compute_tick_interval_ms(self.state)
+        phase_step = 0.16 if interval_ms <= ACTIVE_TICK_MS else 0.24
+        self._phase = (self._phase + phase_step) % (2.0 * math.pi)
         self.level *= 0.86
         self._draw_orb()
-        self.root.after(33, self._tick)
+        self.root.after(interval_ms, self._tick)
+
+    def _shutdown_helpers(self) -> None:
+        self._hotkeys.stop()
+        self._tray.stop()
 
     def run(self) -> None:
+        self._hotkeys.start()
+        self._tray.start()
         self._draw_orb()
-        self.root.after(33, self._tick)
-        self.root.mainloop()
+        self.root.after(compute_tick_interval_ms(self.state), self._tick)
+        try:
+            self.root.mainloop()
+        finally:
+            self._shutdown_helpers()
 
 
 def main() -> None:
