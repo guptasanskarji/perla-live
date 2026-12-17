@@ -44,6 +44,7 @@ dev = [
 ]
 
 [project.scripts]
+perla = "perla.live_pty:main"
 perla-live = "perla.live_pty:main"
 perla-doctor = "perla.doctor:main"
 
