@@ -234,3 +234,11 @@ meetings:
   enabled: true
   dir: "~/.perla/meetings"
   chunk_seconds: 30
+
+bridge:
+  # Zero-port single-user Telegram phone bridge ("Perla Anywhere", opt-in).
+  # Set TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_CHAT_ID in ~/.perla/secrets.env (NEVER here!).
+  telegram:
+    enabled: false
+    voice_replies: true
+    poll_timeout: 25

@@ -14,6 +14,7 @@ from perla.actions.commands import has_accessibility_permission
 from perla.actions.routines import RoutineManager
 from perla.audio.capture import AudioCapture
 from perla.audio.vad import find_silero_vad_model
+from perla.bridge import resolve_telegram_credentials
 from perla.config import PerlaConfig, load_config
 from perla.live_pty import is_using_builtin_speakers
 from perla.mcp import DEFAULT_MCP_CONFIG_PATH, load_mcp_server_configs, setup_mcp_config
@@ -81,6 +82,28 @@ def _check_mcp_servers() -> dict[str, Any]:
         )
     return {
         "name": "MCP Tool Servers",
+        "ok": True,
+        "detail": detail,
+        "fix": "",
+    }
+
+
+def _check_telegram_bridge(cfg: PerlaConfig) -> dict[str, Any]:
+    token, chat_id = resolve_telegram_credentials(secrets_path=cfg.brain.secrets_file)
+    has_creds = bool(token and chat_id)
+    enabled = bool(cfg.bridge.telegram.enabled)
+    if not enabled and not has_creds:
+        detail = (
+            "Optional (disabled; set TELEGRAM_BOT_TOKEN & TELEGRAM_ALLOWED_CHAT_ID in "
+            "~/.perla/secrets.env to use `perla-bridge` or `perla-live --telegram-bridge`)"
+        )
+    elif has_creds:
+        state_lbl = "enabled" if enabled else "credentials ready (opt-in via --telegram-bridge)"
+        detail = f"Ready ({state_lbl}, zero-port long-poll, single-user whitelist)"
+    else:
+        detail = "Enabled in config, waiting for TELEGRAM_BOT_TOKEN & TELEGRAM_ALLOWED_CHAT_ID in ~/.perla/secrets.env"
+    return {
+        "name": "Telegram Phone Bridge",
         "ok": True,
         "detail": detail,
         "fix": "",
@@ -299,6 +322,7 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
         checks.append(_check_personal_memory(cfg))
         checks.append(_check_tasks_and_routines(cfg))
         checks.append(_check_mcp_servers())
+        checks.append(_check_telegram_bridge(cfg))
         checks.append(_check_logging_and_cleanup(cfg))
 
         profiler = LatencyProfiler()
@@ -502,6 +526,7 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
     checks.append(_check_personal_memory(cfg))
     checks.append(_check_tasks_and_routines(cfg))
     checks.append(_check_mcp_servers())
+    checks.append(_check_telegram_bridge(cfg))
     checks.append(_check_logging_and_cleanup(cfg))
 
     profiler = LatencyProfiler()

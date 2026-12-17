@@ -59,6 +59,7 @@ from perla.audio.playback import AudioPlayback
 from perla.audio.vad import SileroVAD
 from perla.audio.wake_word import StreamingWakeWordDetector
 from perla.brain import StandaloneBrain, is_standalone_backend
+from perla.bridge import TelegramBridge, build_bridge_from_config
 from perla.config import PerlaConfig, load_config
 from perla.gateway.claude_watcher import ClaudeTranscriptWatcher
 from perla.gateway.multi_cli import MultiCLIGateway
@@ -517,6 +518,17 @@ class PerlaLivePTY:
             notes_timers=self.notes_timers,
             mac_audio_binary=base_dir / "ui" / "perla-meeting-audio",
             enabled=config.meetings.enabled,
+        )
+        self.telegram_bridge: Optional[TelegramBridge] = (
+            build_bridge_from_config(
+                config,
+                memory=self.memory,
+                notes_timers=self.notes_timers,
+                brain=self.brain,
+                transcriber=self._transcribe_meeting_chunk,
+            )
+            if config.bridge.telegram.enabled
+            else None
         )
 
         self._master_fd: Optional[int] = None
@@ -2443,6 +2455,8 @@ class PerlaLivePTY:
 
             if self.config.proactive.enabled:
                 self.proactive.start()
+            if self.telegram_bridge is not None:
+                self.telegram_bridge.start()
 
             self.capture.start()
 
@@ -2464,6 +2478,8 @@ class PerlaLivePTY:
         self._brain_cancel_event.set()
         self._cancel_backchannel()
         self.proactive.stop()
+        if self.telegram_bridge is not None:
+            self.telegram_bridge.stop()
         self.meetings.shutdown()
         if self.brain is not None and hasattr(self.brain, "close"):
             try:
@@ -2790,6 +2806,11 @@ def main() -> None:
         action="store_true",
         help="Run headless menu-bar / tray voice assistant without attaching an interactive terminal PTY",
     )
+    parser.add_argument(
+        "--telegram-bridge",
+        action="store_true",
+        help="Enable opt-in zero-port single-user Telegram phone bridge (requires TELEGRAM_BOT_TOKEN & TELEGRAM_ALLOWED_CHAT_ID in env or ~/.perla/secrets.env)",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.WARNING)
@@ -2800,6 +2821,8 @@ def main() -> None:
         config.ui.position = args.position
     if args.no_ui:
         config.ui.enabled = False
+    if args.telegram_bridge:
+        config.bridge.telegram.enabled = True
 
     backend = resolve_launch_backend(args.backend, config, headless=bool(args.headless))
     app = PerlaLivePTY(

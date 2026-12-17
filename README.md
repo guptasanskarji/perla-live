@@ -311,6 +311,61 @@ Even with **no LLM backend, no subscription, and no API key at all**, Perla's ~1
 
 ---
 
+## Everyday Superpowers (MCP, Google Calendar, Proactive, Meetings & Telegram Bridge)
+
+### 1. Built-In MCP Tool Servers (`~/.perla/mcp_servers.json`) + Google Calendar Sync
+
+Perla includes a pure-stdlib **JSON-RPC 2.0 MCP `stdio` client** (`perla/mcp/`) with automatic **SafetyGate write-locks** (read tools like `list_*`, `get_*`, `search_*`, `read_*` run hands-free; mutating tools like `send_*`, `delete_*`, `create_*`, `update_*` require explicit confirmation unless allowlisted).
+
+```bash
+# One-command opt-in templates for Google (Calendar, Gmail, Drive) + Mac apps (Calendar, Reminders, Notes, Mail)
+perla-doctor --setup-mcp google mac
+
+# Or individual presets (apple-calendar, apple-reminders, apple-notes, apple-mail, google-calendar, gmail, google-drive, obsidian, github, duckduckgo)
+perla-doctor --setup-mcp google-calendar duckduckgo
+```
+
+**10-Second Zero-OAuth Google Calendar Sync** (feeds `"aaj ki meetings batao"` / `"google calendar check karo"`, Morning Briefing, and 5-minute pre-meeting nudges):
+1. In Google Calendar -> Settings -> your calendar -> **Secret address in iCal format** (`.ics` URL).
+2. Add it safely to `~/.perla/secrets.env` *(never in `config.yaml`!)*:
+```bash
+echo 'GOOGLE_CALENDAR_ICS_URL="https://calendar.google.com/calendar/ical/.../private-.../basic.ics"' >> ~/.perla/secrets.env
+```
+
+### 2. Hybrid Hinglish-English Semantic Memory (`USER.md` + RRF)
+
+- Customize `~/.perla/memory/USER.md` (unfilled placeholders are automatically ignored; filled fields auto-inject cleanly into prompts).
+- Combines SQLite `FTS5` BM25 + persisted bilingual Hinglish↔English concept/trigram cosine vectors (`memory_vectors`) via **Reciprocal Rank Fusion (RRF)** so saving `"Yaad rakhna mujhe subah 10 baje se pehle meetings pasand nahi"` surfaces automatically when you ask `"Schedule a 9am call"`.
+
+### 3. Respectful Proactive Companion (`proactive:` in `config.yaml`)
+
+- **Call & DND Silence Gates**: Detects macOS Focus/DND, Windows Focus Assist, Focus mode, and active calls (`Zoom`, `Google Meet`, `Teams`, `FaceTime`, `Discord`, `Webex`, `Slack Huddle`) — degrading to a quiet HUD pill instead of speaking over you (or suppressing completely when muted).
+- **Morning Briefing** (`"morning briefing"`, `"aaj ka plan batao"`): once/day weather + top 3 todos + reminders + Google Calendar events.
+- **5-Min Pre-Meeting Nudge**, **90-Min Deep-Work Break Coach**, and **Persistent Follow-Ups** (`"shaam ko yaad dilana ..."` / `"follow up later ..."`).
+
+### 4. Consent-First Local Meeting Copilot (`meetings:` in `config.yaml`)
+
+- **Strict Consent Rule**: Perla NEVER auto-records silently. Start explicitly with `"meeting record karo"` / `"start meeting recording"`, stop & summarize with `"meeting stop karo"` (writes timestamped Markdown + Summary, Decisions, and Action Items to `~/.perla/meetings/YYYY-MM-DD-<slug>.md` using macOS ScreenCaptureKit `ui/perla-meeting-audio` or Windows WASAPI/mic fallback), and sync extracted action items straight into your todos with `"action items add karo"`.
+
+### 5. "Perla Anywhere" — Zero-Port Single-User Telegram Phone Bridge
+
+Chat or send voice notes to your computer's Perla from your phone with **zero open ports** (outbound HTTPS long-polling), strict single-user `chat_id` whitelist, and Remote `SafetyGate` (blocks shell/lock/shutdown/destructive actions remotely):
+
+```bash
+# 1. Add BotFather token & your numeric Telegram chat ID to ~/.perla/secrets.env (NEVER config.yaml!)
+cat <<'EOF' >> ~/.perla/secrets.env
+TELEGRAM_BOT_TOKEN="123456789:your_botfather_token"
+TELEGRAM_ALLOWED_CHAT_ID="your_numeric_chat_id"
+EOF
+
+# 2. Run standalone OR alongside perla-live
+perla-bridge
+# or:
+perla-live --backend auto --telegram-bridge
+```
+
+---
+
 ## Diagnostic Logs & Automatic Background Cleanup
 
 Perla writes **100% non-blocking, async, write-only diagnostic logs** under `~/.perla/logs/` purely for troubleshooting issues later (never pulled into LLM prompts, memory, or runtime logic):
@@ -373,7 +428,9 @@ perla/
 │   ├── PerlaAEC.swift                # Native VoiceProcessingIO hardware AEC helper
 │   ├── perla-aec                     # Compiled macOS AEC binary
 │   ├── PerlaSTT.swift                # Native macOS 26 SpeechAnalyzer / SpeechTranscriber streaming helper
-│   └── perla-stt                     # Compiled macOS streaming STT binary
+│   ├── perla-stt                     # Compiled macOS streaming STT binary
+│   ├── PerlaMeetingAudio.swift       # Native macOS ScreenCaptureKit consent-first meeting audio helper
+│   └── perla-meeting-audio           # Compiled macOS meeting audio helper
 ├── perla/
 │   ├── live_pty.py                   # Interactive PTY wrapper (perla-live) + barge-in + hot reload
 │   ├── config.py                     # Dataclass YAML + env config loader
@@ -409,14 +466,27 @@ perla/
 │   │   ├── session.py                # Sliding-window sessions (~/.perla/sessions/) + USER.md/persona builder
 │   │   └── engine.py                 # StandaloneBrain with auto-failover cascade & tool-calling loop
 │   ├── actions/
+│   │   ├── calendar_sync.py          # Zero-OAuth Google Calendar .ics parser & upcoming event sync
 │   │   ├── commands.py               # Instant zero-LLM OS controls, weather, file finder, media, tiling (~1 ms)
 │   │   ├── diagnostics.py            # Voice-driven self-diagnostics ("diagnostics chalao" / "run diagnostics")
 │   │   ├── routines.py               # Composable voice routines + optional ~/.perla/routines.yaml
 │   │   └── safety.py                 # Safety gate (risky action confirmation + dry-run mode)
+│   ├── mcp/
+│   │   ├── client.py                 # Pure-stdlib JSON-RPC 2.0 MCP stdio client & lazy MCPManager
+│   │   ├── presets.py                # Google & Mac opt-in MCP server presets (`perla-doctor --setup-mcp`)
+│   │   └── safety.py                 # Read vs mutating MCP tool write-lock classifier
+│   ├── proactive/
+│   │   ├── gates.py                  # Call/DND/Focus/mute respect gate (`speak` / `silent_pill` / `suppress`)
+│   │   └── scheduler.py              # Morning Briefing, 5-min nudges, Break Coach, persistent Follow-Ups
+│   ├── meetings/
+│   │   └── copilot.py                # Consent-first local Meeting Copilot, Markdown transcripts & todo sync
+│   ├── bridge/
+│   │   └── telegram.py               # Zero-port single-user Telegram text/voice bridge + Remote SafetyGate
 │   ├── wake/
 │   │   └── phrase_detector.py        # Custom wake phrase + phonetic alias matcher
 │   ├── memory/
-│   │   └── store.py                  # Persistent local Personal Memory (Markdown + SQLite FTS5 + voice router)
+│   │   ├── semantic.py               # Hinglish-English bilingual concept/trigram vectors + RRF fusion
+│   │   └── store.py                  # Persistent local Personal Memory (Markdown + SQLite FTS5 + USER.md)
 │   ├── gateway/
 │   │   ├── claude_watcher.py         # Native Claude Code session JSONL watcher (~/.claude/projects/**/*.jsonl)
 │   │   └── multi_cli.py              # Minimal AppleScript execution helper

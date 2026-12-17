@@ -46,7 +46,7 @@ _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bnvapi-[A-Za-z0-9_-]{8,}\b"), "nvapi-[REDACTED]"),
     (re.compile(r"\bAIza[A-Za-z0-9_-]{8,}\b"), "AIza[REDACTED]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"), "sk-[REDACTED]"),
-    (re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b"), "[REDACTED_BOT_TOKEN]"),
+    (re.compile(r"(?:bot)?(?<!\d)\d{8,12}:[A-Za-z0-9_-]{30,}"), "[REDACTED_BOT_TOKEN]"),
     (re.compile(r"(private-)[A-Za-z0-9_-]{8,}", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE), r"\1 [REDACTED]"),
     (

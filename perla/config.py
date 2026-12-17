@@ -202,6 +202,18 @@ class MeetingsConfig:
 
 
 @dataclass
+class TelegramBridgeConfig:
+    enabled: bool = False
+    voice_replies: bool = True
+    poll_timeout: int = 25
+
+
+@dataclass
+class BridgeConfig:
+    telegram: TelegramBridgeConfig = field(default_factory=TelegramBridgeConfig)
+
+
+@dataclass
 class PerlaConfig:
     wake: WakeConfig = field(default_factory=WakeConfig)
     stt: STTConfig = field(default_factory=STTConfig)
@@ -217,6 +229,7 @@ class PerlaConfig:
     brain: BrainConfig = field(default_factory=BrainConfig)
     proactive: ProactiveConfig = field(default_factory=ProactiveConfig)
     meetings: MeetingsConfig = field(default_factory=MeetingsConfig)
+    bridge: BridgeConfig = field(default_factory=BridgeConfig)
 
 
 def _build_section(cls: type[T], raw: Any) -> T:
@@ -266,6 +279,14 @@ def load_config(path: Optional[str | Path] = None) -> PerlaConfig:
             else:
                 raise ValueError(f"Expected YAML mapping in {cfg_path}, got {type(loaded).__name__}")
 
+    raw_bridge = raw_data.get("bridge")
+    bridge_cfg = BridgeConfig(
+        telegram=_build_section(
+            TelegramBridgeConfig,
+            raw_bridge.get("telegram") if isinstance(raw_bridge, dict) else None,
+        )
+    )
+
     cfg = PerlaConfig(
         wake=_build_section(WakeConfig, raw_data.get("wake")),
         stt=_build_section(STTConfig, raw_data.get("stt")),
@@ -281,5 +302,6 @@ def load_config(path: Optional[str | Path] = None) -> PerlaConfig:
         brain=_build_section(BrainConfig, raw_data.get("brain")),
         proactive=_build_section(ProactiveConfig, raw_data.get("proactive")),
         meetings=_build_section(MeetingsConfig, raw_data.get("meetings")),
+        bridge=bridge_cfg,
     )
     return _apply_env_overrides(cfg)
