@@ -87,6 +87,115 @@ _MODE_QUERY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_CODING_EXACT_APPS: frozenset[str] = frozenset(
+    {
+        "code",
+        "code.exe",
+        "visual studio code",
+        "cursor",
+        "terminal",
+        "iterm",
+        "iterm2",
+        "xcode",
+        "pycharm",
+        "windowsterminal",
+        "windows terminal",
+        "powershell",
+        "windows powershell",
+        "pwsh",
+    }
+)
+_CODING_TITLE_TOKENS: tuple[str, ...] = (
+    "visual studio code",
+    "cursor",
+    "iterm2",
+    "iterm",
+    "xcode",
+    "pycharm",
+    "windowsterminal",
+    "windows terminal",
+    "powershell",
+    "terminal",
+)
+
+_STUDY_EXACT_APPS: frozenset[str] = frozenset(
+    {
+        "preview",
+        "obsidian",
+        "notion",
+        "books",
+        "anki",
+        "adobe acrobat",
+        "adobe acrobat reader",
+    }
+)
+_STUDY_TITLE_TOKENS: tuple[str, ...] = (
+    "adobe acrobat",
+    "obsidian",
+    "notion",
+    "preview",
+    "books",
+    "anki",
+)
+
+_COMM_EXACT_APPS: frozenset[str] = frozenset(
+    {
+        "mail",
+        "slack",
+        "whatsapp",
+        "messages",
+        "microsoft outlook",
+        "outlook",
+        "discord",
+        "telegram",
+    }
+)
+_COMM_TITLE_TOKENS: tuple[str, ...] = (
+    "microsoft outlook",
+    "whatsapp",
+    "telegram",
+    "messages",
+    "discord",
+    "slack",
+    "mail",
+)
+
+_APP_PERSONA_HINTS: dict[str, str] = {
+    "coding": "[App Context: Coding — be concise and technically precise] ",
+    "study": "[App Context: Study — explain clearly in simple Hinglish/English] ",
+    "communication": "[App Context: Communication — draft-first, polite and ready to copy, never auto-send] ",
+}
+
+
+def detect_app_persona(app_name: str) -> Optional[tuple[str, str]]:
+    """
+    Detect an adaptive persona hint from the active macOS app name or Windows window title.
+
+    Returns:
+        (persona_name, prompt_hint) for coding/study/communication apps, or None.
+    """
+    raw = (app_name or "").strip()
+    if not raw:
+        return None
+    low = raw.lower()
+
+    # For Windows foreground window titles like "main.py - Visual Studio Code", inspect trailing segment
+    segments = [seg.strip() for seg in re.split(r"\s+[-—|]\s+", low) if seg.strip()]
+    primary = segments[-1] if segments else low
+
+    for exact_set, title_tokens, persona_name in (
+        (_CODING_EXACT_APPS, _CODING_TITLE_TOKENS, "coding"),
+        (_STUDY_EXACT_APPS, _STUDY_TITLE_TOKENS, "study"),
+        (_COMM_EXACT_APPS, _COMM_TITLE_TOKENS, "communication"),
+    ):
+        if low in exact_set or primary in exact_set:
+            return persona_name, _APP_PERSONA_HINTS[persona_name]
+        for token in title_tokens:
+            if re.search(rf"\b{re.escape(token)}\b", primary):
+                return persona_name, _APP_PERSONA_HINTS[persona_name]
+
+    return None
+
 
 def parse_mode_command(text: str) -> tuple[Optional[str], bool]:
     """
@@ -141,11 +250,22 @@ class VoiceModeManager:
         self._mode = normalized
         return VOICE_MODES[self._mode]
 
-    def format_prompt(self, text: str) -> str:
-        prefix = self.current.prompt_prefix
-        if not prefix or not text:
+    def format_prompt(
+        self,
+        text: str,
+        app_name: str = "",
+        auto_persona: bool = False,
+    ) -> str:
+        if not text:
             return text
-        return f"{prefix}{text}"
+        prefix = self.current.prompt_prefix
+        if prefix:
+            return f"{prefix}{text}"
+        if self._mode == "normal" and auto_persona and app_name:
+            persona = detect_app_persona(app_name)
+            if persona is not None:
+                return f"{persona[1]}{text}"
+        return text
 
     def status_message(self) -> str:
         spec = self.current

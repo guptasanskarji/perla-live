@@ -18,8 +18,10 @@ A lightweight, hands-free, Gemini-Live style voice assistant for **macOS (Apple 
 - **Safety Gate + Dry-Run Desktop Control** — Coordinate clicks (`"click at 500 300"`), typing, shortcuts, and `"lock screen"` pass through a safety gate requiring explicit `"confirm"` before risky actions (lock screen, send, delete, pay, password, sudo), plus `"dry run on/off"` preview mode.
 - **Composable Voice Routines (`~/.perla/routines.yaml`)** — Trigger multi-step local workflows with one phrase: `"study time"` / `"padhai shuru karo"` (Study mode + 25-min Pomodoro), `"work start"` / `"kaam shuru karo"` (Brief mode + VS Code & Chrome + battery & pending todos report), `"break time"` / `"relax mode"` (Normal mode + 5-min break timer), `"routines batao"`, plus optional custom YAML routines.
 - **Screen Awareness (`"screen dekho"` / `"check my screen"`)** — Captures a silent macOS screenshot into `~/.cache/perla/screenshots/` (auto-pruning older files) and passes it directly into the active session so Perla can inspect errors or UI live.
-- **Instant Selected-Text & Active-Tab Context (~30 ms)** — Say `"isko explain karo"`, `"clipboard padho"`, `"fix this error"`, or `"is tab mein kya hai"` to read the active macOS app, browser tab title/URL (Chrome/Arc/Safari/Brave), and selected text (or clipboard fallback) directly into your prompt without taking a screenshot.
-- **Voice Modes (`Normal` / `Brief` / `Study` / `Focus`)** — Switch live by voice (`"brief mode on"`, `"study mode on"`, `"focus mode on"`, `"normal mode"`) or from the Smart Menu Bar: Brief replies in 1–2 crisp coding lines, Study teaches interactively with check questions, and Focus disables follow-up listening so Perla stays quiet until `"Hey Perla"` or orb click.
+- **Instant Selected-Text & Active-Tab Context (~30 ms)** — Say `"isko explain karo"`, `"clipboard padho"`, `"fix this error"`, or `"is tab mein kya hai"` to read the active macOS/Windows app, browser tab title/URL (Chrome/Arc/Safari/Brave/Edge), and selected text (or clipboard fallback) directly into your prompt without taking a screenshot.
+- **Deep Webpage & YouTube Reader (Pure Stdlib + Privacy Blocklist)** — Say `"is video ko summarize karo"` / `"summarize this video"` / `"is video ke key points"` to extract YouTube captions (`watch?v=`, `youtu.be/`, `shorts/`) with graceful title/URL fallback, or `"is page ko summarize karo"` / `"summarize this article"` / `"read this page"` to strip scripts/nav/footer boilerplate and summarize readable article text — automatically refusing banking, password-manager, auth, checkout, and `localhost` domains (`1password`, `bitwarden`, `paypal`, `stripe`, `hdfcbank`, `accounts.google`, `/login`, `/checkout`, etc.).
+- **Draft-First Rewrite (`"isko polite banao"` / `"rewrite this formally"`)** — Reads selected text or clipboard and returns ONLY copy-ready polished text (`"polish this message"`, `"improve this draft"`, `"grammar fix karo"`) while never auto-sending.
+- **Voice Modes (`Normal` / `Brief` / `Study` / `Focus`) + Auto App-Aware Persona** — Switch live by voice (`"brief mode on"`, `"study mode on"`, `"focus mode on"`, `"normal mode"`) or from the Smart Menu Bar. In `Normal` mode with `conversation.auto_persona: true`, Perla automatically adapts tone to your frontmost app (Coding: VS Code/Cursor/Terminal/PowerShell -> concise & technical; Study: Obsidian/Notion/Preview/Anki -> simple Hinglish/English explanations; Communication: Mail/Slack/WhatsApp/Discord -> draft-first & polite), while explicit manual modes always take priority.
 - **Hands-Free Voice Notes, Restart-Safe Alarms & Persistent Todos (~1 ms)** — Say `"note save karo..."` / `"read my notes"` (`~/.perla/notes.md`), `"kal subah 8 baje yaad dilana..."` / `"set an alarm for 7:30 am"` / `"10 minute baad yaad dilana..."` (persisted atomically in `~/.perla/tasks_state.json` so future alarms automatically re-arm across restarts!), and `"todo add karo..."` / `"mere tasks batao"` / `"todo done 1"`.
 - **Persistent Local Personal Memory (`~/.perla/memory/`)** — Say `"yaad rakhna ..."` / `"remember that ..."`, `"mere baare mein kya yaad hai"` / `"what do you remember about ..."`, or `"bhool jao ..."` / `"forget that"` to save, recall, and forget long-term facts stored as clean Markdown (`USER.md`, `MEMORY.md`, `daily/YYYY-MM-DD.md`) + a stdlib SQLite FTS5 index (`memory.db`) with secret/OTP/API-key guardrails and automatic `<3 ms` lean prompt context injection.
 - **`perla-doctor` & Latency Profiler** — One-command macOS permission/audio/model readiness check plus per-turn millisecond latency tracking (`~/.cache/perla/latency.jsonl`).
@@ -166,7 +168,10 @@ perla-doctor
 | `"Dry run on"` / `"Dry run off"` | Preview desktop actions without touching mouse/keyboard |
 | `"Screen dekho"` / `"Check my screen"` / `"Yeh error dekho"` | **Screen awareness** — takes a silent screenshot and inspects your screen |
 | `"Isko explain karo"` / `"Clipboard padho"` / `"Is tab mein kya hai"` | **Fast active context (~30 ms)** — reads active app, tab title/URL, and clipboard/selection |
-| `"Brief mode on"` / `"Study mode on"` / `"Focus mode on"` / `"Normal mode"` | Switch Perla's response style & follow-up behavior live |
+| `"Is video ko summarize karo"` / `"Summarize this video"` / `"Is video ke key points"` | **YouTube Video Reader** — extracts captions from active YouTube tab (`watch`, `youtu.be`, `shorts`) with graceful fallback |
+| `"Is page ko summarize karo"` / `"Summarize this article"` / `"Read this page"` | **Deep Webpage Reader** — extracts clean article text (auto-blocks banking/password/login/checkout/`localhost` URLs for privacy) |
+| `"Isko polite banao"` / `"Rewrite this formally"` / `"Polish this message"` / `"Grammar fix karo"` | **Draft-First Rewrite** — polishes selected/clipboard text ready to copy; never auto-sends |
+| `"Brief mode on"` / `"Study mode on"` / `"Focus mode on"` / `"Normal mode"` | Switch Perla's response style & follow-up behavior live (manual modes always override `auto_persona`) |
 | `"Note save karo ..."` / `"Read my notes"` | Append or read Markdown voice notes (`~/.perla/notes.md`) |
 | `"Yaad rakhna ..."` / `"Remember that ..."` / `"Mere baare mein kya yaad hai"` / `"Forget that"` | **Personal Memory (~1 ms)** — save, recall, or forget long-term facts (`~/.perla/memory/`) with auto-context injection |
 | `"10 minute baad yaad dilana ..."` / `"Kal subah 8 baje alarm lagao"` / `"Timers check karo"` | **Restart-safe alarms & timers** — persisted in `~/.perla/tasks_state.json`, auto-restored on startup |
@@ -174,6 +179,132 @@ perla-doctor
 | *(Speak while Perla is talking)* | **Barge-in** — stops playback immediately and listens |
 | `"Go to sleep"` / `"Stop"` / `"Ruko"` / `"Bye Perla"` | Exit follow-up loop and return to quiet standby |
 | `"Volume up"` / `"Volume down"` / `"Mute"` / `"Unmute"` | Instant macOS volume control (zero LLM delay) |
+
+---
+
+## Using Perla Without Any Paid Subscription (macOS & Windows)
+
+Perla does **not** lock you into any paid AI plan. Whisper/Faster-Whisper STT, Silero VAD, Edge Neural TTS, Qwen3-TTS MLX, Kokoro ONNX, Personal Memory, and all local OS controls are **100% free**. Choose any of the four zero-subscription LLM options below on **both macOS and Windows 10/11**:
+
+### Option 1 — 100% Free & Offline with Ollama (macOS & Windows)
+
+Run a local open-weight model completely offline with zero API keys and zero usage limits:
+
+**macOS:**
+```bash
+brew install ollama
+ollama serve &
+ollama pull qwen2.5:7b
+```
+
+**Windows (PowerShell):**
+```powershell
+winget install Ollama.Ollama
+ollama pull qwen2.5:7b
+```
+
+Add the `ollama` backend to your `config.yaml`:
+```yaml
+gateway:
+  active_backend: "ollama"
+  backends:
+    ollama:
+      kind: "custom"
+      binary: "ollama"
+      command_template: ["{bin}", "run", "qwen2.5:7b", "{prompt}"]
+      aliases: ["local", "ollama", "qwen"]
+```
+
+Launch Perla with Ollama:
+```bash
+# macOS
+perla-live --backend ollama
+
+# Windows (PowerShell)
+.venv\Scripts\perla-live.exe --backend ollama
+```
+
+### Option 2 — NVIDIA NIM Free API (`build.nvidia.com`)
+
+Get free developer API credits at **[build.nvidia.com](https://build.nvidia.com)** using NVIDIA's OpenAI-compatible endpoint (`https://integrate.api.nvidia.com/v1`) for flagship models like **Llama 3.3 70B** (`meta/llama-3.3-70b-instruct`), **Qwen**, and **DeepSeek** — zero local GPU RAM required:
+
+**macOS (zsh/bash):**
+```bash
+export NVIDIA_API_KEY="nvapi-your-free-key-here"
+```
+
+**Windows (PowerShell):**
+```powershell
+# Current terminal session
+$env:NVIDIA_API_KEY = "nvapi-your-free-key-here"
+# Or persist across restarts
+setx NVIDIA_API_KEY "nvapi-your-free-key-here"
+```
+
+Add a lightweight custom CLI backend in `config.yaml` (uses Python's built-in `urllib` — zero extra pip packages):
+```yaml
+gateway:
+  active_backend: "nvidia"
+  backends:
+    nvidia:
+      kind: "custom"
+      binary: "python3" # use "python" on Windows
+      command_template:
+        - "{bin}"
+        - "-c"
+        - "import json,os,sys,urllib.request; req=urllib.request.Request('https://integrate.api.nvidia.com/v1/chat/completions', data=json.dumps({'model':'meta/llama-3.3-70b-instruct','messages':[{'role':'user','content':sys.argv[1]}]}).encode(), headers={'Authorization':'Bearer '+os.environ['NVIDIA_API_KEY'],'Content-Type':'application/json'}); print(json.loads(urllib.request.urlopen(req).read())['choices'][0]['message']['content'])"
+        - "{prompt}"
+      aliases: ["nvidia", "nim", "llama"]
+```
+
+### Option 3 — Google Gemini AI Studio & Groq Free Tiers (Zero Local GPU RAM)
+
+If your laptop has limited RAM or no discrete GPU, use free cloud tiers with instant signup:
+
+- **Google Gemini AI Studio** — Create a free API key at **[aistudio.google.com](https://aistudio.google.com)** (`GEMINI_API_KEY`, e.g., `gemini-2.5-flash`)
+- **Groq Cloud** — Create a free API key at **[console.groq.com](https://console.groq.com)** (`GROQ_API_KEY`, ultra-fast OpenAI-compatible `https://api.groq.com/openai/v1/chat/completions` with `llama-3.3-70b-versatile`)
+
+**Set your key (macOS & Windows):**
+```bash
+# macOS
+export GROQ_API_KEY="gsk_your_free_key"
+export GEMINI_API_KEY="AIza_your_free_key"
+```
+```powershell
+# Windows (PowerShell)
+$env:GROQ_API_KEY = "gsk_your_free_key"
+$env:GEMINI_API_KEY = "AIza_your_free_key"
+```
+
+**Example `config.yaml` custom CLI backend for Groq (works identically on macOS with `python3` or Windows with `python`):**
+```yaml
+gateway:
+  active_backend: "groq"
+  backends:
+    groq:
+      kind: "custom"
+      binary: "python3" # use "python" on Windows
+      command_template:
+        - "{bin}"
+        - "-c"
+        - "import json,os,sys,urllib.request; req=urllib.request.Request('https://api.groq.com/openai/v1/chat/completions', data=json.dumps({'model':'llama-3.3-70b-versatile','messages':[{'role':'user','content':sys.argv[1]}]}).encode(), headers={'Authorization':'Bearer '+os.environ['GROQ_API_KEY'],'Content-Type':'application/json'}); print(json.loads(urllib.request.urlopen(req).read())['choices'][0]['message']['content'])"
+        - "{prompt}"
+      aliases: ["groq", "fast"]
+```
+
+*(For Gemini AI Studio, you can also wrap the official free Gemini CLI or point a similar stdlib `urllib` snippet at `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$GEMINI_API_KEY`.)*
+
+### Option 4 — Zero-LLM Local-Only Mode
+
+Even with **no LLM backend, no subscription, and no API key at all**, Perla's ~1 ms local engine works completely offline/locally on both macOS and Windows for:
+- **Personal Memory** (`"yaad rakhna..."`, `"mere baare mein kya yaad hai"`, `"bhool jao..."` — Markdown + SQLite FTS5)
+- **Restart-Safe Alarms, Timers & Persistent Todos** (`"10 minute baad yaad dilana..."`, `"kal subah 8 baje alarm"`, `"todo add karo..."`, `"todo done 1"`)
+- **Voice Notes** (`"note save karo..."`, `"read my notes"`)
+- **Voice File Finder** (`"mera resume dhundo"`, Spotlight `mdfind` / Windows folder search)
+- **Spotify / Apple Music / Media Controls** (`"play music"`, `"next song"`, `"kaunsa gaana chal raha hai"`)
+- **Weather, Clock, Date & Battery** (`"weather batao"` via zero-key Open-Meteo, `"kitne baje hain"`, `"battery kitni bachi hai"`)
+- **System Toggles & Window Tiling** (`"dark mode on"`, `"brightness up"`, `"window left half"`, `"volume up"`)
+- **Composable Voice Routines** (`"study time"`, `"work start"`, `"break time"`, custom `~/.perla/routines.yaml`)
 
 ---
 
@@ -241,8 +372,8 @@ perla/
 │   │   ├── hud.py                    # Two-way IPC bridge to Perla HUD (macOS Swift / Windows Tkinter)
 │   │   └── windows_hud.py            # Lightweight pure-stdlib Tkinter Living Pearl Orb HUD for Windows
 │   └── utils/
-│       ├── context.py                # Fast active-app, browser tab & clipboard/selection reader
-│       ├── modes.py                  # Normal / Brief / Study / Focus voice modes
+│       ├── context.py                # Fast active-app, browser tab, YouTube/webpage reader, privacy blocklist & rewrite
+│       ├── modes.py                  # Normal / Brief / Study / Focus voice modes + Auto App-Aware Persona
 │       ├── notes_timers.py           # Markdown voice notes + concurrent macOS notification timers
 │       ├── latency.py                # Per-turn JSONL latency profiler
 │       └── screen.py                 # Screen awareness trigger detection & screencapture

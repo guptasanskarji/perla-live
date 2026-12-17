@@ -275,7 +275,7 @@ class TestPersonalMemoryLivePTYIntegration:
     def test_live_pty_voice_commands_and_lean_auto_context_injection(self, tmp_path: Path):
         cfg_path = tmp_path / "config.yaml"
         cfg_path.write_text(
-            "ui:\n  enabled: false\nconversation:\n  vad_enabled: false\n"
+            "ui:\n  enabled: false\nconversation:\n  vad_enabled: false\n  auto_persona: false\n"
             "memory:\n  enabled: true\n  auto_inject: true\n  max_context_items: 3\n  max_context_chars: 320\n",
             encoding="utf-8",
         )

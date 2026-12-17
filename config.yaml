@@ -99,6 +99,8 @@ conversation:
   barge_in_grace_seconds: 0.45
   # Watch config.yaml and reload voice/speed/VAD/wake settings live without restarting
   hot_reload: true
+  # Automatically adapt Perla's response persona based on active app (Coding / Study / Communication) in Normal mode
+  auto_persona: true
 
 audio:
   sample_rate: 16000

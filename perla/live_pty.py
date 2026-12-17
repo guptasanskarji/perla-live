@@ -59,7 +59,12 @@ from perla.tts.macos_fallback import MacOSFallbackTTS
 from perla.tts.qwen3_tts import Qwen3TTSEngine
 from perla.tts.text_cleaner import clean_for_speech, split_sentences
 from perla.ui.hud import PerlaHUD
-from perla.utils.context import build_context_prompt, detect_context_kind, gather_context
+from perla.utils.context import (
+    build_context_prompt,
+    detect_context_kind,
+    gather_context,
+    get_frontmost_app,
+)
 from perla.utils.latency import LatencyProfiler
 from perla.utils.modes import VoiceModeManager, parse_mode_command
 from perla.utils.notes_timers import NotesAndTimersManager
@@ -744,14 +749,49 @@ class PerlaLivePTY:
             self._speak_queue.put(spec.spoken_confirmation)
 
     def _handle_context_request(self, user_text: str, kind: str) -> None:
-        """Read active app / browser tab / selected text or clipboard in ~30ms and inject."""
-        label = "Reading Active Tab..." if kind == "tab" else "Reading Selection / Clipboard..."
+        """Read active app / browser tab / YouTube / webpage / selection or clipboard and inject."""
+        hud_labels = {
+            "tab": "Reading Active Tab...",
+            "video": "Reading YouTube Video...",
+            "page": "Reading Webpage...",
+            "rewrite": "Drafting Rewrite...",
+            "clipboard": "Reading Selection / Clipboard...",
+        }
+        label = hud_labels.get(kind, "Reading Context...")
         self._hud("processing", f"Perla · {label}", user_text)
         ctx = gather_context(kind)
 
         if kind == "clipboard" and not ctx.snippet:
             msg = "Clipboard khali hai — pehle text copy kar lo ya screen dekho bol do."
             self._hud("action", "Perla · Clipboard Empty", msg)
+            if not self._muted_event.is_set():
+                self._speak_queue.put(msg)
+            return
+
+        if kind == "rewrite" and not ctx.snippet:
+            msg = "Rewrite ke liye koi text nahi mila — pehle message select ya copy kar lo."
+            self._hud("action", "Perla · Nothing to Rewrite", msg)
+            if not self._muted_event.is_set():
+                self._speak_queue.put(msg)
+            return
+
+        if kind == "video" and not (ctx.tab_url or ctx.tab_title or ctx.snippet):
+            msg = "Koi active video tab nahi mila — pehle browser mein YouTube video khol lo."
+            self._hud("action", "Perla · No Video Tab", msg)
+            if not self._muted_event.is_set():
+                self._speak_queue.put(msg)
+            return
+
+        if kind == "page" and ctx.privacy_blocked:
+            msg = "Privacy ke liye main banking, password ya login pages ka content read nahi karti."
+            self._hud("action", "Perla · Privacy Protected", msg)
+            if not self._muted_event.is_set():
+                self._speak_queue.put(msg)
+            return
+
+        if kind == "page" and not (ctx.tab_url or ctx.tab_title or ctx.snippet):
+            msg = "Koi active webpage nahi mila — pehle browser mein page khol lo."
+            self._hud("action", "Perla · No Active Page", msg)
             if not self._muted_event.is_set():
                 self._speak_queue.put(msg)
             return
@@ -764,7 +804,8 @@ class PerlaLivePTY:
             return
 
         prompt = self.modes.format_prompt(build_context_prompt(user_text, ctx))
-        self._hud("processing", "Perla · Thinking...", user_text)
+        thinking_title = "Perla · Drafting..." if kind == "rewrite" else "Perla · Thinking..."
+        self._hud("processing", thinking_title, user_text)
         self.cues.play_send()
         self._turn_sent_ts = time.monotonic()
         self._inject_prompt(prompt)
@@ -840,7 +881,16 @@ class PerlaLivePTY:
                 )
                 if mem_ctx:
                     outgoing = f"{mem_ctx} {outgoing}"
-            self._inject_prompt(self.modes.format_prompt(outgoing))
+            app_name = ""
+            if self.modes.name == "normal" and self.config.conversation.auto_persona:
+                app_name = get_frontmost_app()
+            self._inject_prompt(
+                self.modes.format_prompt(
+                    outgoing,
+                    app_name=app_name,
+                    auto_persona=self.config.conversation.auto_persona,
+                )
+            )
         finally:
             self.capture.drain_keep_tail(4)
 

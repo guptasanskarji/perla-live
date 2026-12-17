@@ -1,19 +1,49 @@
-"""Fast macOS/Windows context awareness: active app/window, browser tab URL/title, and clipboard."""
+"""Fast macOS/Windows context awareness: active app/window, browser tab URL/title, webpage/YouTube reader, and clipboard."""
 
 from __future__ import annotations
 
 import ctypes
+import html as html_lib
+import json
 import logging
 import re
 import subprocess
 import sys
 import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from typing import Optional
 
 from perla.actions.commands import has_accessibility_permission
 
 logger = logging.getLogger(__name__)
+
+_VIDEO_TRIGGER_PATTERNS = (
+    r"\b(?:is|yeh|ye)\s+(?:youtube\s+)?video\s+(?:ko\s+)?(?:summarize|summarise|explain|samjhao|samjha\s+do)\b",
+    r"\b(?:summarize|summarise|explain)\s+(?:this|the|current)?\s*(?:youtube\s+)?video\b",
+    r"\byoutube\s+video\s+(?:summarize|summarise|explain|samjhao|key\s+points)\b",
+    r"\b(?:is|yeh|ye)\s+(?:youtube\s+)?video\s+(?:ke|ka|ki)\s+(?:key\s+points|summary|highlights|takeaways)\b",
+    r"\b(?:key\s+points|summary|takeaways)\s+(?:of|from)\s+(?:this|the)\s+(?:youtube\s+)?video\b",
+)
+
+_PAGE_TRIGGER_PATTERNS = (
+    r"\b(?:is|yeh|ye)\s+(?:page|webpage|article|blog|post)\s+(?:ko\s+)?(?:summarize|summarise|explain|samjhao|samjha\s+do|padho|read\s+karo)\b",
+    r"\b(?:summarize|summarise|explain|read)\s+(?:this|the|current)\s+(?:page|webpage|article|blog|post)\b",
+    r"\b(?:is|yeh|ye)\s+(?:page|webpage|article)\s+(?:ke|ka|ki)\s+(?:key\s+points|summary|highlights)\b",
+)
+
+_REWRITE_TRIGGER_PATTERNS = (
+    r"\b(?:isko|is\s+(?:message|email|mail|text|draft)\s+ko|yeh\s+(?:message|email|draft)|ye\s+(?:message|email|draft))\s+"
+    r"(?:polite|formal|professional|friendly|casual|concise|short|crisp)\s+(?:banao|bana\s+do|karo|kar\s+do|likho|rewrite\s+karo)\b",
+    r"\b(?:isko|is\s+(?:message|email|mail|text|draft)\s+ko)\s+rewrite\s+karo\b",
+    r"\brewrite\s+(?:this|it|the\s+(?:message|email|draft|text))\s*(?:politely|formally|professionally|nicely|concisely|clearly)?\b",
+    r"\b(?:polish|improve|refine|proofread)\s+(?:this|the|my)\s+(?:message|email|mail|draft|text|reply)\b",
+    r"\b(?:grammar|english|spelling)\s+(?:fix|check|theek|correct|improve)\s*(?:karo|kar\s+do)?\b",
+    r"\bfix\s+(?:the\s+|my\s+)?grammar\b",
+)
 
 _CLIPBOARD_TRIGGER_PATTERNS = (
     r"\bclipboard\s+(?:padho|padh\s+lo|dekho|check\s+karo|explain\s+karo|batao)\b",
@@ -34,8 +64,42 @@ _TAB_TRIGGER_PATTERNS = (
     r"\bactive\s+tab\b",
 )
 
+_VIDEO_RE = re.compile("|".join(_VIDEO_TRIGGER_PATTERNS), re.IGNORECASE)
+_PAGE_RE = re.compile("|".join(_PAGE_TRIGGER_PATTERNS), re.IGNORECASE)
+_REWRITE_RE = re.compile("|".join(_REWRITE_TRIGGER_PATTERNS), re.IGNORECASE)
 _CLIPBOARD_RE = re.compile("|".join(_CLIPBOARD_TRIGGER_PATTERNS), re.IGNORECASE)
 _TAB_RE = re.compile("|".join(_TAB_TRIGGER_PATTERNS), re.IGNORECASE)
+
+_SENSITIVE_HOST_SUBSTRINGS: tuple[str, ...] = (
+    "1password",
+    "bitwarden",
+    "lastpass",
+    "dashlane",
+    "paypal",
+    "stripe",
+    "hdfcbank",
+    "icicibank",
+    "onlinesbi",
+    "bankofamerica",
+    "accounts.google",
+    "localhost",
+    "127.0.0.1",
+)
+_SENSITIVE_HOST_LABELS: frozenset[str] = frozenset({"chase"})
+_SENSITIVE_PATH_TOKENS: tuple[str, ...] = (
+    "/login",
+    "/signin",
+    "/checkout",
+    "/billing",
+)
+
+_HTTP_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+_MAX_WEBPAGE_BYTES = 512 * 1024
+_MAX_YOUTUBE_HTML_BYTES = 2 * 1024 * 1024
+_YT_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
 
 _BROWSER_APPS = {
     "Google Chrome",
@@ -52,20 +116,307 @@ class ActiveContext:
     tab_title: str = ""
     tab_url: str = ""
     snippet: str = ""
-    snippet_source: str = ""  # "selection" or "clipboard"
+    snippet_source: str = ""  # "selection", "clipboard", "youtube_transcript", or "webpage"
+    context_kind: str = ""  # "tab", "clipboard", "video", "page", or "rewrite"
+    privacy_blocked: bool = False
+    privacy_note: str = ""
+
+
+def is_sensitive_url(url: str) -> bool:
+    """Return True if URL points to a banking, password-manager, auth, checkout, or local host."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    candidate = raw if "://" in raw else f"https://{raw}"
+    try:
+        parsed = urllib.parse.urlparse(candidate)
+    except Exception:
+        return True
+
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+
+    if any(tok in host for tok in _SENSITIVE_HOST_SUBSTRINGS):
+        return True
+
+    host_labels = [lbl for lbl in host.split(".") if lbl]
+    if any(lbl in _SENSITIVE_HOST_LABELS for lbl in host_labels):
+        return True
+
+    if any(tok in path for tok in _SENSITIVE_PATH_TOKENS):
+        return True
+
+    return False
+
+
+def extract_youtube_video_id(url: str) -> Optional[str]:
+    """Extract a YouTube video ID from watch, youtu.be, shorts, embed, or live URLs."""
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    candidate = raw if "://" in raw else f"https://{raw}"
+    try:
+        parsed = urllib.parse.urlparse(candidate)
+    except Exception:
+        return None
+
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+
+    video_id: Optional[str] = None
+    path_parts = [p for p in parsed.path.split("/") if p]
+
+    if host == "youtu.be":
+        if path_parts:
+            video_id = path_parts[0]
+    elif host in ("youtube.com", "m.youtube.com", "music.youtube.com", "youtube-nocookie.com"):
+        if parsed.path == "/watch" or (path_parts and path_parts[0] == "watch"):
+            qs = urllib.parse.parse_qs(parsed.query)
+            vals = qs.get("v")
+            if vals:
+                video_id = vals[0]
+        elif len(path_parts) >= 2 and path_parts[0] in ("shorts", "embed", "live", "v"):
+            video_id = path_parts[1]
+
+    if video_id and _YT_VIDEO_ID_RE.match(video_id):
+        return video_id
+    return None
+
+
+def parse_youtube_captions_xml(xml_text: str, max_chars: int = 2800) -> str:
+    """Parse YouTube timedtext XML captions into clean single-line text."""
+    if not xml_text or not xml_text.strip():
+        return ""
+    try:
+        root = ET.fromstring(xml_text.strip())
+    except ET.ParseError:
+        return ""
+
+    parts: list[str] = []
+    text_nodes = root.findall(".//text")
+    if text_nodes:
+        for node in text_nodes:
+            chunk = "".join(node.itertext())
+            if chunk:
+                parts.append(html_lib.unescape(chunk))
+    else:
+        for node in root.findall(".//p"):
+            chunk = "".join(node.itertext())
+            if chunk:
+                parts.append(html_lib.unescape(chunk))
+
+    if not parts:
+        return ""
+    return _clean_snippet(" ".join(parts), max_chars=max_chars)
+
+
+def _select_caption_track_url(tracks: list[dict]) -> str:
+    """Select the best caption track URL, preferring English then Hindi."""
+    valid = [t for t in tracks if isinstance(t, dict) and t.get("baseUrl")]
+    if not valid:
+        return ""
+
+    def _score(track: dict) -> tuple[int, int]:
+        lang = str(track.get("languageCode") or "").lower()
+        is_asr = 1 if str(track.get("kind") or "").lower() == "asr" else 0
+        if lang == "en" or lang.startswith("en-"):
+            return (0, is_asr)
+        if lang == "hi" or lang.startswith("hi-"):
+            return (1, is_asr)
+        return (2, is_asr)
+
+    valid.sort(key=_score)
+    return str(valid[0].get("baseUrl") or "").strip()
+
+
+def fetch_youtube_transcript(video_id: str, timeout: float = 3.0, max_chars: int = 2800) -> str:
+    """Fetch YouTube captions via pure stdlib urllib + XML parser; returns '' on any error."""
+    vid = (video_id or "").strip()
+    if not vid or not _YT_VIDEO_ID_RE.match(vid):
+        return ""
+
+    watch_url = f"https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&hl=en"
+    req = urllib.request.Request(
+        watch_url,
+        headers={
+            "User-Agent": _HTTP_USER_AGENT,
+            "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw_bytes = resp.read(_MAX_YOUTUBE_HTML_BYTES)
+        watch_html = raw_bytes.decode("utf-8", errors="replace")
+    except Exception as e:
+        logger.debug("YouTube watch page fetch failed for %s: %s", vid, e)
+        return ""
+
+    match = re.search(r'"captionTracks"\s*:\s*', watch_html)
+    if not match:
+        return ""
+
+    try:
+        tracks, _ = json.JSONDecoder().raw_decode(watch_html, match.end())
+    except Exception as e:
+        logger.debug("YouTube captionTracks JSON decode failed: %s", e)
+        return ""
+
+    if not isinstance(tracks, list) or not tracks:
+        return ""
+
+    caption_url = _select_caption_track_url(tracks)
+    if not caption_url or not caption_url.startswith(("http://", "https://")):
+        return ""
+
+    cap_req = urllib.request.Request(caption_url, headers={"User-Agent": _HTTP_USER_AGENT})
+    try:
+        with urllib.request.urlopen(cap_req, timeout=timeout) as cap_resp:
+            cap_bytes = cap_resp.read(_MAX_WEBPAGE_BYTES)
+        cap_xml = cap_bytes.decode("utf-8", errors="replace")
+    except Exception as e:
+        logger.debug("YouTube caption XML fetch failed: %s", e)
+        return ""
+
+    return parse_youtube_captions_xml(cap_xml, max_chars=max_chars)
+
+
+class _ReadableHTMLParser(HTMLParser):
+    """Minimal stdlib HTML-to-readable-text extractor that strips boilerplate tags."""
+
+    _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "nav", "footer", "header"})
+    _BLOCK_TAGS = frozenset(
+        {
+            "p",
+            "div",
+            "section",
+            "article",
+            "main",
+            "li",
+            "ul",
+            "ol",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "br",
+            "tr",
+            "td",
+            "th",
+            "blockquote",
+            "pre",
+            "hr",
+        }
+    )
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_stack: list[str] = []
+        self._chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        low = tag.lower()
+        if low in self._SKIP_TAGS:
+            self._skip_stack.append(low)
+        elif not self._skip_stack and low in self._BLOCK_TAGS:
+            self._chunks.append(" ")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        low = tag.lower()
+        if not self._skip_stack and low in self._BLOCK_TAGS:
+            self._chunks.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        low = tag.lower()
+        if self._skip_stack and low in self._SKIP_TAGS:
+            for idx in range(len(self._skip_stack) - 1, -1, -1):
+                if self._skip_stack[idx] == low:
+                    del self._skip_stack[idx:]
+                    break
+        elif not self._skip_stack and low in self._BLOCK_TAGS:
+            self._chunks.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip_stack and data:
+            self._chunks.append(data)
+
+    def get_text(self) -> str:
+        return "".join(self._chunks)
+
+
+def extract_readable_text_from_html(html: str, max_chars: int = 2800) -> str:
+    """Extract readable article text from HTML, stripping script/style/nav/footer/header/svg."""
+    if not html or not html.strip():
+        return ""
+    parser = _ReadableHTMLParser()
+    try:
+        parser.feed(html)
+        parser.close()
+    except Exception as e:
+        logger.debug("HTML readable text parse failed: %s", e)
+        return ""
+    return _clean_snippet(parser.get_text(), max_chars=max_chars)
+
+
+def fetch_webpage_text(url: str, timeout: float = 3.0, max_chars: int = 2800) -> str:
+    """Fetch readable webpage text via stdlib urllib (512 KB cap); refuses sensitive URLs."""
+    raw = (url or "").strip()
+    if not raw or is_sensitive_url(raw):
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except Exception:
+        return ""
+    if parsed.scheme.lower() not in ("http", "https"):
+        return ""
+
+    req = urllib.request.Request(
+        raw,
+        headers={
+            "User-Agent": _HTTP_USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            final_url = resp.geturl() if hasattr(resp, "geturl") else raw
+            if final_url and is_sensitive_url(final_url):
+                return ""
+            charset = "utf-8"
+            headers = getattr(resp, "headers", None)
+            if headers is not None and hasattr(headers, "get_content_charset"):
+                charset = headers.get_content_charset() or "utf-8"
+            raw_bytes = resp.read(_MAX_WEBPAGE_BYTES)
+        body = raw_bytes.decode(charset, errors="replace")
+    except Exception as e:
+        logger.debug("Webpage fetch failed for %s: %s", raw, e)
+        return ""
+
+    return extract_readable_text_from_html(body, max_chars=max_chars)
 
 
 def detect_context_kind(text: str) -> Optional[str]:
     """
-    Detect if spoken text asks for fast local context instead of a full screenshot.
+    Detect if spoken text asks for fast local/web context instead of a full screenshot.
 
     Returns:
+        "video"     - active YouTube video tab + transcript
+        "page"      - active browser webpage + readable article body
+        "rewrite"   - selected text or clipboard draft-first rewrite
         "tab"       - active browser tab URL/title (+ app)
         "clipboard" - selected text or clipboard snippet (+ active app)
         None        - normal prompt
     """
     if not text or not text.strip():
         return None
+    if _VIDEO_RE.search(text):
+        return "video"
+    if _PAGE_RE.search(text):
+        return "page"
+    if _REWRITE_RE.search(text):
+        return "rewrite"
     if _TAB_RE.search(text):
         return "tab"
     if _CLIPBOARD_RE.search(text):
@@ -279,9 +630,48 @@ def _clean_snippet(raw: str, max_chars: int = 2800) -> str:
 
 
 def gather_context(kind: str) -> ActiveContext:
-    """Collect active app, browser tab, and/or selected/clipboard snippet in ~20-50ms."""
+    """Collect active app, browser tab, YouTube transcript, webpage article, or selected/clipboard snippet."""
     app = get_frontmost_app()
-    ctx = ActiveContext(app_name=app)
+    ctx = ActiveContext(app_name=app, context_kind=kind)
+
+    if kind == "video":
+        browser, title, url = get_active_browser_tab(frontmost_app=app)
+        if browser and not ctx.app_name:
+            ctx.app_name = browser
+        ctx.tab_title = _clean_snippet(title, max_chars=240)
+        ctx.tab_url = url.strip()
+        video_id = extract_youtube_video_id(ctx.tab_url)
+        if video_id:
+            transcript = fetch_youtube_transcript(video_id)
+            if transcript:
+                ctx.snippet = transcript
+                ctx.snippet_source = "youtube_transcript"
+        return ctx
+
+    if kind == "page":
+        browser, title, url = get_active_browser_tab(frontmost_app=app)
+        if browser and not ctx.app_name:
+            ctx.app_name = browser
+        ctx.tab_title = _clean_snippet(title, max_chars=240)
+        ctx.tab_url = url.strip()
+        if ctx.tab_url:
+            if is_sensitive_url(ctx.tab_url):
+                ctx.privacy_blocked = True
+                ctx.privacy_note = (
+                    "Sensitive/private domain detected — skipped fetching webpage body for privacy."
+                )
+            else:
+                body = fetch_webpage_text(ctx.tab_url)
+                if body:
+                    ctx.snippet = body
+                    ctx.snippet_source = "webpage"
+        return ctx
+
+    if kind == "rewrite":
+        snippet, source = read_selected_or_clipboard()
+        ctx.snippet = snippet
+        ctx.snippet_source = source
+        return ctx
 
     if kind == "tab":
         browser, title, url = get_active_browser_tab(frontmost_app=app)
@@ -308,16 +698,38 @@ def gather_context(kind: str) -> ActiveContext:
 
 
 def build_context_prompt(user_text: str, ctx: ActiveContext) -> str:
-    """Build a crisp single-line prompt enriched with fast local macOS context."""
+    """Build a crisp single-line prompt enriched with local, webpage, YouTube, or rewrite context."""
+    if ctx.context_kind == "rewrite":
+        request = _clean_snippet(user_text or "Rewrite this politely.", max_chars=600)
+        rewrite_parts: list[str] = []
+        if ctx.app_name:
+            rewrite_parts.append(f"App: {_clean_snippet(ctx.app_name, max_chars=120)}")
+        if ctx.snippet:
+            rewrite_parts.append(f"Original: {_clean_snippet(ctx.snippet, max_chars=2800)}")
+        if not rewrite_parts:
+            return request
+        header = " | ".join(rewrite_parts)
+        return (
+            f"[Draft-First Rewrite — {header}] Request: {request} "
+            "Reply with ONLY the polished text ready to copy; never auto-send."
+        )
+
     parts: list[str] = []
     if ctx.app_name:
         parts.append(f"App: {ctx.app_name}")
     if ctx.tab_title or ctx.tab_url:
         tab_str = " — ".join(p for p in (ctx.tab_title, ctx.tab_url) if p)
         parts.append(f"Active Tab: {tab_str}")
+    if ctx.privacy_blocked:
+        parts.append(f"Privacy: {ctx.privacy_note or 'Sensitive URL skipped for privacy.'}")
     if ctx.snippet:
-        label = "Selected Text" if ctx.snippet_source == "selection" else "Clipboard"
-        parts.append(f"{label}: {ctx.snippet}")
+        source_labels = {
+            "selection": "Selected Text",
+            "youtube_transcript": "YouTube Transcript",
+            "webpage": "Webpage Text",
+        }
+        snippet_label = source_labels.get(ctx.snippet_source, "Clipboard")
+        parts.append(f"{snippet_label}: {ctx.snippet}")
 
     request = _clean_snippet(user_text or "Explain this context clearly.", max_chars=600)
     if not parts:

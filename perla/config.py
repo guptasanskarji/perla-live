@@ -94,6 +94,7 @@ class ConversationConfig:
     barge_in_frames: int = 3
     barge_in_grace_seconds: float = 0.45
     hot_reload: bool = True
+    auto_persona: bool = True
 
 
 @dataclass
