@@ -747,6 +747,8 @@ class PerlaLivePTY:
         )
         self._rag_sync_lock = threading.Lock()
         self._rag_sync_thread: Optional[threading.Thread] = None
+        self._worker_threads_lock = threading.Lock()
+        self._worker_threads: list[threading.Thread] = []
         self.routines = RoutineManager()
         self.profiler = LatencyProfiler()
         self.log_maintainer: Optional[LogMaintainer] = (
@@ -3709,6 +3711,13 @@ class PerlaLivePTY:
                     self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}" · ⌥Space talk')
                 time.sleep(0.2)
 
+    def _register_worker_thread(self, thread: threading.Thread) -> threading.Thread:
+        """Track daemon worker threads so `_cleanup_runtime()` joins them before `Py_FinalizeEx`."""
+        with self._worker_threads_lock:
+            self._worker_threads = [t for t in self._worker_threads if t.is_alive()]
+            self._worker_threads.append(thread)
+        return thread
+
     def _start_voice_stack(self) -> None:
         """Load MLX Whisper, Silero VAD, TTS, CoreAudio mic, HUD, and worker threads AFTER pty.fork()."""
         if self._stop_event.is_set():
@@ -3763,9 +3772,14 @@ class PerlaLivePTY:
             if self.rag_watcher is not None:
                 self.rag_watcher.start()
 
+            if self._stop_event.is_set():
+                return
+
             # Start transcript watcher BEFORE telegram_bridge so incoming remote Telegram
             # queries can never race ahead of agy transcript discovery/tailing.
-            threading.Thread(target=self._transcript_watcher, name="perla-watch", daemon=True).start()
+            self._register_worker_thread(
+                threading.Thread(target=self._transcript_watcher, name="perla-watch", daemon=True)
+            ).start()
 
             if self.telegram_bridge is not None:
                 self.telegram_bridge.start()
@@ -3775,6 +3789,9 @@ class PerlaLivePTY:
                 except OSError as exc:
                     logger.warning("Local dashboard failed to bind 127.0.0.1:%s (%s)", self.config.dashboard.port, exc)
 
+            if self._stop_event.is_set():
+                return
+
             self.capture.start()
 
             threads = [
@@ -3783,16 +3800,22 @@ class PerlaLivePTY:
                 threading.Thread(target=self._config_watcher, name="perla-config", daemon=True),
             ]
             for t in threads:
-                t.start()
+                self._register_worker_thread(t).start()
         except Exception as e:
             logger.warning("Perla voice stack startup failed: %s", e)
             log_event("startup_error", level="ERROR", backend=self.backend, error=str(e))
 
     def _cleanup_runtime(self) -> None:
-        """Cleanly shut down all background workers, audio streams, TTS loop, HUD, and log maintainer."""
+        """Cleanly shut down and join all background workers before Python finalizes C extensions."""
         self._stop_event.set()
+        self._barge_in_event.set()
         self._brain_cancel_event.set()
         self._cancel_backchannel()
+        if hasattr(self, "browser_gate") and hasattr(self.browser_gate, "cancel_pending"):
+            try:
+                self.browser_gate.cancel_pending()
+            except Exception:
+                pass
         self.proactive.stop()
         if self.rag_watcher is not None:
             self.rag_watcher.stop(timeout=2.0)
@@ -3823,6 +3846,17 @@ class PerlaLivePTY:
             except Exception:
                 pass
         self.hud.stop()
+
+        # Join worker threads BEFORE returning to Py_FinalizeEx / sounddevice Pa_Terminate()
+        # so no background thread can invoke PortAudio/cffi after C library teardown (SIGSEGV).
+        cur = threading.current_thread()
+        with self._worker_threads_lock:
+            workers = list(self._worker_threads)
+            self._worker_threads.clear()
+        for t in workers:
+            if t is not cur and t.is_alive():
+                t.join(timeout=1.5)
+
         if self.log_maintainer is not None:
             self.log_maintainer.stop()
         shutdown_logging()
@@ -3849,10 +3883,12 @@ class PerlaLivePTY:
             except Exception:
                 prev_sigterm = None
 
-        threading.Thread(
-            target=self._start_voice_stack,
-            name="perla-startup",
-            daemon=True,
+        self._register_worker_thread(
+            threading.Thread(
+                target=self._start_voice_stack,
+                name="perla-startup",
+                daemon=True,
+            )
         ).start()
 
         try:
@@ -3933,10 +3969,12 @@ class PerlaLivePTY:
             proc = winpty.PtyProcess.spawn(cmd)
 
         self._win_pty = proc
-        threading.Thread(
-            target=self._start_voice_stack,
-            name="perla-startup",
-            daemon=True,
+        self._register_worker_thread(
+            threading.Thread(
+                target=self._start_voice_stack,
+                name="perla-startup",
+                daemon=True,
+            )
         ).start()
 
         def _read_pty_output() -> None:
@@ -4059,10 +4097,12 @@ class PerlaLivePTY:
         _set_pty_winsize(master_fd, rows, cols)
 
         # Start voice stack in background so interactive TUI renders immediately
-        threading.Thread(
-            target=self._start_voice_stack,
-            name="perla-startup",
-            daemon=True,
+        self._register_worker_thread(
+            threading.Thread(
+                target=self._start_voice_stack,
+                name="perla-startup",
+                daemon=True,
+            )
         ).start()
 
         # Forward terminal resize (SIGWINCH) so TUI layout stays crisp

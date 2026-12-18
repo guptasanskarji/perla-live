@@ -502,3 +502,32 @@ class TestBug20HygienePack:
         watcher_src = (REPO_ROOT / "perla" / "gateway" / "session_watcher.py").read_text(encoding="utf-8")
         assert "/Users/apple/" not in watcher_src
         assert "/Users/user/projects/foo" in watcher_src
+
+
+class TestCleanShutdownWorkerJoin:
+    def test_cleanup_runtime_joins_registered_worker_threads_before_exit(self, tmp_path: Path):
+        """Regression for macOS exit SIGSEGV (cffi/PortAudio Pa_Terminate while worker still alive)."""
+        from perla.config import load_config
+        from perla.live_pty import PerlaLivePTY
+
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text('ui:\n  enabled: false\nconversation:\n  vad_enabled: false\n')
+        cfg = load_config(str(cfg_path))
+        app = PerlaLivePTY(cfg, tmp_path, backend="agy", config_path=cfg_path)
+
+        exited = threading.Event()
+
+        def _fake_worker() -> None:
+            while not app._stop_event.is_set():
+                time.sleep(0.01)
+            time.sleep(0.05)
+            exited.set()
+
+        t = app._register_worker_thread(threading.Thread(target=_fake_worker, name="fake-voice", daemon=True))
+        t.start()
+        assert t.is_alive()
+
+        app._cleanup_runtime()
+        assert exited.is_set()
+        assert not t.is_alive()
+        assert app._barge_in_event.is_set()
