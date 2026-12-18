@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any, Optional
 
 _WORD_RE = re.compile(r"[a-zA-Z0-9']+")
 
@@ -162,6 +163,13 @@ _HINGLISH_COMMAND_ENDINGS: frozenset[str] = frozenset(
         "do",
         "hai",
         "hain",
+        "kariye",
+        "kijiye",
+        "dijiye",
+        "lijiye",
+        "chaliye",
+        "banao",
+        "chalo",
     }
 )
 
@@ -195,58 +203,87 @@ _QUESTION_STARTERS: frozenset[str] = frozenset(
 )
 
 
-def compute_adaptive_silence_timeout(
-    partial_text: str,
-    speech_duration: float,
-    base_short: float = 0.80,
-    base_long: float = 1.25,
-) -> float:
-    """Compute end-of-turn silence wait (seconds) using live partial text and speech duration.
+def classify_linguistic_turn_cue(partial_text: str, speech_duration: float) -> str:
+    """Classify a partial transcript as ``'continuation'``, ``'complete'``, or ``'neutral'``.
 
-    - Extends silence wait (~1.35s) when the live partial ends mid-thought (e.g. ``"aur"``,
-      ``"matlab"``, ``"toh"``, ``"ki"``, ``"and"``, ``"but"``, ``"because"``, ``"so"``,
-      ``"like"``, ``"um"``, or trailing comma/ellipsis).
-    - Shortens silence wait (~0.50s) when the live partial looks like a crisp complete
-      command or short question.
-    - Falls back cleanly to ``base_short`` / ``base_long`` when no partial is available.
+    Shared by both ``compute_adaptive_silence_timeout`` and ``SmartTurnDetector``.
     """
-    short_val = max(0.35, float(base_short))
-    long_val = max(short_val, float(base_long))
-    baseline = short_val if float(speech_duration) < 3.5 else long_val
-
     cleaned = (partial_text or "").strip()
     if not cleaned:
-        return baseline
+        return "neutral"
 
     # Trailing pause punctuation strongly indicates the user is still formulating the sentence.
     if cleaned.endswith((",", "...", "…", "—", "-")):
-        return max(long_val, 1.35)
+        return "continuation"
 
     words = [w.lower() for w in _WORD_RE.findall(cleaned)]
     if not words:
-        return baseline
+        return "neutral"
 
     last_word = words[-1]
     first_word = words[0]
 
     # Mid-thought continuation word at the end -> give the speaker breathing room.
     if last_word in _CONTINUATION_TAIL_WORDS:
-        return max(long_val, 1.35)
+        return "continuation"
 
-    # Complete short command / reply / question -> snap to crisp ~0.50s end-of-turn!
+    # Complete short command / reply / question -> snap to crisp end-of-turn.
     word_count = len(words)
-    if float(speech_duration) <= 4.5 and word_count <= 8:
+    if float(speech_duration) <= 6.0 and word_count <= 12:
         if word_count == 1 and last_word in _COMPLETE_SINGLE_WORDS:
-            return min(short_val, 0.50)
+            return "complete"
 
         if word_count >= 2:
             if cleaned.endswith(("?", "!", ".")):
-                return min(short_val, 0.50)
-            if first_word in _COMMAND_STARTERS:
-                return min(short_val, 0.50)
+                return "complete"
+            if first_word in _COMMAND_STARTERS and word_count <= 8:
+                return "complete"
             if last_word in _HINGLISH_COMMAND_ENDINGS:
-                return min(short_val, 0.50)
+                return "complete"
             if first_word in _QUESTION_STARTERS and word_count >= 3:
-                return min(short_val, 0.50)
+                return "complete"
+
+    return "neutral"
+
+
+def compute_adaptive_silence_timeout(
+    partial_text: str,
+    speech_duration: float,
+    base_short: float = 0.80,
+    base_long: float = 1.25,
+    *,
+    smart_turn: Optional[Any] = None,
+    audio_tail: Optional[Any] = None,
+    sample_rate: int = 16000,
+    silence_elapsed: float = 0.0,
+) -> float:
+    """Compute end-of-turn silence wait (seconds) using live partials, speech duration, and optional SmartTurn."""
+    short_val = max(0.35, float(base_short))
+    long_val = max(short_val, float(base_long))
+    baseline = short_val if float(speech_duration) < 3.5 else long_val
+
+    if smart_turn is not None and audio_tail is not None and getattr(smart_turn, "enabled", False):
+        decision = smart_turn.predict(
+            audio_tail,
+            sample_rate=sample_rate,
+            partial_text=partial_text,
+            speech_duration=speech_duration,
+            silence_elapsed=silence_elapsed,
+            base_short=short_val,
+            base_long=long_val,
+        )
+        return float(decision.recommended_silence_s)
+
+    cleaned = (partial_text or "").strip()
+    if not cleaned:
+        return baseline
+
+    cue = classify_linguistic_turn_cue(cleaned, speech_duration)
+    if cue == "continuation":
+        return max(long_val, 1.35)
+    if cue == "complete" and float(speech_duration) <= 4.5:
+        words = [w.lower() for w in _WORD_RE.findall(cleaned)]
+        if len(words) <= 8:
+            return min(short_val, 0.50)
 
     return baseline

@@ -51,6 +51,9 @@ class STTConfig:
     engine: str = "hybrid"
     smart_hybrid: bool = True
     streaming_partials: bool = True
+    smart_turn_enabled: bool = True
+    smart_turn_model_path: Optional[str] = None
+    smart_turn_threshold: float = 0.55
     apple_locale: str = "en_IN"
     model: str = "mlx-community/whisper-large-v3-turbo"
     wake_model: Optional[str] = "mlx-community/whisper-small-mlx"

@@ -50,6 +50,10 @@ stt:
   # and automatically escalates Hinglish/ambiguous/low-confidence utterances to Whisper large-v3-turbo.
   smart_hybrid: true
   streaming_partials: true
+  # Acoustic + semantic end-of-turn detection (optional pipecat-ai/smart-turn ONNX + zero-dep prosody fallback)
+  smart_turn_enabled: true
+  smart_turn_model_path: null
+  smart_turn_threshold: 0.55
   apple_locale: "en_IN"
   # Apple Silicon Metal Whisper — runs ONLY when you speak (0% CPU while idle)
   # Options:

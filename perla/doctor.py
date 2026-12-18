@@ -25,6 +25,7 @@ from perla.stt.faster_whisper_engine import (
     map_mlx_model_to_faster_whisper,
     select_device_and_compute_type,
 )
+from perla.stt.smart_turn import SmartTurnDetector
 from perla.utils.autostart import install_autostart, uninstall_autostart
 from perla.utils.latency import LatencyProfiler
 from perla.utils.logging_manager import get_log_health
@@ -135,6 +136,22 @@ def _enroll_voice_cli(
             "Set `wake.voiceprint_enabled: true` in config.yaml to activate owner-only gating."
         ),
     )
+
+
+def _check_smart_turn(cfg: PerlaConfig, base_dir: Path) -> dict[str, Any]:
+    detector = SmartTurnDetector(
+        enabled=cfg.stt.smart_turn_enabled,
+        model_path=cfg.stt.smart_turn_model_path,
+        base_dir=base_dir,
+        threshold=cfg.stt.smart_turn_threshold,
+        sample_rate=cfg.audio.sample_rate,
+    )
+    return {
+        "name": "Semantic End-of-Turn",
+        "ok": True,
+        "detail": detector.status_detail,
+        "fix": "",
+    }
 
 
 def _check_personal_memory(cfg: PerlaConfig) -> dict[str, Any]:
@@ -424,8 +441,9 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
             }
         )
 
-        # 10. Custom KWS & Voiceprint, Personal Memory, Tasks/Routines, MCP & Logging Auto-Cleanup
+        # 10. Custom KWS & Voiceprint, Smart Turn, Personal Memory, Tasks/Routines, MCP & Logging Auto-Cleanup
         checks.append(_check_kws_and_voiceprint(cfg))
+        checks.append(_check_smart_turn(cfg, base_dir))
         checks.append(_check_personal_memory(cfg))
         checks.append(_check_tasks_and_routines(cfg))
         checks.append(_check_mcp_servers())
@@ -629,8 +647,9 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
         }
     )
 
-    # 9. Custom KWS & Voiceprint, Personal Memory, Everyday Tasks/Routines, MCP & Logging Auto-Cleanup
+    # 9. Custom KWS & Voiceprint, Smart Turn, Personal Memory, Everyday Tasks/Routines, MCP & Logging Auto-Cleanup
     checks.append(_check_kws_and_voiceprint(cfg))
+    checks.append(_check_smart_turn(cfg, base_dir))
     checks.append(_check_personal_memory(cfg))
     checks.append(_check_tasks_and_routines(cfg))
     checks.append(_check_mcp_servers())

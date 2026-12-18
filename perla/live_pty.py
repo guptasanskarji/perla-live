@@ -70,6 +70,7 @@ from perla.proactive import SPEAK as PROACTIVE_SPEAK
 from perla.proactive import ProactiveNotification, ProactiveScheduler, is_dnd_active
 from perla.stt.apple_speech import AppleSpeechSTTEngine
 from perla.stt.endpointing import compute_adaptive_silence_timeout
+from perla.stt.smart_turn import SmartTurnDetector
 from perla.stt.whisper_mlx import WhisperMLXEngine
 from perla.tts.backchannels import BackchannelBank, BackchannelTimer
 from perla.tts.edge_tts_engine import EdgeTTSEngine
@@ -731,6 +732,13 @@ class PerlaLivePTY:
             sherpa_model_path=config.wake.voiceprint_model_path,
             sample_rate=config.audio.sample_rate,
         )
+        self.smart_turn = SmartTurnDetector(
+            enabled=config.stt.smart_turn_enabled,
+            model_path=config.stt.smart_turn_model_path,
+            base_dir=base_dir,
+            threshold=config.stt.smart_turn_threshold,
+            sample_rate=config.audio.sample_rate,
+        )
         self.hud = PerlaHUD(
             base_dir=base_dir,
             enabled=config.ui.enabled,
@@ -866,6 +874,8 @@ class PerlaLivePTY:
         self.kws.kws_engine = (new_cfg.wake.kws_engine or "auto").strip().lower()
         self.voiceprint.enabled = bool(new_cfg.wake.voiceprint_enabled)
         self.voiceprint.threshold = float(new_cfg.wake.voiceprint_threshold)
+        self.smart_turn.enabled = bool(new_cfg.stt.smart_turn_enabled)
+        self.smart_turn.threshold = float(new_cfg.stt.smart_turn_threshold)
         new_wake_tokens = new_cfg.wake.phrase.strip().split()
         if new_wake_tokens:
             self.stt.wake_prompt = f"{new_cfg.wake.phrase.strip().title()}, {new_wake_tokens[-1].title()}."
@@ -2227,6 +2237,10 @@ class PerlaLivePTY:
 
         recording_active = [True]
         last_partial_sent = [""]
+        last_smart_turn_eval_silence = -1.0
+        last_smart_turn_partial = ""
+        cached_smart_turn_silence: Optional[float] = None
+        max_tail_chunks = max(1, int(8.0 / chunk_sec))
 
         def _on_live_partial(partial_text: str) -> None:
             clean = (partial_text or "").strip()
@@ -2304,14 +2318,43 @@ class PerlaLivePTY:
                     speech_elapsed += chunk_sec
                     if is_voice:
                         silence_elapsed = 0.0
+                        last_smart_turn_eval_silence = -1.0
+                        cached_smart_turn_silence = None
                     else:
                         silence_elapsed += chunk_sec
-                    effective_silence = compute_adaptive_silence_timeout(
-                        partial_text=last_partial_sent[0],
-                        speech_duration=speech_elapsed,
-                        base_short=min(silence_duration, 0.80),
-                        base_long=silence_duration,
-                    )
+                    base_short = min(silence_duration, 0.80)
+                    if (
+                        not is_voice
+                        and self.smart_turn.enabled
+                        and silence_elapsed >= 0.24
+                    ):
+                        partial_now = last_partial_sent[0]
+                        if (
+                            cached_smart_turn_silence is None
+                            or partial_now != last_smart_turn_partial
+                            or (silence_elapsed - last_smart_turn_eval_silence) >= 0.24
+                        ):
+                            audio_tail = np.concatenate(recorded[-max_tail_chunks:])
+                            cached_smart_turn_silence = compute_adaptive_silence_timeout(
+                                partial_text=partial_now,
+                                speech_duration=speech_elapsed,
+                                base_short=base_short,
+                                base_long=silence_duration,
+                                smart_turn=self.smart_turn,
+                                audio_tail=audio_tail,
+                                sample_rate=sr,
+                                silence_elapsed=silence_elapsed,
+                            )
+                            last_smart_turn_eval_silence = silence_elapsed
+                            last_smart_turn_partial = partial_now
+                        effective_silence = cached_smart_turn_silence
+                    else:
+                        effective_silence = compute_adaptive_silence_timeout(
+                            partial_text=last_partial_sent[0],
+                            speech_duration=speech_elapsed,
+                            base_short=base_short,
+                            base_long=silence_duration,
+                        )
                     if (silence_elapsed + 1e-6) >= effective_silence or speech_elapsed >= max_sec:
                         break
 
