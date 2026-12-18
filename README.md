@@ -31,9 +31,11 @@ Run Perla with its built-in **Standalone Streaming Brain** (free tiers on Groq, 
 
 - **Cross-Platform Native Performance (macOS Apple Silicon + Windows 10/11)** — ~0.3%–1% idle CPU and ~135 MB resident RAM on Apple Silicon (`mlx-whisper` + compiled Swift helpers). On Windows 10/11, Perla automatically uses **Faster-Whisper** (CUDA `float16` or CPU `int8`), **Windows ConPTY (`pywinpty`)**, **Windows UIA** active browser URL extraction, zero-dependency Win32 global hotkeys (`Ctrl+Shift+Space` / `Ctrl+Shift+M`), and a low-CPU Tkinter Living Pearl HUD with optional `pystray` system-tray integration.
 - **Living Pearl Orb HUD & Smart Menu Bar** — Compiled Cocoa/Carbon/QuartzCore floating orb (`ui/perla-hud`, ~0% idle CPU) with real-time syllable ripples, auto-flipping glass reply bubble (live streaming captions, 4-bar voice waveform / thinking dots, click-to-copy, hover pause), magnetic edge snapping across restarts, Pearl/Midnight/Aurora themes, contextual emoji badges, hover mini-buttons, and global **`⌥Space`** / **`⌥⇧M`** / **`⌥⇧S`** hotkeys.
-- **Hardware AEC, Adaptive Barge-In & Streaming Speech Pipeline** — Uses native macOS CoreAudio `VoiceProcessingIO` (`ui/perla-aec`, automatic PortAudio fallback) + adaptive speaker echo calibration so you can interrupt Perla mid-sentence in ~2 ms on earbuds or speakers. Two-stage RMS + **Silero ONNX VAD** (~5 MB RAM), optional 80 ms streaming **`openWakeWord` KWS** (`wake.kws_model_path`, saving ~480 MB RAM), macOS 26 **`SpeechAnalyzer`** live captions (`ui/perla-stt`) with smart hybrid routing to MLX Whisper (`large-v3-turbo`), partial-aware adaptive endpointing, Bluetooth A2DP-safe `prefer_builtin_mic`, and optional `stt.idle_unload_seconds`.
+- **Hardware AEC, Adaptive Barge-In, Zero-Training KWS, Voiceprint Lock & Smart Turn** — Uses native macOS CoreAudio `VoiceProcessingIO` (`ui/perla-aec`, automatic PortAudio fallback) + adaptive speaker echo calibration so you can interrupt Perla mid-sentence in ~2 ms on earbuds or speakers. Two-stage RMS + **Silero ONNX VAD** (~5 MB RAM), **zero-training `sherpa-onnx` custom KWS** via plain-text `~/.perla/keywords.txt` (`wake`/`sleep`/`stop`, with `openWakeWord` and Silero/Whisper fallback saving ~480 MB RAM), optional **Owner Voiceprint Lock** (3D-Speaker CAM++ ONNX + offline DSP MFCC/pitch fallback so TV/YouTube/roommates don't hijack Perla), **Acoustic Semantic Smart Turn** (`pipecat-ai/smart-turn` INT8 ONNX + zero-dep Hinglish/English prosody fallback), macOS 26 **`SpeechAnalyzer`** live captions (`ui/perla-stt`) with smart hybrid routing to MLX Whisper (`large-v3-turbo`), Bluetooth A2DP-safe `prefer_builtin_mic`, and optional `stt.idle_unload_seconds`.
+- **Mute/Unmute Privacy & Auto-Healing Capture** — Muting releases the hardware microphone completely (`0%` capture CPU, macOS orange mic dot **OFF**); unmuting or pressing Push-to-Talk restarts a fresh capture stream and resets VAD/KWS state cleanly, backed by a 5-second capture stall auto-heal watchdog.
 - **Standalone Streaming Brain + Zero-Disk TTS** — Pure-stdlib SSE streaming straight into an incremental `ClauseSplitter` -> **zero-disk streaming Edge Neural TTS** (`en-IN-NeerjaExpressiveNeural` + automatic Devanagari `hi-IN-SwaraNeural`) -> `sounddevice.OutputStream`, with instant 0 ms cached Roman-Hinglish backchannels (`"Ek second..."`, `"Hmm, dekh rahi hoon..."`). Also supports 100% offline **Qwen3-TTS MLX**, **Kokoro ONNX**, and macOS `say`.
 - **True Live PTY Mode (`agy` / `claude`) + Headless Mode (`--headless`)** — Talk hands-free or type normally inside live `agy` or `claude` (with native Claude Code `~/.claude/projects/**/*.jsonl` watcher), or run headless as a menu-bar/tray assistant with opt-in login autostart.
+- **Local Pearl Visual Control Center & "Second Brain" Folder RAG** — Zero-dependency localhost-only Pearl UI (`perla-dashboard` / `perla-live --dashboard` on `http://127.0.0.1:7788`, CSRF/Host/Origin-guarded, write-only `0600` secrets, dark/light themes) plus incremental **Local Second-Brain Folder RAG** (SQLite WAL + FTS5 + bilingual Hinglish↔English RRF search with exact file/section citations across PDF, PPTX, XLSX, CSV, Markdown & code, strict symlink root-containment, and secret exclusion).
 - **Everyday Superpowers, 100% Private & Free-Tier Ready** — Hybrid Hinglish-English semantic memory (`USER.md` + `MEMORY.md` + RRF), ~1 ms local OS/media/tiling/routines, restart-safe alarms & todos (`~/.perla/tasks_state.json`), YouTube/webpage/local document Q&A, privacy-guarded multimodal vision, zero-OAuth Google Calendar `.ics` sync + MCP tool servers, respectful proactive companion, consent-first local meeting copilot, zero-port single-user Telegram phone bridge, voice self-diagnostics, and async write-only auto-cleaning logs.
 
 ---
@@ -65,6 +67,7 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 ln -sfn "$PWD/.venv/bin/perla-live" ~/.local/bin/perla-live
 ln -sfn "$PWD/.venv/bin/perla-doctor" ~/.local/bin/perla-doctor
 ln -sfn "$PWD/.venv/bin/perla-bridge" ~/.local/bin/perla-bridge
+ln -sfn "$PWD/.venv/bin/perla-dashboard" ~/.local/bin/perla-dashboard
 
 # 4. (Optional) Recompile native macOS Swift helpers (pre-built binaries are included in ui/)
 swiftc -O ui/PerlaHUD.swift -o ui/perla-hud -framework Cocoa -framework Carbon -framework QuartzCore
@@ -72,7 +75,7 @@ swiftc -O ui/PerlaAEC.swift -o ui/perla-aec -framework AudioToolbox -framework C
 swiftc -parse-as-library -O ui/PerlaSTT.swift -o ui/perla-stt -framework Speech -framework AVFAudio -framework Foundation
 swiftc -parse-as-library -O ui/PerlaMeetingAudio.swift -o ui/perla-meeting-audio -framework ScreenCaptureKit -framework AVFoundation -framework CoreMedia -framework CoreGraphics -framework Foundation
 
-# 5. Check permissions, audio devices, models, and subsystems
+# 5. Check permissions, audio devices, models, KWS/Voiceprint, Smart Turn, RAG & subsystems (18/18 checks)
 perla-doctor
 
 # 6. Start Perla!
@@ -172,6 +175,9 @@ ollama pull qwen2.5:7b
 
 Even with **no LLM backend, no subscription, and no API key at all**, Perla's ~1 ms local engine works completely locally on both macOS and Windows for:
 - **Hybrid Personal Memory** (`"yaad rakhna..."`, `"mere baare mein kya yaad hai"`, `"bhool jao..."`)
+- **Local "Second Brain" Folder RAG** (`"mere notes mein ..."`, `"search my notes for ..."`, `"second brain index karo"`, `~/.perla/second_brain.db`)
+- **Local Pearl Visual Control Center Dashboard** (`perla-dashboard` on `http://127.0.0.1:7788`, `"dashboard kholo"`)
+- **Zero-Training Custom KWS & Owner Voiceprint Lock** (`~/.perla/keywords.txt`, `~/.perla/voiceprint.npy`, `"voiceprint status"`)
 - **Restart-Safe Alarms, Timers & Persistent Todos** (`~/.perla/tasks_state.json`)
 - **Voice Notes** (`~/.perla/notes.md`), **File Finder**, **Media Controls**, **Weather / Clock / Date / Battery**
 - **System Toggles & Window Tiling** (`"dark mode on"`, `"brightness up"`, `"window left half"`, `"volume up"`)
@@ -182,7 +188,7 @@ Even with **no LLM backend, no subscription, and no API key at all**, Perla's ~1
 
 ## CLI Modes & Flags
 
-Perla installs four CLI entrypoints (`perla`, `perla-live`, `perla-doctor`, and `perla-bridge`):
+Perla installs five CLI entrypoints (`perla`, `perla-live`, `perla-doctor`, `perla-bridge`, and `perla-dashboard`):
 
 ### `perla-live` (alias: `perla`)
 
@@ -199,13 +205,24 @@ perla-live --backend claude     # Wraps Claude Code + native JSONL session watch
 perla-live --headless
 perla-live --headless --backend auto
 
-# Enable the zero-port Telegram phone bridge alongside voice mode
+# Enable the Local Pearl Control Center Dashboard (127.0.0.1:7788) and/or Telegram phone bridge
+perla-live --backend auto --dashboard
 perla-live --backend auto --telegram-bridge
 
 # HUD position, disable HUD, or custom config path
 perla-live --position bottom-right   # top-right | right-center | bottom-right | top-left | left-center | bottom-left
 perla-live --no-ui
 perla-live --config /path/to/config.yaml
+```
+
+### `perla-dashboard` (Local Pearl Visual Control Center)
+
+```bash
+# Start strictly localhost-only Control Center on http://127.0.0.1:7788 (never 0.0.0.0)
+perla-dashboard
+perla-dashboard --open               # Start and launch in your default browser
+perla-dashboard --port 7799 --open   # Custom localhost port
+perla-dashboard --config /path/to/config.yaml
 ```
 
 ### `perla-bridge` (Standalone Telegram Phone Bridge)
@@ -216,13 +233,20 @@ perla-bridge
 perla-bridge --config /path/to/config.yaml
 ```
 
-### `perla-doctor` (Diagnostics, MCP Setup & Opt-In Autostart)
+### `perla-doctor` (Diagnostics, Voiceprint, Second Brain RAG, MCP Setup & Opt-In Autostart)
 
 ```bash
-# Full system, permissions, audio, STT/VAD/TTS, HUD, memory, MCP, bridge & log health report
+# Full 18-check readiness & latency report (permissions, audio, STT/VAD/TTS, KWS/Voiceprint, Smart Turn, RAG, HUD, memory, MCP, bridge & logs)
 perla-doctor
 perla-doctor --json
 perla-doctor --no-screen-check
+
+# Owner Voiceprint Lock: record 3 short local voice samples (~/.perla/voiceprint.npy) or remove voiceprint
+perla-doctor --enroll-voice
+perla-doctor --clear-voiceprint
+
+# Local Second-Brain Folder RAG: register folder in config.yaml and incrementally index it
+perla-doctor --index-folder ~/Documents/Notes
 
 # Opt-in starter MCP server templates (~/.perla/mcp_servers.json, preserves existing entries)
 perla-doctor --setup-mcp google mac
@@ -308,6 +332,51 @@ Supports text queries and `.ogg` Opus voice notes (decoded via `ffmpeg` -> STT -
 
 Say `"diagnostics chalao"`, `"audio check karo"`, or `"run diagnostics"` anytime to run `perla-doctor` checks safely in-process and hear a concise spoken health summary of your mic, VAD, STT, TTS, and HUD.
 
+### 9. Zero-Training Custom KWS (`sherpa-onnx`) & Owner Voiceprint Lock (V2-1)
+
+- **Plain-Text Custom Keywords (`~/.perla/keywords.txt`)**: With `wake.kws_engine: "auto"` (or `"sherpa"`), Perla uses `sherpa-onnx` streaming keyword spotting when installed alongside a transducer model directory (`wake.sherpa_kws_model_dir` or `~/.perla/models/sherpa-kws`), gracefully falling back to `openWakeWord` or Silero VAD + Whisper. Edit `~/.perla/keywords.txt` with one phrase per line and optional `| wake`, `| sleep`, or `| stop` action overrides (starter entries: `Hey Perla`, `Perla sleep`, `Stop Perla`) — zero model retraining needed.
+- **100% Local Owner Voiceprint Lock (`~/.perla/voiceprint.npy`)**: Stops TV, YouTube, or roommates from hijacking Perla. Uses `sherpa-onnx` **3D-Speaker CAM++ ONNX** (`wake.voiceprint_model_path`) when configured, with an automatic zero-extra-dependency offline pure-NumPy **DSP MFCC + pitch** speaker embedding fallback:
+  ```bash
+  perla-doctor --enroll-voice       # Records 3 short local voice samples -> ~/.perla/voiceprint.npy (0600)
+  perla-doctor --clear-voiceprint   # Removes stored local voiceprint
+  ```
+  Set `wake.voiceprint_enabled: true` in `config.yaml` (hot-reloaded, default threshold `0.72`) to enforce owner-only gating, or say `"voiceprint status"` anytime to check enrollment and active engine.
+
+### 10. Acoustic Semantic Smart Turn (V2-2)
+
+- **Natural Turn-Taking Without Mid-Thought Cutoffs (`stt.smart_turn_*`)**: Primary path runs a `pipecat-ai/smart-turn` **INT8 ONNX** model (`stt.smart_turn_model_path`) on trailing ≤8s audio (Whisper-compatible 80-bin log-mel or raw waveform) to predict turn completion probability.
+- **Zero-Dependency Hinglish & English Prosody Fallback**: Even with no ONNX model downloaded, `SmartTurnDetector` (`stt.smart_turn_enabled: true`, `stt.smart_turn_threshold: 0.55`) combines trailing 1.2s acoustic cues (energy falloff, pause ratio, voiced F0 pitch contour slope) with Hinglish/English linguistic completeness cues — cutting latency for crisp finished commands while patiently holding the floor when you pause mid-thought (`"aur..."`, `"matlab..."`, `"because..."`, or rising pitch).
+
+### 11. Local Pearl Visual Control Center Dashboard (V2-3)
+
+- **Zero-Dependency Localhost-Only Pearl UI (`http://127.0.0.1:7788`)**: Launch standalone via `perla-dashboard --open`, alongside voice via `perla-live --dashboard`, or by voice (`"dashboard kholo"` / `"open dashboard"`).
+- **Hardened Loopback Security**: Strictly binds to `127.0.0.1` (never `0.0.0.0`), validates `Host` and `Origin` headers on every request, requires a per-process `X-Perla-CSRF` header on all mutations, enforces path-traversal rejection on meeting reads, blocks secrets in memory edits, and keeps `~/.perla/secrets.env` (`0600`) **strictly write-only** (HTTP GET returns only `Configured` / `Not set` — raw secret values are never exposed).
+- **All-in-One Control Tabs (Dark / Light Pearl Theme)**:
+  - **Overview & Health** — Live SSE heartbeat, subsystem status, latency summary, and inline **Second Brain** offline search & one-click re-index.
+  - **Personal Memory** — View, search, and edit `USER.md` & `MEMORY.md` with secret refusal guard.
+  - **Reminders & Todos** — Full CRUD over persistent `~/.perla/tasks_state.json`.
+  - **MCP & Write-Locks** — One-click `google` / `mac` preset templates and server enable/disable toggles.
+  - **Meeting Transcripts** — Browse and read saved Markdown transcripts from `~/.perla/meetings/`.
+  - **Secrets Setup** — Write-only `0600` setup for Groq, Gemini, NVIDIA, Google Calendar `.ics`, and Telegram credentials.
+  - **Voiceprint & Routines** — Inspect or clear owner voiceprint and review voice routines.
+
+### 12. Local "Second Brain" Folder RAG (V2-4)
+
+- **Incremental Local Knowledge Search (`~/.perla/second_brain.db`)**: Index any local notes or project folder with one command:
+  ```bash
+  perla-doctor --index-folder ~/Documents/Notes
+  ```
+  Powered by pure-stdlib SQLite (`PRAGMA journal_mode=WAL`) combining **`FTS5` BM25** lexical search + bilingual Hinglish↔English sparse vectors via **Reciprocal Rank Fusion (RRF)**, returning concise grounded snippets with exact file paths and heading/slide/sheet citations.
+- **Multi-Format + Background Auto-Sync**: Indexes **PDF, PPTX, XLSX, CSV/TSV, Markdown, RST, TXT, JSON/YAML, and Code** (`.py`, `.js`, `.ts`, `.swift`, `.go`, `.rs`), automatically skipping unchanged files via `mtime_ns` + `size_bytes` + SHA content hash and pruning deleted files. Background watcher uses `watchfiles` if installed or falls back to lightweight mtime polling (`rag.poll_interval_seconds: 30.0`).
+- **Strict Symlink Root-Containment & Secret Exclusion**: Enforces folder root-containment on file symlinks (blocking escapes outside configured folders), skips heavy/junk directories (`.git`, `.venv`, `node_modules`, `__pycache__`), caps file/chunk/index size (`max_file_mb: 5`, `max_chunks_per_file: 40`, `max_files: 5000`), and strictly excludes `.env`, `secrets.env`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `.netrc`, and private key files.
+- **Voice, Dashboard & Brain Tool Integration**: Query hands-free via `"mere notes mein ..."`, `"search my notes for ..."`, or `"second brain index karo"`; search visually in the Dashboard; or let the Standalone Streaming Brain call its built-in `search_second_brain` tool automatically.
+
+### 13. Mute/Unmute Hardware Mic-Release Privacy & Wake Recovery
+
+- **True Hardware Mic Release on Mute**: Pressing **`⌥⇧M`** *(macOS)* / **`Ctrl+Shift+M`** *(Windows)*, saying `"Mute Perla"`, or clicking Mute in the menu bar stops `AudioCapture` cleanly — dropping capture CPU to **`0%`** and turning the macOS orange microphone indicator dot **OFF**.
+- **Instant Wake Recovery on Unmute & Push-to-Talk**: Unmuting (or triggering Push-to-Talk **`⌥Space`** / **`Ctrl+Shift+Space`** while muted) clears stale speaking/audio flags, resets streaming Silero VAD & KWS decoders, and starts a fresh `AudioCapture` stream so `"Hey Perla"` wakes immediately on the first utterance.
+- **5-Second Capture Stall Auto-Heal Watchdog**: If the OS audio stream or AEC helper ever stalls silently for >5 seconds in standby (e.g., after sleep/wake or Bluetooth route switching), Perla automatically restarts `AudioCapture` (rate-limited) with zero manual intervention.
+
 ---
 
 ## Voice Commands & Hotkeys Cheat Sheet
@@ -319,9 +388,9 @@ Say `"diagnostics chalao"`, `"audio check karo"`, or `"run diagnostics"` anytime
 | `"Hey Perla"` / `"Hey Perla, <request>"` | Wake Perla or speak a one-breath English/Hinglish command |
 | *(Speak while Perla is talking)* | **Barge-in** — interrupts playback in ~2 ms and keeps your opening words |
 | **`⌥Space`** *(macOS)* / **`Ctrl+Shift+Space`** *(Windows)* | **Push-to-Talk** — talk immediately without wake phrase |
-| **`⌥⇧M`** *(macOS)* / **`Ctrl+Shift+M`** *(Windows)* / `"Mute Perla"` | **Global Mute** — pauses mic & stops TTS immediately |
+| **`⌥⇧M`** *(macOS)* / **`Ctrl+Shift+M`** *(Windows)* / `"Mute Perla"` | **Global Mute** — releases hardware mic (`0%` CPU, macOS orange mic dot OFF) & stops TTS; unmute/PTT restarts capture + resets VAD/KWS |
 | **`⌥⇧S`** *(macOS)* | **Instant Stop** — stops TTS playback & cancels pending action |
-| `"Go to sleep"` / `"So jao"` / `"Bas karo"` / `"Bye Perla"` | Exit follow-up loop and return to quiet standby |
+| `"Go to sleep"` / `"So jao"` / `"Bas karo"` / `"Bye Perla"` | Exit follow-up loop and return to quiet standby *(customizable in `~/.perla/keywords.txt`)* |
 
 ### Memory, Modes & Personal Assistant
 
@@ -371,6 +440,15 @@ Say `"diagnostics chalao"`, `"audio check karo"`, or `"run diagnostics"` anytime
 | `"Action items add karo"` / `"Add meeting action items"` | Sync extracted meeting action items into persistent todos |
 | `"Diagnostics chalao"` / `"Audio check karo"` / `"Run diagnostics"` | Spoken in-process `perla-doctor` self-diagnostics |
 
+### Second Brain RAG, Control Center Dashboard & Voiceprint
+
+| Say (English or Hinglish) | Action |
+|---|---|
+| `"Mere notes mein ..."` / `"Search my notes for ..."` / `"Second brain search ..."` | Hybrid FTS5 + bilingual RRF search over indexed local folders with file citations |
+| `"Second brain index karo"` / `"Reindex my notes"` / `"Sync my notes"` | Run background incremental Second Brain re-index |
+| `"Dashboard kholo"` / `"Open dashboard"` / `"Open control center"` | Open the localhost-only Pearl Control Center (`http://127.0.0.1:7788`) |
+| `"Voiceprint status"` / `"Check voiceprint"` / `"Mera voiceprint"` | Report local Owner Voiceprint Lock enrollment, engine & threshold |
+
 ---
 
 ## Privacy, Security & Async Diagnostic Logs
@@ -378,6 +456,10 @@ Say `"diagnostics chalao"`, `"audio check karo"`, or `"run diagnostics"` anytime
 ### Built-In Privacy & Safety Guardrails
 
 - **Secrets Stay Out of `config.yaml`**: API keys (`GROQ_API_KEY`, `GEMINI_API_KEY`, `NVIDIA_API_KEY`, `OPENAI_API_KEY`), `GOOGLE_CALENDAR_ICS_URL`, `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_ALLOWED_CHAT_ID` are read strictly from environment variables or `~/.perla/secrets.env` (`chmod 600`).
+- **True Hardware Mic Release on Mute**: Muting stops `AudioCapture` completely (`0%` capture CPU, macOS orange mic indicator dot OFF) rather than merely discarding audio frames; unmuting or Push-to-Talk cleanly restarts capture and resets VAD/KWS.
+- **Localhost-Only Control Center**: `perla-dashboard` strictly binds to `127.0.0.1` (never `0.0.0.0`), validates `Host`/`Origin`, requires a per-process `X-Perla-CSRF` token on mutations, rejects meeting path traversal, refuses secrets in memory writes, and keeps `secrets.env` strictly write-only over HTTP.
+- **Second Brain Symlink Containment & Secret Exclusion**: Enforces symlink root-containment inside indexed folders and strictly skips `.env`, `secrets.env`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `.netrc`, and private keys.
+- **100% Local Owner Voiceprint**: Stored locally in `~/.perla/voiceprint.npy` (`0600`) with zero cloud audio uploads.
 - **Pre-Capture Guards**: Vision Privacy Guard blocks password managers, incognito/private windows, and banking/OTP/login screens *before* capturing pixels; Document Reader refuses `.env`/`secrets.env`/`.pem`/`.key` files; Webpage Reader blocks auth/banking/checkout/`localhost` domains; Personal Memory refuses passwords/OTPs/API keys/PINs.
 - **Action & Remote Locks**: Desktop `SafetyGate` requires confirmation for risky actions; MCP write-locks gate mutating tools; Telegram Bridge enforces a single-user `chat_id` whitelist + Remote `SafetyGate`; Meeting Copilot never auto-records without explicit consent.
 
@@ -418,26 +500,28 @@ perla-doctor
                                         ▼
         ┌────────────────────────────────────────────────────────────────┐
         │ AudioCapture (48kHz native, blocksize=0) / Hardware AEC (mac) │
-        │  -> 16kHz 1280-sample chunks -> RMS + Silero VAD / KWS (ONNX) │
+        │  -> Mute Mic Release + 5s Stall Watchdog -> 16kHz chunks      │
+        │  -> RMS + Silero VAD / sherpa-onnx KWS / Owner Voiceprint     │
         └───────────────────────────────┬────────────────────────────────┘
                                         │
                     ┌───────────────────┴───────────────────┐
                     ▼                                       ▼
        [While Speaking: Barge-In]               [Wake / Follow-Up Speech]
        Interrupts playback (~2ms)              macOS 26 SpeechAnalyzer (live)
-       & preserves pre-roll audio              + MLX Whisper / Faster-Whisper
+       & preserves pre-roll audio              + MLX / Faster-Whisper
+                                               + Acoustic Semantic Smart Turn
                     │                                       │
                     └───────────────────┬───────────────────┘
                                         ▼
         ┌────────────────────────────────────────────────────────────────┐
-        │  Instant Local Router (~1ms) · Memory · Routines · Alarms      │
-        │  Privacy Guards (Vision / Docs / Web / SafetyGate)             │
+        │  Instant Local Router (~1ms) · Memory · Second Brain RAG       │
+        │  Routines · Alarms · Privacy Guards (Vision/Docs/Web/Safety)   │
         └───────────────────┬───────────────────────┬────────────────────┘
                             ▼                       ▼
         ┌─────────────────────────────────┐  ┌──────────────────────────┐
         │   Standalone Streaming Brain    │  │  Live Interactive PTY    │
         │  Groq/Gemini/NVIDIA/Ollama SSE  │  │  `agy` / `claude` TUI    │
-        │  + Local Tools & MCP Write-Lock │  │  + Transcript Watcher    │
+        │  + Local/RAG/MCP Tools          │  │  + Transcript Watcher    │
         │  + ClauseSplitter + Backchannel │  └────────────┬─────────────┘
         └───────────────┬─────────────────┘               │
                         └────────────────┬────────────────┘
@@ -447,7 +531,8 @@ perla-doctor
         │  -> sounddevice / afplay + Floating Living Pearl Orb HUD       │
         └────────────────────────────────────────────────────────────────┘
 
-  Background Daemons: Hot Config Reload · Proactive Companion (Call/DND Gates)
+  Background Daemons: Hot Config Reload · Local Control Center (127.0.0.1:7788)
+                      Second Brain Folder Watcher · Proactive Companion (Call/DND Gates)
                       Consent-First Meeting Copilot · Zero-Port Telegram Bridge
                       Async Write-Only Logs + LogMaintainer Auto-Cleanup
 ```
@@ -457,7 +542,7 @@ perla-doctor
 ```text
 perla-live/
 ├── config.yaml                       # Live hot-reloaded configuration
-├── pyproject.toml                    # Package metadata & CLI scripts (perla, perla-live, perla-doctor, perla-bridge)
+├── pyproject.toml                    # Package metadata & 5 CLI scripts (perla, perla-live, perla-doctor, perla-bridge, perla-dashboard)
 ├── scripts/
 │   └── verify.sh                     # Fast regression guard (pytest + Swift UI smoke + ruff)
 ├── ui/
@@ -467,19 +552,22 @@ perla-live/
 │   └── PerlaMeetingAudio.swift / perla-meeting-audio  # Consent-first ScreenCaptureKit meeting audio helper
 ├── perla/
 │   ├── cli.py                        # CLI entrypoint wrapper forwarding to perla.live_pty.main
-│   ├── live_pty.py                   # Interactive PTY + Headless + Standalone Brain voice orchestrator
+│   ├── live_pty.py                   # Interactive PTY + Headless + Standalone Brain orchestrator + Mute/Stall recovery
 │   ├── config.py                     # Dataclass YAML + environment variable config loader
-│   ├── doctor.py                     # `perla-doctor` diagnostics, --setup-mcp & --install-autostart CLI
+│   ├── doctor.py                     # `perla-doctor` 18-check diagnostics, --enroll-voice, --index-folder, --setup-mcp, autostart
 │   ├── audio/
-│   │   ├── capture.py                # Native-rate capture + resampling + prefer_builtin_mic + WASAPI helpers
+│   │   ├── capture.py                # Native-rate capture + resampling + prefer_builtin_mic + stall detection + restart
 │   │   ├── barge_in.py               # Adaptive speaker & headphone voice barge-in detector
 │   │   ├── playback.py               # Interruptible playback (afplay / sounddevice zero-disk stream)
+│   │   ├── sherpa_kws.py             # Zero-training `sherpa-onnx` custom KWS (`~/.perla/keywords.txt` wake/sleep/stop)
 │   │   ├── vad.py                    # Local Silero ONNX VAD speech gate
-│   │   ├── wake_word.py              # Streaming openWakeWord ONNX detector + Silero/Whisper fallback
+│   │   ├── voiceprint.py             # Local Owner Voiceprint Lock (3D-Speaker CAM++ ONNX + DSP MFCC/pitch fallback)
+│   │   ├── wake_word.py              # Unified streaming KWS router (sherpa-onnx -> openWakeWord -> Silero/Whisper)
 │   │   └── cues.py                   # Audio chime cues (ding, send, error)
 │   ├── stt/
 │   │   ├── apple_speech.py           # macOS 26 SpeechAnalyzer streaming STT + smart hybrid routing
-│   │   ├── endpointing.py            # Partial-aware adaptive end-of-turn silence timeout
+│   │   ├── endpointing.py            # Partial-aware adaptive end-of-turn silence timeout + linguistic cues
+│   │   ├── smart_turn.py             # Acoustic semantic Smart Turn (`pipecat-ai/smart-turn` INT8 ONNX + prosody fallback)
 │   │   ├── whisper_mlx.py            # Apple Silicon MLX Whisper + dual-model cache + idle unload
 │   │   └── faster_whisper_engine.py  # Windows/Linux Faster-Whisper + Hinglish filter + idle unload
 │   ├── tts/
@@ -493,7 +581,7 @@ perla-live/
 │   │   ├── providers.py              # Groq/Gemini/NVIDIA/Ollama/OpenAI-compat registry + secrets.env loader
 │   │   ├── streaming_client.py       # Pure-stdlib OpenAI-compatible SSE client with barge-in cancel
 │   │   ├── clause_splitter.py        # Incremental token-to-clause splitter for minimum TTFA
-│   │   ├── tools.py                  # Safe local tool registry + MCP tool integration
+│   │   ├── tools.py                  # Safe local tool registry (`search_second_brain`, memory, tasks) + MCP integration
 │   │   ├── session.py                # Sliding-window sessions (~/.perla/sessions/) + USER.md/persona builder
 │   │   └── engine.py                 # StandaloneBrain with auto-failover cascade & tool-calling loop
 │   ├── vision/
@@ -504,6 +592,12 @@ perla-live/
 │   ├── memory/
 │   │   ├── store.py                  # Persistent Personal Memory (USER.md, MEMORY.md, daily logs, SQLite FTS5)
 │   │   └── semantic.py               # Hinglish-English bilingual concept/trigram vectors + RRF fusion
+│   ├── rag/
+│   │   ├── indexer.py                # Local Second-Brain Folder RAG (SQLite WAL + FTS5 + bilingual RRF + symlink guard)
+│   │   └── watcher.py                # Incremental folder watcher (`watchfiles` or zero-dep mtime polling)
+│   ├── web/
+│   │   ├── dashboard.py              # Localhost-only Control Center server (`127.0.0.1:7788`, CSRF/Origin, write-only secrets)
+│   │   └── ui_html.py                # Offline dark/light Pearl Control Center single-page HTML/CSS/JS UI
 │   ├── actions/
 │   │   ├── commands.py               # Instant ~1 ms OS controls, weather, file finder, media, window tiling
 │   │   ├── calendar_sync.py          # Zero-OAuth Google Calendar .ics parser & upcoming event sync
@@ -536,22 +630,26 @@ perla-live/
 │       ├── modes.py                  # Normal / Brief / Study / Focus voice modes + Auto App-Aware Persona
 │       ├── notes_timers.py           # Markdown notes, restart-safe alarms/timers & persistent todos
 │       ├── latency.py                # Per-turn JSONL latency profiler (~/.cache/perla/latency.jsonl)
-│       └── screen.py                 # Screen awareness trigger detection & silent capture
+│       ├── screen.py                 # Screen awareness trigger detection & silent capture
+│       └── subprocess_utils.py       # Cross-platform subprocess pipe cleanup, zombie reaping & Windows no-window helpers
 ├── assets/                           # Synthesized cue WAV sounds (ding, send, error)
-└── tests/                            # Pytest unit, contract, Windows parity, Swift UI & live E2E tests
+└── tests/                            # 320+ unit/UI/contract/Windows-parity/Swift-UI + 2 live E2E pytest suites
 ```
 
 ---
 
 ## Configuration (`config.yaml` & `~/.perla/secrets.env`)
 
-All runtime settings live in [`config.yaml`](config.yaml) and **hot-reload automatically** while `perla-live` is running (TTS voice/speed, wake phrase, VAD, barge-in, Whisper prompt).
+All runtime settings live in [`config.yaml`](config.yaml) and **hot-reload automatically** while `perla-live` is running (TTS voice/speed, wake phrase, voiceprint toggle/threshold, VAD, barge-in, Whisper prompt, and Dashboard RAG folders).
 
 ### User Data & State Files (`~/.perla/`)
 
 | Path | Purpose |
 |---|---|
-| `~/.perla/secrets.env` | Private API keys, `GOOGLE_CALENDAR_ICS_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_CHAT_ID` (`chmod 600`) |
+| `~/.perla/secrets.env` | Private API keys, `GOOGLE_CALENDAR_ICS_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_CHAT_ID` (`chmod 600`, write-only via Dashboard) |
+| `~/.perla/keywords.txt` | Plain-text zero-training `sherpa-onnx` KWS keywords (`wake` / `sleep` / `stop`) |
+| `~/.perla/voiceprint.npy` / `.json` | Local Owner Voiceprint Lock centroid & metadata (`chmod 600`, `perla-doctor --enroll-voice`) |
+| `~/.perla/second_brain.db` | Local Second-Brain Folder RAG SQLite WAL + FTS5 + bilingual RRF index (`perla-doctor --index-folder`) |
 | `~/.perla/memory/` | `USER.md`, `MEMORY.md`, `daily/YYYY-MM-DD.md`, and `memory.db` (FTS5 + bilingual semantic vectors) |
 | `~/.perla/tasks_state.json` | Restart-safe alarms/timers and persistent todos |
 | `~/.perla/notes.md` | Hands-free Markdown voice notes |
@@ -583,25 +681,25 @@ All runtime settings live in [`config.yaml`](config.yaml) and **hot-reload autom
 
 ## Testing & Verification
 
-Perla includes a comprehensive **Unit, Use-Case, Cross-Platform Parity & Compiled Swift UI Regression Suite** plus `ruff` linting:
+Perla includes a comprehensive **320+ unit/UI + 2 live E2E** regression suite (covering V2-1..V2-4, mute/unmute recovery, QA hardening, cross-platform Windows parity, CI/CD contracts & compiled Swift UI smoke tests), **`18/18` `perla-doctor`** readiness checks, and `ruff` linting:
 
 ```bash
-# Fast full regression guard (unit + config contracts + compiled Swift HUD smoke + ruff lint)
+# Fast full regression guard (320+ unit/UI tests + config contracts + compiled Swift HUD smoke + ruff lint)
 ./scripts/verify.sh
 
 # UI contracts & compiled Swift HUD binary smoke tests only
 ./scripts/verify.sh --ui
 
-# Full suite PLUS real spoken-audio MLX Whisper wake E2E
+# Full suite PLUS real spoken-audio MLX Whisper wake E2E (+2 live tests)
 ./scripts/verify.sh --live
 # or directly with pytest:
 .venv/bin/pytest -m live
 
-# Run all unit tests verbosely / lint manually
+# Run all unit/UI tests verbosely / lint manually
 .venv/bin/pytest -v
 .venv/bin/ruff check --ignore E501 perla tests
 
-# Check OS permissions, audio devices, models, subsystems & latency summary
+# Check all 18/18 OS permissions, audio, KWS/Voiceprint, Smart Turn, RAG, subsystems & latency summary
 perla-doctor
 ```
 
