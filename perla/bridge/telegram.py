@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -44,17 +45,75 @@ from perla.actions.commands import fetch_weather, search_local_files
 from perla.brain import BrainTurnResult, StandaloneBrain
 from perla.brain.providers import DEFAULT_SECRETS_PATH, resolve_api_key
 from perla.brain.tools import BrainToolRegistry
-from perla.config import PerlaConfig, load_config
+from perla.config import BrainConfig, PerlaConfig, load_config
 from perla.memory import PersonalMemoryManager
+from perla.proactive.automations import PersonalAutomationManager
 from perla.utils.logging_manager import init_logging, log_event, redact_secrets, shutdown_logging
 from perla.utils.notes_timers import NotesAndTimersManager
 from perla.utils.subprocess_utils import win_no_window_kwargs
+from perla.vision.documents import (
+    build_document_prompt,
+    is_sensitive_document_path,
+    read_local_document,
+)
+from perla.vision.vision_client import NO_VISION_PROVIDER_MESSAGE, VisionClient
 
 logger = logging.getLogger(__name__)
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
 DEFAULT_TELEGRAM_CHAT_PATH = Path.home() / ".perla" / "telegram_chat.jsonl"
 MAX_TELEGRAM_CHAT_LINES = 500
+MAX_INCOMING_PHOTO_BYTES = 10 * 1024 * 1024
+MAX_INCOMING_DOC_BYTES = 15 * 1024 * 1024
+MAX_OUTBOUND_FILE_BYTES = 45 * 1024 * 1024
+DEFAULT_PHOTO_PROMPT = (
+    "Describe this image clearly and extract any key text, numbers, totals, or action items."
+)
+DEFAULT_DOCUMENT_PROMPT = (
+    "Summarize this document concisely with key points and action items."
+)
+_OUTBOUND_BLOCKED_EXTENSIONS: frozenset[str] = frozenset(
+    {".pem", ".key", ".p12", ".pfx", ".kdbx", ".db", ".sqlite", ".sqlite3", ".npy"}
+)
+_OUTBOUND_BLOCKED_DIR_NAMES: frozenset[str] = frozenset(
+    {".ssh", ".aws", ".gnupg", ".kube", ".perla"}
+)
+_OUTBOUND_BLOCKED_FILENAMES: frozenset[str] = frozenset({".env", "secrets.env"})
+_IMAGE_DOC_MIME_TYPES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+_COMMON_FILE_EXT_WORDS: frozenset[str] = frozenset(
+    {
+        "pdf",
+        "docx",
+        "doc",
+        "xlsx",
+        "xls",
+        "pptx",
+        "ppt",
+        "csv",
+        "tsv",
+        "txt",
+        "md",
+        "json",
+        "yaml",
+        "yml",
+        "py",
+        "js",
+        "ts",
+        "html",
+        "png",
+        "jpg",
+        "jpeg",
+        "webp",
+        "zip",
+        "log",
+        "xml",
+    }
+)
 _TELEGRAM_CHAT_LOCK = threading.Lock()
 
 # Safe remote Brain tool allowlist for Telegram (blocks local screen/clipboard/document/MCP exfil)
@@ -111,6 +170,40 @@ _WEATHER_QUERY_RE = re.compile(
 
 _FILE_FIND_RE = re.compile(
     r"^(?:find\s+file|search\s+file|file\s+dhundo)\s+(.+)$",
+    re.IGNORECASE,
+)
+
+_OUTBOUND_SEND_PREFIX_RE = re.compile(
+    r"^(?:please\s+|perla\s+)?"
+    r"(?:send(?:\s+me)?|bhej(?:\s+do|\s+dena)?)\s+"
+    r"(?:(?:my|the|mera|meri|mere)\s+)?"
+    r"(?:(?:file|document|doc)\s+)?(?P<q>.+)$",
+    re.IGNORECASE,
+)
+_OUTBOUND_SEND_SUFFIX_RE = re.compile(
+    r"^(?:please\s+|perla\s+)?"
+    r"(?:(?:laptop\s+se|from\s+laptop)\s+)?"
+    r"(?:(?:my|the|mera|meri|mere)\s+)?"
+    r"(?P<q>.+?)\s+"
+    r"(?:(?:file|document|doc)\s+)?"
+    r"(?:(?:telegram\s+(?:par|pe|mein|me)|on\s+telegram|via\s+telegram)\s+)?"
+    r"(?:bhej\s+do|bhej\s+dena|bhejo|send\s+karo|send\s+kar\s+do)$",
+    re.IGNORECASE,
+)
+_OUTBOUND_DOC_BHEJ_RE = re.compile(
+    r"^(?:please\s+|perla\s+)?(?:document|doc|file)\s+(?:bhej\s+do|bhej\s+dena|send\s+karo)\s+(?P<q>.+)$",
+    re.IGNORECASE,
+)
+_NON_FILE_SEND_TOPICS_RE = re.compile(
+    r"^(?:weather|mausam|todos?|pending\s+todos?|tasks?|pending\s+tasks?|calendar|meetings?|briefing|morning\s+briefing|automations?)$",
+    re.IGNORECASE,
+)
+_PHOTO_SAVE_MEMORY_RE = re.compile(
+    r"\b(?:yaad\s+rakhna|yaad\s+rakh\s+lena|remember\s+this|save\s+(?:this\s+)?(?:to\s+)?(?:memory|note)|note\s+save)\b",
+    re.IGNORECASE,
+)
+_PHOTO_SAVE_TODO_RE = re.compile(
+    r"\b(?:todo\s+add|add\s+(?:this\s+)?(?:to\s+)?todo|todo\s+mein\s+add|task\s+add)\b",
     re.IGNORECASE,
 )
 
@@ -382,6 +475,162 @@ def check_remote_safety(text: str) -> tuple[bool, str]:
     return (True, "")
 
 
+def _path_has_blocked_outbound_component(p: Path) -> Optional[str]:
+    """Check sensitive filenames, extensions, and blocked directories on a single path."""
+    name_low = p.name.lower()
+    if (
+        name_low in _OUTBOUND_BLOCKED_FILENAMES
+        or name_low.startswith(".env.")
+        or name_low.startswith("secrets.")
+    ):
+        return f"Blocked sensitive file '{p.name}'."
+    if p.suffix.lower() in _OUTBOUND_BLOCKED_EXTENSIONS:
+        return f"Blocked sensitive/binary file type '{p.suffix}'."
+    parts_low = [part.lower() for part in p.parts]
+    for blocked_dir in _OUTBOUND_BLOCKED_DIR_NAMES:
+        if blocked_dir in parts_low:
+            return f"Blocked sensitive directory '{blocked_dir}'."
+    if is_sensitive_document_path(p):
+        return f"Blocked sensitive path '{p.name}'."
+    return None
+
+
+def is_allowed_outbound_file(
+    path: Path,
+    allowed_dirs: list[Path],
+    max_bytes: int = MAX_OUTBOUND_FILE_BYTES,
+) -> tuple[bool, str]:
+    """Fail-closed gate for laptop-to-phone file delivery (`sendDocument`).
+
+    Allows ONLY existing regular files whose resolved real path resides inside `allowed_dirs`,
+    respects the <= 45 MB cap, never follows symlinks escaping the allowlist, and hard-blocks
+    `~/.perla`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `.env`, `secrets.env`, private keys,
+    databases (`.db`/`.sqlite`/`.sqlite3`), and `.npy` voiceprints.
+    """
+    eff_max_bytes = min(max(1, int(max_bytes)), MAX_OUTBOUND_FILE_BYTES)
+    raw = Path(path).expanduser()
+
+    # Reject sensitive raw paths before even resolving
+    raw_block = _path_has_blocked_outbound_component(raw)
+    if raw_block is not None:
+        return (False, raw_block)
+
+    try:
+        resolved = raw.resolve(strict=True)
+    except (FileNotFoundError, OSError):
+        return (False, f"File not found: '{raw.name}'.")
+
+    # Reject non-regular files (directories, FIFOs, sockets, devices)
+    try:
+        st = resolved.stat()
+    except OSError:
+        return (False, f"Could not inspect file '{resolved.name}'.")
+    if not stat.S_ISREG(st.st_mode):
+        return (False, "Only regular files can be sent (directories, FIFOs, and special files are blocked).")
+    if st.st_size > eff_max_bytes:
+        limit_mb = max(1, eff_max_bytes // (1024 * 1024))
+        size_mb = round(st.st_size / (1024 * 1024), 1)
+        return (False, f"File '{resolved.name}' ({size_mb} MB) exceeds the {limit_mb} MB Telegram safety limit.")
+
+    # Hard-block sensitive directories/files/extensions on the resolved real path
+    res_block = _path_has_blocked_outbound_component(resolved)
+    if res_block is not None:
+        return (False, res_block)
+
+    try:
+        home_resolved = Path.home().resolve(strict=False)
+        for blocked_rel in (".perla", ".ssh", ".aws", ".gnupg", ".kube"):
+            blocked_root = home_resolved / blocked_rel
+            try:
+                resolved.relative_to(blocked_root)
+                return (False, f"Blocked sensitive directory '~/{blocked_rel}'.")
+            except ValueError:
+                pass
+    except Exception:
+        pass
+
+    # Fail-closed allowlist containment check (blocks symlink escapes!)
+    resolved_allowed: list[Path] = []
+    for d in allowed_dirs or []:
+        try:
+            ad = Path(d).expanduser().resolve(strict=False)
+            resolved_allowed.append(ad)
+        except OSError:
+            continue
+    if not resolved_allowed:
+        return (False, "No outbound allowed directories are configured.")
+
+    in_allowlist = False
+    for ad in resolved_allowed:
+        try:
+            rel = resolved.relative_to(ad)
+            if rel.parts:
+                in_allowlist = True
+                break
+        except ValueError:
+            continue
+
+    if not in_allowlist:
+        return (
+            False,
+            f"Access denied: '{raw.name}' resolves outside the allowed folders "
+            "(~/Documents, ~/Desktop, ~/Downloads, and configured rag.folders).",
+        )
+
+    return (True, "")
+
+
+def parse_outbound_file_request(text: str) -> Optional[str]:
+    """Parse natural English & Hinglish laptop-to-phone file delivery requests."""
+    clean = (text or "").strip().strip(" .,!?")
+    if not clean:
+        return None
+
+    candidate: Optional[str] = None
+    for pat in (_OUTBOUND_DOC_BHEJ_RE, _OUTBOUND_SEND_SUFFIX_RE, _OUTBOUND_SEND_PREFIX_RE):
+        m = pat.match(clean)
+        if m:
+            candidate = (m.group("q") or "").strip()
+            break
+
+    if not candidate:
+        return None
+
+    # Clean trailing/leading delivery phrasing
+    q = re.sub(
+        r"\b(?:telegram\s+(?:par|pe|mein|me)|on\s+telegram|via\s+telegram|to\s+telegram|"
+        r"laptop\s+se|from\s+laptop|please|mujhe)\b",
+        " ",
+        candidate,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(r"^(?:my|the|mera|meri|mere)\s+", "", q.strip(), flags=re.IGNORECASE)
+    q = re.sub(r"^(?:file|document|doc)\s+", "", q.strip(), flags=re.IGNORECASE)
+    q = re.sub(r"\s+(?:file|document|doc)$", "", q.strip(), flags=re.IGNORECASE)
+    q = re.sub(r"\s+", " ", q).lstrip(" ,!?\"'").rstrip(" .,!?\"'")
+    if not q:
+        return None
+    if _NON_FILE_SEND_TOPICS_RE.match(q):
+        return None
+    # Guard against long conversational "send an email to..." / "send a message..." prompts
+    if re.match(r"^(?:an?\s+)?(?:email|mail|message|msg|sms|whatsapp|reply|note)\b", q, re.IGNORECASE):
+        return None
+    return q
+
+
+def _sanitize_doc_filename(raw_name: str, fallback: str = "document.txt") -> tuple[str, str]:
+    """Return `(safe_display_name, safe_extension)` with path components stripped."""
+    base = Path((raw_name or "").replace("\\", "/")).name.strip()
+    if not base or base in (".", ".."):
+        base = fallback
+    ext = Path(base).suffix.lower()
+    safe_ext = re.sub(r"[^a-z0-9.]", "", ext)
+    if not safe_ext or safe_ext == "." or len(safe_ext) > 12:
+        safe_ext = ".txt"
+    safe_name = re.sub(r"[^\w.\- ]+", "_", base)[:120].strip() or fallback
+    return (safe_name, safe_ext)
+
+
 def decode_ogg_to_pcm16k(ogg_path: Path, *, timeout: float = 20.0) -> Optional[np.ndarray]:
     """Decode a Telegram `.ogg` (Opus) voice note to 16 kHz mono float32 PCM via ffmpeg."""
     ffmpeg_bin = shutil.which("ffmpeg")
@@ -611,7 +860,15 @@ class TelegramHTTPClient:
         res = self.call_json("getFile", {"file_id": str(file_id)}, timeout=15.0)
         return res if isinstance(res, dict) else {}
 
-    def download_file(self, remote_file_path: str, dest_path: Path, *, timeout: float = 20.0) -> Path:
+    def download_file(
+        self,
+        remote_file_path: str,
+        dest_path: Path,
+        *,
+        timeout: float = 20.0,
+        max_bytes: int = MAX_INCOMING_DOC_BYTES,
+    ) -> Path:
+        cap = max(1, int(max_bytes))
         req = urllib.request.Request(
             self._file_url(remote_file_path),
             headers={"User-Agent": "Perla-Bridge/1.0"},
@@ -619,11 +876,52 @@ class TelegramHTTPClient:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = resp.read(10 * 1024 * 1024)  # 10 MB safety cap
+                data = resp.read(cap + 1)
+            if len(data) > cap:
+                raise TelegramAPIError(
+                    f"Telegram file exceeds {max(1, cap // (1024 * 1024))} MB safety limit."
+                )
             dest_path.write_bytes(data)
             return dest_path
+        except TelegramAPIError:
+            raise
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise TelegramAPIError(redact_secrets(f"Telegram file download failed: {exc}")) from exc
+
+    def send_document(
+        self,
+        chat_id: str | int,
+        file_path: Path,
+        caption: str = "",
+    ) -> dict[str, Any]:
+        fields: dict[str, str] = {"chat_id": str(chat_id)}
+        if caption:
+            fields["caption"] = caption[:1000]
+        body, ctype = _build_multipart_form(
+            fields,
+            "document",
+            Path(file_path),
+            content_type="application/octet-stream",
+        )
+        req = urllib.request.Request(
+            self._api_url("sendDocument"),
+            data=body,
+            headers={"Content-Type": ctype, "User-Agent": "Perla-Bridge/1.0"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60.0) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            if not isinstance(data, dict) or not data.get("ok"):
+                desc = redact_secrets(str(data.get("description", "unknown error")) if isinstance(data, dict) else raw)
+                raise TelegramAPIError(f"Telegram sendDocument error: {desc}")
+            result = data.get("result")
+            return result if isinstance(result, dict) else {}
+        except TelegramAPIError:
+            raise
+        except Exception as exc:
+            raise TelegramAPIError(redact_secrets(f"Telegram sendDocument failed: {exc}")) from exc
 
     def send_voice(self, chat_id: str | int, ogg_path: Path, *, caption: str = "") -> dict[str, Any]:
         fields: dict[str, str] = {"chat_id": str(chat_id)}
@@ -740,7 +1038,7 @@ def _isolate_remote_brain(brain: Optional[Any]) -> Optional[Any]:
 
 
 class TelegramBridge:
-    """Single-user zero-port Telegram phone bridge routing text & voice notes to Perla."""
+    """Single-user zero-port Telegram phone bridge routing text, voice, photos, docs & files to Perla."""
 
     def __init__(
         self,
@@ -752,6 +1050,12 @@ class TelegramBridge:
         memory: Optional[PersonalMemoryManager] = None,
         notes_timers: Optional[NotesAndTimersManager] = None,
         brain: Optional[StandaloneBrain] = None,
+        brain_config: Optional[BrainConfig] = None,
+        vision: Optional[VisionClient] = None,
+        automations: Optional[PersonalAutomationManager] = None,
+        rag_index: Optional[Any] = None,
+        allowed_send_dirs: Optional[list[str | Path]] = None,
+        max_outbound_file_mb: int = 45,
         agy_responder: Optional[Callable[..., tuple[bool, str]]] = None,
         route_to_agy: bool = True,
         agy_timeout_seconds: float = 90.0,
@@ -779,6 +1083,22 @@ class TelegramBridge:
         self.notes_timers = notes_timers or NotesAndTimersManager()
         self._owns_brain: bool = bool(_owns_brain)
         self.brain = _isolate_remote_brain(brain)
+        self._brain_config = brain_config or (
+            getattr(brain, "config", None) if brain is not None else None
+        ) or BrainConfig()
+        self.vision = vision
+        self.automations = automations or PersonalAutomationManager()
+        self.rag_index = rag_index
+        raw_allowed = (
+            allowed_send_dirs
+            if allowed_send_dirs is not None
+            else [Path("~/Documents"), Path("~/Desktop"), Path("~/Downloads")]
+        )
+        self.allowed_send_dirs: list[Path] = [Path(d).expanduser() for d in raw_allowed if str(d).strip()]
+        self.max_outbound_file_bytes: int = min(
+            max(1, int(max_outbound_file_mb)),
+            45,
+        ) * 1024 * 1024
         self.agy_responder = agy_responder
         self.route_to_agy = bool(route_to_agy)
         self.agy_timeout_seconds = max(1.0, float(agy_timeout_seconds))
@@ -827,7 +1147,257 @@ class TelegramBridge:
             return (bool(res.strip()), res)
         return (False, "invalid agy responder result")
 
-    def _process_text_routed(self, text: str) -> tuple[str, str]:
+    def _get_vision_client(self) -> VisionClient:
+        if self.vision is None:
+            self.vision = VisionClient(config=self._brain_config)
+        return self.vision
+
+    def send_proactive_message(self, text: str) -> bool:
+        """Push a proactive/automation message to the whitelisted user and record in chat history."""
+        clean = redact_secrets((text or "").strip())[:4000]
+        if not clean or not self.is_configured or self.api is None:
+            return False
+        try:
+            self.api.send_message(self.allowed_chat_id, clean)
+            append_telegram_chat_message(
+                self.chat_log_path,
+                direction="out",
+                text=clean,
+                is_voice=False,
+                route="automation",
+            )
+            log_event("telegram_proactive_sent", chars=len(clean))
+            return True
+        except Exception as exc:
+            log_event(
+                "telegram_proactive_error",
+                level="WARNING",
+                error=redact_secrets(str(exc)),
+            )
+            return False
+
+    def _answer_prompt_with_llm(self, prompt: str) -> tuple[Optional[str], str]:
+        """Answer a prompt via active agy first, then automatic fallback to isolated StandaloneBrain."""
+        if self.route_to_agy and self.agy_responder is not None:
+            try:
+                ok, agy_reply = self._invoke_agy_responder(prompt)
+            except Exception as exc:
+                ok, agy_reply = (False, redact_secrets(str(exc)))
+            clean_agy = (agy_reply or "").strip()
+            if ok and clean_agy and not is_agy_failure_response(clean_agy):
+                return (clean_agy, "agy")
+            log_event(
+                "telegram_agy_fallback",
+                level="INFO",
+                reason=redact_secrets(clean_agy[:180] if clean_agy else "agy_unavailable"),
+            )
+
+        if self.brain is not None:
+            res = self.brain.respond(prompt, auto_persona=False)
+            if res.text:
+                return (res.text, "brain")
+            if res.error:
+                return (f"AI response error: {redact_secrets(res.error)}", "brain")
+
+        return (None, "local")
+
+    def _discover_outbound_candidates(self, query: str) -> list[Path]:
+        """Discover candidate local files from explicit paths, SecondBrainIndex, search_local_files, and bounded walk."""
+        clean_q = (query or "").strip()
+        if not clean_q:
+            return []
+
+        candidates: list[Path] = []
+        q_low = clean_q.lower()
+        q_tokens = [tok for tok in re.split(r"[\s._\-/\\]+", q_low) if tok]
+        # Build dot-joined variant like "resume pdf" -> "resume.pdf"
+        alt_dot_name = ""
+        if len(q_tokens) >= 2 and q_tokens[-1] in _COMMON_FILE_EXT_WORDS:
+            alt_dot_name = ".".join(["_".join(q_tokens[:-1]), q_tokens[-1]])
+            alt_dot_plain = f"{' '.join(q_tokens[:-1])}.{q_tokens[-1]}"
+        else:
+            alt_dot_plain = ""
+
+        # 1. Explicit path or sensitive filename directly mentioned (so fail-closed gate can explicitly refuse!)
+        if any(sep in clean_q for sep in ("/", "\\")) or clean_q.startswith(("~", ".")):
+            candidates.append(Path(clean_q).expanduser())
+
+        # 2. SecondBrainIndex hits (if configured)
+        if self.rag_index is not None and hasattr(self.rag_index, "search"):
+            try:
+                for hit in self.rag_index.search(clean_q, top_k=5):
+                    fp = getattr(hit, "file_path", "")
+                    if fp:
+                        candidates.append(Path(fp))
+            except Exception as exc:
+                logger.debug("RAG search during outbound file lookup failed: %s", exc)
+
+        # 3. search_local_files restricted to allowed_send_dirs
+        existing_roots = [d for d in self.allowed_send_dirs if d.is_dir()]
+        if existing_roots:
+            search_terms = [clean_q]
+            if len(q_tokens) >= 2 and q_tokens[-1] in _COMMON_FILE_EXT_WORDS:
+                search_terms.append(q_tokens[0])
+            for term in search_terms:
+                try:
+                    candidates.extend(search_local_files(term, roots=existing_roots, limit=8))
+                except Exception:
+                    pass
+
+            # 4. Bounded walk fallback (max_depth=4) so unindexed/fresh/test folders work reliably on macOS too
+            skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv"}
+            for root in existing_roots:
+                # Check direct sensitive match if explicitly named (e.g., ".env" or "secrets.env")
+                direct = root / clean_q
+                if direct.exists() or direct.is_symlink():
+                    candidates.append(direct)
+
+                root_depth = len(root.parts)
+                for dirpath, dirnames, filenames in os.walk(root):
+                    cur = Path(dirpath)
+                    depth = len(cur.parts) - root_depth
+                    dirnames[:] = [
+                        d for d in dirnames
+                        if d not in skip_dirs and not d.startswith(".") and depth < 4
+                    ]
+                    for fname in filenames:
+                        fl = fname.lower()
+                        if fname.startswith(".") and fl != q_low:
+                            continue
+                        matched = (
+                            fl == q_low
+                            or (alt_dot_name and fl == alt_dot_name)
+                            or (alt_dot_plain and fl == alt_dot_plain)
+                            or (q_low in fl)
+                            or (q_tokens and all(t in fl for t in q_tokens))
+                        )
+                        if matched:
+                            candidates.append(cur / fname)
+                            if len(candidates) >= 40:
+                                break
+                    if len(candidates) >= 40:
+                        break
+
+        # Deduplicate preserving order
+        seen: set[str] = set()
+        unique: list[Path] = []
+        for p in candidates:
+            key = str(p)
+            if key not in seen:
+                seen.add(key)
+                unique.append(p)
+        return unique
+
+    def _rank_outbound_match(self, path: Path, query: str) -> tuple[int, int, int]:
+        q_low = (query or "").strip().lower()
+        tokens = [tok for tok in re.split(r"[\s._\-/\\]+", q_low) if tok]
+        alt_dot = f"{' '.join(tokens[:-1])}.{tokens[-1]}" if (len(tokens) >= 2 and tokens[-1] in _COMMON_FILE_EXT_WORDS) else ""
+        alt_dot_u = f"{'_'.join(tokens[:-1])}.{tokens[-1]}" if (len(tokens) >= 2 and tokens[-1] in _COMMON_FILE_EXT_WORDS) else ""
+        name_low = path.name.lower()
+        stem_low = path.stem.lower()
+        if name_low == q_low or (alt_dot and name_low == alt_dot) or (alt_dot_u and name_low == alt_dot_u):
+            tier = 0
+        elif stem_low == q_low or (len(tokens) >= 2 and stem_low == tokens[0] and path.suffix.lower() == f".{tokens[-1]}"):
+            tier = 1
+        elif tokens and all(t in name_low for t in tokens):
+            tier = 2
+        elif q_low in name_low:
+            tier = 3
+        else:
+            tier = 4
+        return (tier, len(path.parts), len(path.name))
+
+    def _handle_outbound_file_request(
+        self,
+        query: str,
+        *,
+        chat_id: Optional[str | int] = None,
+    ) -> tuple[str, str]:
+        """Search and fail-closed deliver a safe local file to the user's Telegram via `sendDocument`."""
+        candidates = self._discover_outbound_candidates(query)
+        allowed_matches: list[Path] = []
+        blocked_matches: list[tuple[Path, str]] = []
+        seen_resolved: set[str] = set()
+
+        for cand in candidates:
+            ok, reason = is_allowed_outbound_file(
+                cand,
+                self.allowed_send_dirs,
+                max_bytes=self.max_outbound_file_bytes,
+            )
+            if ok:
+                res_key = str(cand.resolve(strict=False))
+                if res_key not in seen_resolved:
+                    seen_resolved.add(res_key)
+                    allowed_matches.append(cand.resolve(strict=False))
+            else:
+                if cand.exists() or cand.is_symlink() or _path_has_blocked_outbound_component(cand) is not None:
+                    blocked_matches.append((cand, reason))
+
+        if not allowed_matches:
+            if blocked_matches:
+                _bad_path, reason = blocked_matches[0]
+                log_event(
+                    "telegram_document_blocked",
+                    level="WARNING",
+                    filename=redact_secrets(_bad_path.name),
+                    reason=redact_secrets(reason),
+                )
+                return (f"Security policy blocked sending '{_bad_path.name}': {reason}", "local")
+            return (f"Allowed folders mein '{query}' naam ki koi safe file nahi mili.", "local")
+
+        allowed_matches.sort(key=lambda p: self._rank_outbound_match(p, query))
+
+        # Check ambiguity: if multiple matches share the same top rank tier (and it's not a single exact hit)
+        if len(allowed_matches) > 1:
+            r0 = self._rank_outbound_match(allowed_matches[0], query)[0]
+            r1 = self._rank_outbound_match(allowed_matches[1], query)[0]
+            if r0 == r1:
+                top_three = allowed_matches[:3]
+                choices = "\n".join(f"{idx}. {p.name}" for idx, p in enumerate(top_three, start=1))
+                return (
+                    f"Multiple matching files mile. Exact filename reply karo (e.g. 'send file {top_three[0].name}'):\n{choices}",
+                    "local",
+                )
+
+        matched_path = allowed_matches[0]
+        # Final fail-closed re-check right before send
+        ok, reason = is_allowed_outbound_file(
+            matched_path,
+            self.allowed_send_dirs,
+            max_bytes=self.max_outbound_file_bytes,
+        )
+        if not ok:
+            log_event("telegram_document_blocked", level="WARNING", filename=matched_path.name, reason=reason)
+            return (f"Security policy blocked sending '{matched_path.name}': {reason}", "local")
+
+        target_chat = chat_id if chat_id is not None else self.allowed_chat_id
+        if self.api is None or not str(target_chat or "").strip():
+            return (f"File ready hai ({matched_path.name}), par Telegram API client configured nahi hai.", "local")
+
+        try:
+            self.api.send_document(
+                target_chat,
+                matched_path,
+                caption=f"Sent from laptop: {matched_path.name}",
+            )
+            log_event(
+                "telegram_document_sent",
+                filename=matched_path.name,
+                size_bytes=matched_path.stat().st_size,
+            )
+            return (f"File bhej di hai: {matched_path.name}", "file")
+        except Exception as exc:
+            err = redact_secrets(str(exc))
+            log_event("telegram_send_document_error", level="WARNING", error=err)
+            return (f"File bhejne mein error aaya ({matched_path.name}): {err}", "local")
+
+    def _process_text_routed(
+        self,
+        text: str,
+        *,
+        chat_id: Optional[str | int] = None,
+    ) -> tuple[str, str]:
         """Process an authorized remote message through SafetyGate -> reflexes -> agy -> Brain."""
         clean = (text or "").strip()
         if not clean:
@@ -837,8 +1407,9 @@ class TelegramBridge:
         if clean.lower() in ("/start", "/help"):
             return (
                 "Namaste! Main Perla hoon (private single-user Telegram bridge). "
-                "Mujhse text ya voice note bhej kar todos, reminders, weather, Google Calendar, "
-                "personal memory, file search, ya AI questions puch sakte ho.",
+                "Mujhse text, voice note, photo, ya document (PDF/XLSX/CSV/PPTX) bhejo; "
+                "laptop se safe file mangwao ('send file resume.pdf'), ya recurring automations set karo "
+                "('har roz subah 9 baje weather aur todos telegram par bhej dena').",
                 "local",
             )
 
@@ -848,7 +1419,17 @@ class TelegramBridge:
             log_event("telegram_remote_safety_blocked", reason=block_reason)
             return (block_reason, "local")
 
-        # 3. Instant local reflexes (Memory, Todos/Notes/Timers, Google Calendar, File Search, Weather)
+        # 3. Personal Recurring Automations (checked before notes_timers & outbound file send)
+        auto_res = self.automations.handle(clean, source="telegram")
+        if auto_res.matched:
+            return (auto_res.message, "automation")
+
+        # 4. Fail-Closed Laptop-to-Phone File Delivery (`sendDocument`)
+        outbound_query = parse_outbound_file_request(clean)
+        if outbound_query is not None:
+            return self._handle_outbound_file_request(outbound_query, chat_id=chat_id)
+
+        # 5. Instant local reflexes (Memory, Todos/Notes/Timers, Google Calendar, File Search, Weather)
         mem_res = self.memory.handle(clean)
         if mem_res.matched:
             return (mem_res.message, "local")
@@ -879,30 +1460,12 @@ class TelegramBridge:
             ok, summary = fetch_weather(city)
             return (summary if ok else f"Weather lookup failed: {summary}", "local")
 
-        # 4. Active agy session (while available/subscribed)
-        if self.route_to_agy and self.agy_responder is not None:
-            try:
-                ok, agy_reply = self._invoke_agy_responder(clean)
-            except Exception as exc:
-                ok, agy_reply = (False, redact_secrets(str(exc)))
-            clean_agy = (agy_reply or "").strip()
-            if ok and clean_agy and not is_agy_failure_response(clean_agy):
-                return (clean_agy, "agy")
-            log_event(
-                "telegram_agy_fallback",
-                level="INFO",
-                reason=redact_secrets(clean_agy[:180] if clean_agy else "agy_unavailable"),
-            )
+        # 6. Active agy session -> Automatic Free Fallback (Isolated StandaloneBrain)
+        llm_reply, llm_route = self._answer_prompt_with_llm(clean)
+        if llm_reply is not None:
+            return (llm_reply, llm_route)
 
-        # 5. Automatic Free Fallback — Isolated StandaloneBrain (auto: Groq -> Gemini -> NVIDIA -> Ollama)
-        if self.brain is not None:
-            res = self.brain.respond(clean, auto_persona=False)
-            if res.text:
-                return (res.text, "brain")
-            if res.error:
-                return (f"AI response error: {redact_secrets(res.error)}", "brain")
-
-        # 6. Friendly hint if neither agy nor any free Brain provider is configured
+        # 7. Friendly hint if neither agy nor any free Brain provider is configured
         return (
             "Perla Brain abhi configured nahi hai. ~/.perla/secrets.env mein Groq/Gemini/NVIDIA key set karo, "
             "active agy session chalao, ya local commands use karo.",
@@ -976,11 +1539,17 @@ class TelegramBridge:
 
         if isinstance(msg.get("text"), str) and msg["text"].strip():
             incoming_text = msg["text"].strip()
-            reply_text, route = self._process_text_routed(incoming_text)
+            reply_text, route = self._process_text_routed(incoming_text, chat_id=chat_id)
         elif isinstance(msg.get("voice"), dict) and msg["voice"].get("file_id"):
             is_voice = True
             file_id = str(msg["voice"]["file_id"])
-            incoming_text, reply_text, route = self._handle_voice_note_routed(file_id)
+            incoming_text, reply_text, route = self._handle_voice_note_routed(file_id, chat_id=chat_id)
+        elif isinstance(msg.get("photo"), list) and msg["photo"]:
+            caption = str(msg.get("caption") or "").strip()
+            incoming_text, reply_text, route = self._handle_photo_routed(msg["photo"], caption=caption)
+        elif isinstance(msg.get("document"), dict) and msg["document"].get("file_id"):
+            caption = str(msg.get("caption") or "").strip()
+            incoming_text, reply_text, route = self._handle_document_routed(msg["document"], caption=caption)
 
         if not reply_text:
             return None
@@ -1019,7 +1588,242 @@ class TelegramBridge:
                             pass
         return reply_text
 
-    def _handle_voice_note_routed(self, file_id: str) -> tuple[str, str, str]:
+    def _maybe_save_vision_caption_action(self, caption: str, extracted_text: str) -> str:
+        """If the user's photo caption explicitly asks to remember or add a todo, persist safely."""
+        clean_cap = (caption or "").strip()
+        summary = re.sub(r"\s+", " ", (extracted_text or "")).strip()[:280]
+        if not clean_cap or not summary:
+            return ""
+        notes: list[str] = []
+        if _PHOTO_SAVE_TODO_RE.search(clean_cap):
+            try:
+                res = self.notes_timers.add_todo(summary)
+                if res.matched:
+                    notes.append("[Saved to todos]")
+            except Exception as exc:
+                logger.debug("Photo todo save failed: %s", exc)
+        if _PHOTO_SAVE_MEMORY_RE.search(clean_cap):
+            try:
+                mem_res = self.memory.remember(summary)
+                if mem_res.matched:
+                    notes.append("[Saved to memory]")
+            except Exception as exc:
+                logger.debug("Photo memory save failed: %s", exc)
+        return (" " + " ".join(notes)) if notes else ""
+
+    def _analyze_image_bytes(
+        self,
+        image_bytes: bytes,
+        *,
+        caption: str = "",
+        mime_type: str = "image/jpeg",
+    ) -> tuple[str, str]:
+        question = (caption or "").strip() or DEFAULT_PHOTO_PROMPT
+        vision_client = self._get_vision_client()
+        try:
+            vres = vision_client.analyze_image(
+                image_bytes,
+                question,
+                mime_type=mime_type,
+                system_prompt=(
+                    "You are Perla, a helpful concise assistant analyzing an image sent from the user's phone via Telegram. "
+                    "Answer clearly in English or Roman-Hinglish matching the user's caption, extracting key text, numbers, "
+                    "totals, or action items accurately."
+                ),
+            )
+            answer = (vres.text or "").strip()
+            if not answer:
+                answer = NO_VISION_PROVIDER_MESSAGE
+            suffix = self._maybe_save_vision_caption_action(caption, answer) if not vres.error else ""
+            return (answer + suffix, "vision")
+        except Exception as exc:
+            err = redact_secrets(str(exc))
+            log_event("telegram_vision_error", level="WARNING", error=err)
+            return (f"{NO_VISION_PROVIDER_MESSAGE} ({err})", "vision")
+
+    def _handle_photo_routed(
+        self,
+        photos: list[dict[str, Any]],
+        *,
+        caption: str = "",
+    ) -> tuple[str, str, str]:
+        """Download largest Telegram photo (<10 MB), analyze via VisionClient, and always delete temp file."""
+        clean_cap = (caption or "").strip()
+        in_label = f"[Photo] {clean_cap}" if clean_cap else "[Photo]"
+
+        if clean_cap:
+            safe, block_reason = check_remote_safety(clean_cap)
+            if not safe:
+                log_event("telegram_remote_safety_blocked", reason=block_reason)
+                return (in_label, block_reason, "local")
+
+        if self.api is None:
+            return (in_label, "Telegram API client not initialized.", "local")
+
+        valid_photos = [p for p in photos if isinstance(p, dict) and p.get("file_id")]
+        if not valid_photos:
+            return (in_label, "Photo metadata invalid tha.", "local")
+
+        def _photo_size_key(item: dict[str, Any]) -> int:
+            fs = item.get("file_size")
+            if isinstance(fs, (int, float)) and fs > 0:
+                return int(fs)
+            w = int(item.get("width") or 0)
+            h = int(item.get("height") or 0)
+            return w * h
+
+        under_limit = [
+            p
+            for p in valid_photos
+            if not isinstance(p.get("file_size"), (int, float))
+            or int(p["file_size"]) <= MAX_INCOMING_PHOTO_BYTES
+        ]
+        if not under_limit:
+            return (in_label, "Photo 10 MB safety limit se badi hai; chhoti photo bhejo.", "local")
+
+        chosen = max(under_limit, key=_photo_size_key)
+        file_id = str(chosen["file_id"])
+
+        tmp_img: Optional[Path] = None
+        try:
+            file_info = self.api.get_file(file_id)
+            remote_path = str(file_info.get("file_path") or "").strip()
+            if not remote_path:
+                return (in_label, "Photo download path nahi mila.", "local")
+
+            fd, raw_tmp = tempfile.mkstemp(prefix="perla_tg_photo_", suffix=".jpg")
+            os.close(fd)
+            tmp_img = Path(raw_tmp)
+
+            self.api.download_file(remote_path, tmp_img, max_bytes=MAX_INCOMING_PHOTO_BYTES)
+            img_bytes = tmp_img.read_bytes()
+            if not img_bytes:
+                return (in_label, "Downloaded photo empty thi.", "local")
+            if len(img_bytes) > MAX_INCOMING_PHOTO_BYTES:
+                return (in_label, "Photo 10 MB safety limit se badi hai.", "local")
+
+            reply, route = self._analyze_image_bytes(img_bytes, caption=clean_cap, mime_type="image/jpeg")
+            log_event("telegram_photo_analyzed", bytes=len(img_bytes))
+            return (in_label, reply, route)
+        except Exception as exc:
+            err = redact_secrets(str(exc))
+            log_event("telegram_photo_error", level="WARNING", error=err)
+            return (in_label, f"Photo analyze karne mein error aaya: {err}", "local")
+        finally:
+            if tmp_img is not None:
+                try:
+                    tmp_img.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _handle_document_routed(
+        self,
+        doc_meta: dict[str, Any],
+        *,
+        caption: str = "",
+    ) -> tuple[str, str, str]:
+        """Download Telegram document (<=15 MB), extract via Vision or read_local_document, answer, and delete temp."""
+        raw_name = str(doc_meta.get("file_name") or "document.txt")
+        safe_name, safe_ext = _sanitize_doc_filename(raw_name)
+        clean_cap = (caption or "").strip()
+        in_label = f"[Document: {safe_name}] {clean_cap}" if clean_cap else f"[Document: {safe_name}]"
+
+        if clean_cap:
+            safe, block_reason = check_remote_safety(clean_cap)
+            if not safe:
+                log_event("telegram_remote_safety_blocked", reason=block_reason)
+                return (in_label, block_reason, "local")
+
+        raw_size = doc_meta.get("file_size")
+        if isinstance(raw_size, (int, float)) and int(raw_size) > MAX_INCOMING_DOC_BYTES:
+            size_mb = round(int(raw_size) / (1024 * 1024), 1)
+            return (
+                in_label,
+                f"Document '{safe_name}' ({size_mb} MB) 15 MB safety limit se bada hai; reject kar diya.",
+                "local",
+            )
+
+        if self.api is None:
+            return (in_label, "Telegram API client not initialized.", "local")
+
+        file_id = str(doc_meta.get("file_id") or "").strip()
+        if not file_id:
+            return (in_label, "Document file_id nahi mila.", "local")
+
+        tmp_doc: Optional[Path] = None
+        try:
+            file_info = self.api.get_file(file_id)
+            remote_path = str(file_info.get("file_path") or "").strip()
+            if not remote_path:
+                return (in_label, "Document download path nahi mila.", "local")
+
+            fd, raw_tmp = tempfile.mkstemp(prefix="perla_tg_doc_", suffix=safe_ext)
+            os.close(fd)
+            tmp_doc = Path(raw_tmp)
+
+            self.api.download_file(remote_path, tmp_doc, max_bytes=MAX_INCOMING_DOC_BYTES)
+            actual_size = tmp_doc.stat().st_size
+            if actual_size > MAX_INCOMING_DOC_BYTES:
+                return (
+                    in_label,
+                    f"Document '{safe_name}' 15 MB safety limit se bada hai; reject kar diya.",
+                    "local",
+                )
+
+            # Route image documents (.png/.jpg/.jpeg/.webp) directly to VisionClient
+            if safe_ext in _IMAGE_DOC_MIME_TYPES:
+                img_bytes = tmp_doc.read_bytes()
+                reply, route = self._analyze_image_bytes(
+                    img_bytes,
+                    caption=clean_cap,
+                    mime_type=_IMAGE_DOC_MIME_TYPES[safe_ext],
+                )
+                log_event("telegram_document_vision_analyzed", filename=safe_name, bytes=actual_size)
+                return (in_label, reply, route)
+
+            # Extract document locally via zero-heavy-dep read_local_document()
+            doc_summary = read_local_document(tmp_doc, max_file_bytes=MAX_INCOMING_DOC_BYTES)
+            if doc_summary.error:
+                return (in_label, f"Document '{safe_name}' read nahi ho paya: {doc_summary.error}", "local")
+
+            doc_summary.file_name = safe_name
+            question = clean_cap or DEFAULT_DOCUMENT_PROMPT
+            prompt = build_document_prompt(question, doc_summary, max_chars=6000)
+
+            llm_reply, llm_route = self._answer_prompt_with_llm(prompt)
+            log_event(
+                "telegram_document_analyzed",
+                filename=safe_name,
+                kind=doc_summary.kind or safe_ext.lstrip("."),
+                route=llm_route,
+            )
+            if llm_reply is not None:
+                return (in_label, llm_reply, llm_route)
+
+            # Clean offline fallback if no LLM backend is configured
+            preview = (doc_summary.text or "").strip()[:1200]
+            return (
+                in_label,
+                f"Extracted '{safe_name}' ({doc_summary.kind or 'doc'}):\n{preview}",
+                "local",
+            )
+        except Exception as exc:
+            err = redact_secrets(str(exc))
+            log_event("telegram_document_error", level="WARNING", error=err)
+            return (in_label, f"Document '{safe_name}' process karne mein error aaya: {err}", "local")
+        finally:
+            if tmp_doc is not None:
+                try:
+                    tmp_doc.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _handle_voice_note_routed(
+        self,
+        file_id: str,
+        *,
+        chat_id: Optional[str | int] = None,
+    ) -> tuple[str, str, str]:
         """Download Telegram `.ogg`, decode via ffmpeg to 16 kHz PCM, transcribe, and process."""
         if self.api is None:
             return ("[Voice note]", "Telegram API client not initialized.", "local")
@@ -1047,7 +1851,7 @@ class TelegramBridge:
                 return ("[Voice note]", "Voice note mein clear speech samajh nahi aayi.", "local")
 
             log_event("telegram_voice_transcribed", chars=len(transcript))
-            reply, route = self._process_text_routed(transcript)
+            reply, route = self._process_text_routed(transcript, chat_id=chat_id)
             return (transcript, reply, route)
         except Exception as exc:
             err = redact_secrets(str(exc))
@@ -1181,12 +1985,15 @@ def build_bridge_from_config(
     memory: Optional[PersonalMemoryManager] = None,
     notes_timers: Optional[NotesAndTimersManager] = None,
     brain: Optional[StandaloneBrain] = None,
+    vision: Optional[VisionClient] = None,
+    automations: Optional[PersonalAutomationManager] = None,
+    rag_index: Optional[Any] = None,
     transcriber: Optional[Callable[[np.ndarray], str]] = None,
     agy_responder: Optional[Callable[..., tuple[bool, str]]] = None,
     chat_log_path: Optional[str | Path] = None,
     allow_headless_agy: bool = True,
 ) -> TelegramBridge:
-    """Create a configured `TelegramBridge` wired to agy (with free Brain fallback), Memory, and Todos."""
+    """Create a configured `TelegramBridge` wired to agy (with free Brain fallback), Vision, Automations, and File Delivery."""
     mem = memory or PersonalMemoryManager()
     nt = notes_timers or NotesAndTimersManager()
     owns_brain = brain is None
@@ -1213,6 +2020,12 @@ def build_bridge_from_config(
     tg_cfg = config.bridge.telegram
     eff_transcriber = transcriber if transcriber is not None else _build_lazy_stt_transcriber(config)
 
+    # Combine explicit Telegram send_file_allowed_dirs with configured rag.folders
+    combined_allowed: list[str | Path] = list(tg_cfg.send_file_allowed_dirs or [])
+    for rf in config.rag.folders or []:
+        if rf and rf not in combined_allowed:
+            combined_allowed.append(rf)
+
     eff_agy_responder = agy_responder
     if eff_agy_responder is None and tg_cfg.route_to_agy and allow_headless_agy:
         agy_spec = config.gateway.backends.get("agy") or {}
@@ -1235,6 +2048,12 @@ def build_bridge_from_config(
         memory=mem,
         notes_timers=nt,
         brain=br,
+        brain_config=config.brain,
+        vision=vision or VisionClient(config=config.brain),
+        automations=automations or PersonalAutomationManager(),
+        rag_index=rag_index,
+        allowed_send_dirs=combined_allowed,
+        max_outbound_file_mb=tg_cfg.max_outbound_file_mb,
         agy_responder=eff_agy_responder,
         route_to_agy=tg_cfg.route_to_agy,
         agy_timeout_seconds=tg_cfg.agy_timeout_seconds,

@@ -1,5 +1,11 @@
-"""Respectful Proactive Companion for Perla (call/DND gates, briefings, nudges, follow-ups)."""
+"""Respectful Proactive Companion for Perla (call/DND gates, briefings, nudges, follow-ups, automations)."""
 
+from perla.proactive.automations import (
+    DEFAULT_AUTOMATIONS_PATH,
+    AutomationCommandResult,
+    AutomationRule,
+    PersonalAutomationManager,
+)
 from perla.proactive.gates import (
     SILENT_PILL,
     SPEAK,
@@ -17,8 +23,12 @@ from perla.proactive.scheduler import (
 )
 
 __all__ = [
+    "AutomationCommandResult",
+    "AutomationRule",
+    "DEFAULT_AUTOMATIONS_PATH",
     "DEFAULT_PROACTIVE_STATE_PATH",
     "DeliveryMode",
+    "PersonalAutomationManager",
     "ProactiveNotification",
     "ProactiveScheduler",
     "ProactiveVoiceResult",

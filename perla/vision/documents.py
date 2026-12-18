@@ -632,7 +632,12 @@ def _read_plain_text(path: Path, max_chars: int = MAX_DOC_CHARS) -> DocumentSumm
     )
 
 
-def read_local_document(path: str | Path, max_chars: int = MAX_DOC_CHARS) -> DocumentSummary:
+def read_local_document(
+    path: str | Path,
+    max_chars: int = MAX_DOC_CHARS,
+    *,
+    max_file_bytes: int = MAX_DOC_FILE_BYTES,
+) -> DocumentSummary:
     """Read a local CSV, TSV, XLSX, PPTX, PDF, or text/code file cleanly with zero heavy dependencies."""
     raw_target = Path(path).expanduser()
     if is_sensitive_document_path(raw_target):
@@ -662,13 +667,14 @@ def read_local_document(path: str | Path, max_chars: int = MAX_DOC_CHARS) -> Doc
             file_name=target.name,
             error=f"Could not inspect {target.name}: {exc}",
         )
-    if file_size > MAX_DOC_FILE_BYTES:
+    eff_max_bytes = max(1, int(max_file_bytes))
+    if file_size > eff_max_bytes:
         return DocumentSummary(
             path=str(target),
             file_name=target.name,
             error=(
                 f"File '{target.name}' is too large ({file_size // (1024 * 1024)} MB > "
-                f"{MAX_DOC_FILE_BYTES // (1024 * 1024)} MB safety limit)."
+                f"{eff_max_bytes // (1024 * 1024)} MB safety limit)."
             ),
         )
 

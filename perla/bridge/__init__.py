@@ -2,6 +2,9 @@
 
 from perla.bridge.telegram import (
     DEFAULT_TELEGRAM_CHAT_PATH,
+    MAX_INCOMING_DOC_BYTES,
+    MAX_INCOMING_PHOTO_BYTES,
+    MAX_OUTBOUND_FILE_BYTES,
     TelegramAPIError,
     TelegramBridge,
     TelegramHTTPClient,
@@ -11,14 +14,19 @@ from perla.bridge.telegram import (
     clear_telegram_chat_history,
     decode_ogg_to_pcm16k,
     is_agy_failure_response,
+    is_allowed_outbound_file,
     is_authorized_chat,
     load_telegram_chat_history,
+    parse_outbound_file_request,
     resolve_telegram_credentials,
     run_agy_headless_query,
 )
 
 __all__ = [
     "DEFAULT_TELEGRAM_CHAT_PATH",
+    "MAX_INCOMING_DOC_BYTES",
+    "MAX_INCOMING_PHOTO_BYTES",
+    "MAX_OUTBOUND_FILE_BYTES",
     "TelegramAPIError",
     "TelegramBridge",
     "TelegramHTTPClient",
@@ -28,8 +36,10 @@ __all__ = [
     "clear_telegram_chat_history",
     "decode_ogg_to_pcm16k",
     "is_agy_failure_response",
+    "is_allowed_outbound_file",
     "is_authorized_chat",
     "load_telegram_chat_history",
+    "parse_outbound_file_request",
     "resolve_telegram_credentials",
     "run_agy_headless_query",
 ]

@@ -260,6 +260,12 @@ bridge:
     # then fall back automatically to free Standalone Brain (auto: Groq -> Gemini -> NVIDIA -> Ollama).
     route_to_agy: true
     agy_timeout_seconds: 90.0
+    # Fail-closed allowlist for laptop-to-phone file delivery (`sendDocument`) — secrets, keys & ~/.perla are always blocked.
+    send_file_allowed_dirs:
+      - "~/Documents"
+      - "~/Desktop"
+      - "~/Downloads"
+    max_outbound_file_mb: 45
 
 dashboard:
   # Zero-dependency localhost-only Visual Control Center (strictly 127.0.0.1, never 0.0.0.0).

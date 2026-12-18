@@ -218,6 +218,25 @@ class TelegramBridgeConfig:
     poll_timeout: int = 25
     route_to_agy: bool = True
     agy_timeout_seconds: float = 90.0
+    send_file_allowed_dirs: list[str] = field(
+        default_factory=lambda: ["~/Documents", "~/Desktop", "~/Downloads"]
+    )
+    max_outbound_file_mb: int = 45
+
+    def __post_init__(self) -> None:
+        if isinstance(self.send_file_allowed_dirs, list):
+            cleaned = [str(d).strip() for d in self.send_file_allowed_dirs if d is not None and str(d).strip()]
+            self.send_file_allowed_dirs = cleaned if cleaned else ["~/Documents", "~/Desktop", "~/Downloads"]
+        else:
+            self.send_file_allowed_dirs = ["~/Documents", "~/Desktop", "~/Downloads"]
+        try:
+            self.max_outbound_file_mb = (
+                45
+                if self.max_outbound_file_mb is None
+                else max(1, min(45, int(self.max_outbound_file_mb)))
+            )
+        except (TypeError, ValueError):
+            self.max_outbound_file_mb = 45
 
 
 @dataclass

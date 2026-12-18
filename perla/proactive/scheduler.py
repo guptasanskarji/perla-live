@@ -22,6 +22,7 @@ from typing import Any, Callable, Optional
 
 from perla.actions.calendar_sync import CalendarEvent, fetch_upcoming_google_calendar_events
 from perla.actions.commands import fetch_weather
+from perla.proactive.automations import PersonalAutomationManager
 from perla.proactive.gates import (
     SILENT_PILL,
     SPEAK,
@@ -128,6 +129,9 @@ class ProactiveScheduler:
         gate_context_fn: Optional[Callable[[], dict[str, Any]]] = None,
         clock_fn: Optional[Callable[[], datetime]] = None,
         on_tick: Optional[Callable[[], None]] = None,
+        automations: Optional[PersonalAutomationManager] = None,
+        on_telegram_push: Optional[Callable[[str], bool]] = None,
+        brain: Optional[Any] = None,
     ) -> None:
         self.enabled = bool(enabled)
         self.morning_briefing = bool(morning_briefing)
@@ -147,6 +151,9 @@ class ProactiveScheduler:
         self._gate_context_fn = gate_context_fn
         self._clock_fn = clock_fn or (lambda: datetime.now().astimezone())
         self._on_tick = on_tick
+        self.automations = automations
+        self._on_telegram_push = on_telegram_push
+        self._brain = brain
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -578,6 +585,54 @@ class ProactiveScheduler:
         return ProactiveVoiceResult(matched=False)
 
     # ------------------------------------------------------------------
+    # 5. Personal Recurring Automations
+    # ------------------------------------------------------------------
+
+    def check_personal_automations(self, *, now: Optional[datetime] = None) -> list[ProactiveNotification]:
+        """Evaluate due personal automations and route to Telegram and/or voice (respecting gates)."""
+        if self.automations is None:
+            return []
+        ref_now = now or self._now()
+        due_rules = self.automations.check_due(now_dt=ref_now)
+        emitted: list[ProactiveNotification] = []
+        for rule in due_rules:
+            output = self.automations.execute_rule(
+                rule,
+                default_city=self.default_city,
+                notes_timers=self.notes_timers,
+                weather_fetcher=self._weather_fetcher,
+                calendar_fetcher=self._calendar_fetcher,
+                brain=self._brain,
+                now=ref_now,
+            )
+            title = f"Perla · {rule.name}"
+            if rule.channel in ("telegram", "both") and self._on_telegram_push is not None:
+                try:
+                    pushed = bool(self._on_telegram_push(output))
+                    log_event(
+                        "automation_telegram_pushed",
+                        rule_id=rule.id,
+                        action_kind=rule.action_kind,
+                        pushed=pushed,
+                    )
+                except Exception as exc:
+                    logger.debug("Automation Telegram push failed: %s", exc)
+            if rule.channel in ("voice", "both"):
+                note = self._dispatch("automation", title, output)
+                if note is not None:
+                    emitted.append(note)
+            elif rule.channel == "telegram":
+                emitted.append(
+                    ProactiveNotification(
+                        kind="automation",
+                        title=title,
+                        message=output,
+                        delivery=SILENT_PILL,
+                    )
+                )
+        return emitted
+
+    # ------------------------------------------------------------------
     # Tick & Background Daemon Lifecycle
     # ------------------------------------------------------------------
 
@@ -589,6 +644,7 @@ class ProactiveScheduler:
         emitted: list[ProactiveNotification] = []
         emitted.extend(self.check_pre_meeting_nudges(now=ref_now))
         emitted.extend(self.check_follow_ups(now=ref_now))
+        emitted.extend(self.check_personal_automations(now=ref_now))
         brk = self.check_break_coach(now=ref_now)
         if brk is not None:
             emitted.append(brk)

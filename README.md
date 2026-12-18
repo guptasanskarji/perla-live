@@ -326,7 +326,11 @@ perla-bridge
 perla-live --backend auto --telegram-bridge
 ```
 
-Supports text queries and `.ogg` Opus voice notes (decoded via `ffmpeg` -> STT -> optional Edge-TTS Opus voice replies when `bridge.telegram.voice_replies: true`).
+Supports text queries, `.ogg` Opus voice notes (decoded via `ffmpeg` -> STT -> optional Edge-TTS Opus voice replies when `bridge.telegram.voice_replies: true`), and **V3-2 Telegram Superpowers**:
+
+- **Phone Photo Vision/OCR & Document Q&A**: Send any phone photo (≤10 MB, analyzed via `VisionClient` with optional `"yaad rakhna"` / `"todo add"` caption actions) or document (≤15 MB: PDF, PPTX, XLSX, CSV/TSV, Markdown, JSON, code, or `.png`/`.jpg`/`.webp` images — extracted locally via `read_local_document()` and answered via `agy` -> free `StandaloneBrain` fallback; temp files are always deleted immediately).
+- **Fail-Closed Laptop-to-Phone File Delivery (`sendDocument`)**: Ask naturally in English or Hinglish (`"send file resume.pdf"`, `"mera resume pdf bhej do"`, `"document bhej do invoice"`) to fetch matching files from `bridge.telegram.send_file_allowed_dirs` (`~/Documents`, `~/Desktop`, `~/Downloads`) and configured `rag.folders`. Enforces strict symlink containment, a 45 MB cap, and hard-blocks `~/.perla`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `.env`, `secrets.env`, `.pem`/`.key`/`.p12`, `.db`/`.sqlite`, and `.npy`.
+- **Personal Natural-Language Recurring Automations (`~/.perla/automations.json`)**: Create, list, pause, resume, or delete daily/weekly schedules from Telegram or desktop voice (e.g., `"har roz subah 9 baje weather aur todos telegram par bhej dena"`, `"every friday at 6 pm send my pending todos on telegram"`, `"har monday subah 10 baje weekly review yaad dilana"`, `"mere automations batao"`). Managed live in the Dashboard **Personal Automations** card and protected by `Remote SafetyGate`.
 
 ### 8. Voice Self-Diagnostics
 
@@ -609,12 +613,13 @@ perla-live/
 │   │   ├── presets.py                # Google & Mac opt-in MCP presets (`perla-doctor --setup-mcp`)
 │   │   └── safety.py                 # Read vs mutating MCP tool write-lock classifier
 │   ├── proactive/
+│   │   ├── automations.py            # Personal natural-language daily/weekly automations (~/.perla/automations.json)
 │   │   ├── gates.py                  # Call/DND/Focus/mute silence gates (`speak` / `silent_pill` / `suppress`)
-│   │   └── scheduler.py              # Morning Briefing, 5-min nudges, 90-min Break Coach & Follow-Ups
+│   │   └── scheduler.py              # Morning Briefing, 5-min nudges, 90-min Break Coach, Follow-Ups & Automations
 │   ├── meetings/
 │   │   └── copilot.py                # Consent-first Meeting Copilot, Markdown transcripts & todo sync
 │   ├── bridge/
-│   │   └── telegram.py               # Zero-port single-user Telegram text/voice bridge + Remote SafetyGate
+│   │   └── telegram.py               # Zero-port Telegram text/voice/photo/doc Vision, fail-closed file delivery & Remote SafetyGate
 │   ├── gateway/
 │   │   ├── claude_watcher.py         # Native Claude Code JSONL watcher (~/.claude/projects/**/*.jsonl)
 │   │   └── multi_cli.py              # Minimal AppleScript execution helper
@@ -657,6 +662,7 @@ All runtime settings live in [`config.yaml`](config.yaml) and **hot-reload autom
 | `~/.perla/mcp_servers.json` | Opt-in MCP tool server definitions (`perla-doctor --setup-mcp`) |
 | `~/.perla/sessions/` | Standalone Brain sliding-window conversation sessions |
 | `~/.perla/proactive_state.json` | Proactive companion dedup state & persistent follow-ups |
+| `~/.perla/automations.json` | Personal daily/weekly recurring automations (`chmod 600`, voice/Telegram/Dashboard) |
 | `~/.perla/meetings/` | Consent-first Markdown meeting transcripts, decisions & action items |
 | `~/.perla/logs/` | Async write-only `perla.log` & `events.jsonl` (auto-cleaned after 7 days / 25 MB) |
 | `~/.cache/perla/latency.jsonl` | Per-turn millisecond latency metrics (`perla-doctor`) |

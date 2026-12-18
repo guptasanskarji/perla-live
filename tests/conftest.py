@@ -9,18 +9,20 @@ import pytest
 from perla.audio import sherpa_kws
 from perla.brain import session as brain_session
 from perla.bridge import telegram as telegram_mod
+from perla.proactive import automations as automations_mod
 from perla.utils import latency as latency_mod
 from perla.utils import logging_manager
 
 
 @pytest.fixture(autouse=True)
 def _isolate_perla_runtime_logs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    """Redirect active log dir, latency log, Telegram chat log, & Brain sessions into tmp_path."""
+    """Redirect active log dir, latency log, Telegram chat log, automations & Brain sessions into tmp_path."""
     iso_logs = tmp_path / "_pytest_logs"
     iso_cache = tmp_path / "_pytest_cache"
     iso_perla = tmp_path / "_pytest_perla"
     iso_latency = iso_cache / "latency.jsonl"
     iso_tg_chat = iso_perla / "telegram_chat.jsonl"
+    iso_automations = iso_perla / "automations.json"
     iso_sessions = iso_perla / "sessions"
 
     monkeypatch.setattr(logging_manager, "_ACTIVE_LOG_DIR", iso_logs)
@@ -29,6 +31,7 @@ def _isolate_perla_runtime_logs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     monkeypatch.setattr(latency_mod, "DEFAULT_LATENCY_LOG", iso_latency)
     monkeypatch.setattr(sherpa_kws, "DEFAULT_KWS_CACHE_DIR", iso_cache)
     monkeypatch.setattr(telegram_mod, "DEFAULT_TELEGRAM_CHAT_PATH", iso_tg_chat)
+    monkeypatch.setattr(automations_mod, "DEFAULT_AUTOMATIONS_PATH", iso_automations)
     monkeypatch.setattr(brain_session, "DEFAULT_SESSIONS_DIR", iso_sessions)
     yield
     # Drain any async queued events into tmp_path before teardown

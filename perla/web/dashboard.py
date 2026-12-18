@@ -42,6 +42,8 @@ from perla.bridge import telegram as telegram_mod
 from perla.config import PerlaConfig, load_config
 from perla.mcp import DEFAULT_MCP_CONFIG_PATH, setup_mcp_config
 from perla.memory import PersonalMemoryManager, contains_sensitive_secret
+from perla.proactive import automations as automations_mod
+from perla.proactive.automations import PersonalAutomationManager
 from perla.rag import DEFAULT_RAG_DB_PATH, SecondBrainIndex
 from perla.utils.latency import LatencyProfiler
 from perla.utils.logging_manager import SECRET_PATTERNS
@@ -79,6 +81,7 @@ class DashboardPaths:
     latency_path: Path
     rag_db_path: Optional[Path] = None
     telegram_chat_path: Optional[Path] = None
+    automations_path: Optional[Path] = None
 
     @classmethod
     def from_config(cls, config_path: Path, cfg: PerlaConfig) -> "DashboardPaths":
@@ -101,6 +104,7 @@ class DashboardPaths:
             if cfg.rag.db_path
             else DEFAULT_RAG_DB_PATH,
             telegram_chat_path=telegram_mod.DEFAULT_TELEGRAM_CHAT_PATH,
+            automations_path=automations_mod.DEFAULT_AUTOMATIONS_PATH,
         )
 
 
@@ -750,6 +754,36 @@ class DashboardServer:
         removed = clear_telegram_chat_history(self._get_telegram_chat_path())
         return {"ok": True, "cleared": True, "removed": removed}
 
+    def _get_automations_path(self) -> Path:
+        if self.paths.automations_path is not None:
+            return Path(self.paths.automations_path).expanduser()
+        return automations_mod.DEFAULT_AUTOMATIONS_PATH
+
+    def _get_automations(self) -> dict[str, Any]:
+        mgr = PersonalAutomationManager(path=self._get_automations_path())
+        rules = [r.to_dict() for r in mgr.list_rules()]
+        return {
+            "path": str(mgr.path),
+            "count": len(rules),
+            "automations": rules,
+        }
+
+    def _toggle_automation(self, rule_id: int) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            mgr = PersonalAutomationManager(path=self._get_automations_path())
+            updated = mgr.toggle_rule(rule_id)
+        if updated is None:
+            return HTTPStatus.NOT_FOUND, {"error": f"Automation #{rule_id} not found."}
+        return HTTPStatus.OK, {"ok": True, "automation": updated.to_dict()}
+
+    def _delete_automation(self, rule_id: int) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            mgr = PersonalAutomationManager(path=self._get_automations_path())
+            removed = mgr.delete_rule(rule_id)
+        if not removed:
+            return HTTPStatus.NOT_FOUND, {"error": f"Automation #{rule_id} not found."}
+        return HTTPStatus.OK, {"ok": True, "deleted_id": rule_id}
+
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         dash = self
 
@@ -885,6 +919,9 @@ class DashboardServer:
                         limit = 100
                     self._send_json(HTTPStatus.OK, dash._get_telegram_chat(limit=limit))
                     return
+                if route == "/api/automations":
+                    self._send_json(HTTPStatus.OK, dash._get_automations())
+                    return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})
 
@@ -948,6 +985,14 @@ class DashboardServer:
                     status, data = dash._reindex_rag()
                     self._send_json(status, data)
                     return
+                if route.startswith("/api/automations/") and route.endswith("/toggle"):
+                    mid = route[len("/api/automations/") : -len("/toggle")]
+                    if mid.isdigit():
+                        status, data = dash._toggle_automation(int(mid))
+                        self._send_json(status, data)
+                        return
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid automation ID."})
+                    return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})
 
@@ -966,6 +1011,14 @@ class DashboardServer:
                         self._send_json(status, data)
                         return
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid todo ID."})
+                    return
+                if route.startswith("/api/automations/"):
+                    mid = route[len("/api/automations/") :]
+                    if mid.isdigit():
+                        status, data = dash._delete_automation(int(mid))
+                        self._send_json(status, data)
+                        return
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid automation ID."})
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})
 

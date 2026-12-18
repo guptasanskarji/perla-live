@@ -377,6 +377,20 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
         <div class="row-sub">No Telegram chat messages yet.</div>
       </div>
     </div>
+    <div class="card" id="personal-automations-card" style="margin-bottom:18px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
+        <div>
+          <h2 style="margin:0;">Personal Automations</h2>
+          <div class="row-sub" id="automations-summary">Loading scheduled automations…</div>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" onclick="loadAutomations()">Refresh</button>
+        </div>
+      </div>
+      <div class="list" id="automations-list">
+        <div class="row-sub">No scheduled automations yet.</div>
+      </div>
+    </div>
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
         <h2 style="margin:0;">Perla Doctor Readiness Checks</h2>
@@ -576,6 +590,7 @@ async function loadOverview() {
     ).join('');
     loadRag();
     loadTelegramChat();
+    loadAutomations();
   } catch (e) { toast(e.message, true); }
 }
 
@@ -659,6 +674,87 @@ async function clearTelegramChat() {
     await api('/api/telegram/chat', { method: 'DELETE' });
     toast('Telegram chat history cleared');
     loadTelegramChat();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function loadAutomations() {
+  try {
+    const data = await api('/api/automations');
+    const rules = Array.isArray(data.automations) ? data.automations : [];
+    const sumEl = document.getElementById('automations-summary');
+    const activeCount = rules.filter(r => r.enabled).length;
+    sumEl.textContent = `${rules.length} automation(s) · ${activeCount} active · Say "har roz subah 9 baje weather aur todos telegram par bhej dena"`;
+
+    const listEl = document.getElementById('automations-list');
+    listEl.textContent = '';
+    if (!rules.length) {
+      const empty = document.createElement('div');
+      empty.className = 'row-sub';
+      empty.textContent = 'No scheduled automations yet.';
+      listEl.appendChild(empty);
+      return;
+    }
+    for (const r of rules) {
+      const row = document.createElement('div');
+      row.className = 'row';
+
+      const left = document.createElement('div');
+      left.className = 'row-left';
+
+      const title = document.createElement('div');
+      title.className = 'row-title';
+      title.textContent = `#${r.id} ${r.name || 'Automation'}`;
+      left.appendChild(title);
+
+      const sub = document.createElement('div');
+      sub.className = 'row-sub';
+      const lastRun = r.last_run_date ? ` · last run ${r.last_run_date}` : '';
+      sub.textContent = `${r.schedule_label || r.schedule_kind} · ${r.channel} · ${r.action_kind}${lastRun}`;
+      left.appendChild(sub);
+
+      const actions = document.createElement('div');
+      actions.style.display = 'flex';
+      actions.style.alignItems = 'center';
+      actions.style.gap = '6px';
+
+      const badge = document.createElement('span');
+      badge.className = 'badge ' + (r.enabled ? 'ok' : 'off');
+      badge.textContent = r.enabled ? 'Active' : 'Paused';
+      actions.appendChild(badge);
+
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.textContent = r.enabled ? 'Pause' : 'Resume';
+      toggleBtn.addEventListener('click', () => toggleAutomation(Number(r.id)));
+      actions.appendChild(toggleBtn);
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'danger';
+      delBtn.textContent = 'Delete';
+      delBtn.addEventListener('click', () => deleteAutomation(Number(r.id)));
+      actions.appendChild(delBtn);
+
+      row.appendChild(left);
+      row.appendChild(actions);
+      listEl.appendChild(row);
+    }
+  } catch (e) { toast(e.message, true); }
+}
+
+async function toggleAutomation(id) {
+  try {
+    await api('/api/automations/' + id + '/toggle', { method: 'POST', body: '{}' });
+    toast('Automation #' + id + ' updated');
+    loadAutomations();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function deleteAutomation(id) {
+  try {
+    await api('/api/automations/' + id, { method: 'DELETE' });
+    toast('Automation #' + id + ' deleted');
+    loadAutomations();
   } catch (e) { toast(e.message, true); }
 }
 

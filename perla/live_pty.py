@@ -69,7 +69,12 @@ from perla.gateway.multi_cli import MultiCLIGateway
 from perla.meetings import MeetingCopilot
 from perla.memory import PersonalMemoryManager
 from perla.proactive import SPEAK as PROACTIVE_SPEAK
-from perla.proactive import ProactiveNotification, ProactiveScheduler, is_dnd_active
+from perla.proactive import (
+    PersonalAutomationManager,
+    ProactiveNotification,
+    ProactiveScheduler,
+    is_dnd_active,
+)
 from perla.rag import (
     SecondBrainIndex,
     SecondBrainWatcher,
@@ -749,6 +754,7 @@ class PerlaLivePTY:
             else None
         )
         self.vision: VisionClient = VisionClient(config=config.brain)
+        self.automations: PersonalAutomationManager = PersonalAutomationManager()
         self.proactive: ProactiveScheduler = ProactiveScheduler(
             enabled=config.proactive.enabled,
             morning_briefing=config.proactive.morning_briefing,
@@ -761,6 +767,9 @@ class PerlaLivePTY:
             on_notify=self._on_proactive_notification,
             gate_context_fn=self._get_proactive_gate_context,
             on_tick=self._check_meeting_suggestion,
+            automations=self.automations,
+            on_telegram_push=self._push_proactive_telegram,
+            brain=self.brain,
         )
         self.meetings: MeetingCopilot = MeetingCopilot(
             meetings_dir=config.meetings.dir,
@@ -777,6 +786,9 @@ class PerlaLivePTY:
                 memory=self.memory,
                 notes_timers=self.notes_timers,
                 brain=None,
+                vision=self.vision,
+                automations=self.automations,
+                rag_index=self.rag_index,
                 transcriber=self._transcribe_meeting_chunk,
                 agy_responder=(
                     self.dispatch_remote_agy_query
@@ -2377,10 +2389,24 @@ class PerlaLivePTY:
         if note.delivery == PROACTIVE_SPEAK and not self._muted_event.is_set():
             self._enqueue_speech(note.message, record_latency=False)
 
+    def _push_proactive_telegram(self, text: str) -> bool:
+        """Push a scheduled automation message to Telegram if the bridge is active."""
+        bridge = getattr(self, "telegram_bridge", None)
+        if bridge is None:
+            return False
+        return bridge.send_proactive_message(text)
+
     def _handle_quick_command(self, text: str) -> bool:
         """Handle instant local sleep/volume/mode commands without cluttering agy."""
         if is_diagnostics_request(text):
             self._handle_diagnostics_request()
+            return True
+
+        auto_res = self.automations.handle(text, source="voice")
+        if auto_res.matched:
+            self._hud("action", auto_res.title or "Perla · Automations", auto_res.message)
+            if auto_res.speak and auto_res.message and not self._muted_event.is_set():
+                self._enqueue_speech(auto_res.message, record_latency=False)
             return True
 
         if is_calendar_query(text):
