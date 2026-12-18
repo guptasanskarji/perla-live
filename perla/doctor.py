@@ -14,6 +14,7 @@ from perla.actions.commands import has_accessibility_permission
 from perla.actions.routines import RoutineManager
 from perla.audio.capture import AudioCapture
 from perla.audio.vad import find_silero_vad_model
+from perla.audio.voiceprint import OwnerVoiceprintVerifier
 from perla.bridge import resolve_telegram_credentials
 from perla.config import PerlaConfig, load_config
 from perla.live_pty import is_using_builtin_speakers
@@ -29,6 +30,111 @@ from perla.utils.latency import LatencyProfiler
 from perla.utils.logging_manager import get_log_health
 from perla.utils.notes_timers import NotesAndTimersManager
 from perla.utils.screen import capture_screen
+
+
+def _check_kws_and_voiceprint(cfg: PerlaConfig) -> dict[str, Any]:
+    sherpa_installed = importlib.util.find_spec("sherpa_onnx") is not None
+    vp = OwnerVoiceprintVerifier(
+        voiceprint_path=cfg.wake.voiceprint_path,
+        enabled=cfg.wake.voiceprint_enabled,
+        threshold=cfg.wake.voiceprint_threshold,
+        sherpa_model_path=cfg.wake.voiceprint_model_path,
+        sample_rate=cfg.audio.sample_rate,
+    )
+    status = vp.status_summary()
+    if status["active"]:
+        vp_str = f"active ({status['engine']}, {status['sample_count']} sample(s), thresh={status['threshold']:.2f})"
+    elif status["enrolled"]:
+        vp_str = f"enrolled ({status['engine']}, set wake.voiceprint_enabled=true to enforce)"
+    else:
+        vp_str = "not enrolled (run `perla-doctor --enroll-voice`)"
+
+    kws_str = (
+        f"engine={cfg.wake.kws_engine}, sherpa-onnx={'installed' if sherpa_installed else 'optional'}, "
+        f"keywords={cfg.wake.keywords_file}"
+    )
+    return {
+        "name": "Custom KWS & Voiceprint",
+        "ok": True,
+        "detail": f"{kws_str} | voiceprint: {vp_str}",
+        "fix": "",
+    }
+
+
+def _enroll_voice_cli(
+    cfg: PerlaConfig,
+    *,
+    num_samples: int = 3,
+    sample_seconds: float = 2.8,
+) -> tuple[bool, str]:
+    """Record short mic samples and enroll the owner's local voiceprint."""
+    import time
+
+    import numpy as np
+
+    vp = OwnerVoiceprintVerifier(
+        voiceprint_path=cfg.wake.voiceprint_path,
+        enabled=cfg.wake.voiceprint_enabled,
+        threshold=cfg.wake.voiceprint_threshold,
+        sherpa_model_path=cfg.wake.voiceprint_model_path,
+        sample_rate=cfg.audio.sample_rate,
+    )
+    prompts = [
+        "Hey Perla, check my code and summarize the status.",
+        "Hey Perla, aaj ka schedule aur battery check kar do.",
+        "Hey Perla, go to sleep and stay quiet until I call you.",
+    ]
+    sr = cfg.audio.sample_rate
+    cap = AudioCapture(
+        sample_rate=sr,
+        channels=cfg.audio.channels,
+        chunk_size=cfg.audio.chunk_size,
+        device=cfg.audio.device,
+        prefer_builtin_mic=cfg.audio.prefer_builtin_mic,
+        hardware_aec=False,
+    )
+    samples: list[np.ndarray] = []
+    try:
+        cap.start()
+        count = max(1, int(num_samples))
+        for idx in range(count):
+            prompt = prompts[idx % len(prompts)]
+            print(f"[{idx + 1}/{count}] Speak clearly (~{sample_seconds:.1f}s): \"{prompt}\"")
+            cap.drain()
+            chunks: list[np.ndarray] = []
+            deadline = time.monotonic() + sample_seconds
+            while time.monotonic() < deadline:
+                chunk = cap.read_chunk()
+                if chunk is not None:
+                    chunks.append(chunk)
+                else:
+                    time.sleep(0.01)
+            if chunks:
+                samples.append(np.concatenate(chunks))
+    except Exception as exc:
+        return False, f"Microphone enrollment failed: {exc}"
+    finally:
+        try:
+            cap.stop()
+        except Exception:
+            pass
+
+    if not samples:
+        return False, "No audio captured from microphone during enrollment."
+
+    try:
+        meta = vp.enroll_from_samples(samples, sr=sr)
+    except ValueError as exc:
+        return False, f"Voiceprint enrollment failed: {exc}"
+
+    return (
+        True,
+        (
+            f"Owner voiceprint enrolled ({meta['engine']}, {meta['sample_count']} sample(s)) -> "
+            f"{vp.voiceprint_path}\n"
+            "Set `wake.voiceprint_enabled: true` in config.yaml to activate owner-only gating."
+        ),
+    )
 
 
 def _check_personal_memory(cfg: PerlaConfig) -> dict[str, Any]:
@@ -318,7 +424,8 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
             }
         )
 
-        # 10. Personal Memory, Tasks/Routines, MCP & Logging Auto-Cleanup
+        # 10. Custom KWS & Voiceprint, Personal Memory, Tasks/Routines, MCP & Logging Auto-Cleanup
+        checks.append(_check_kws_and_voiceprint(cfg))
         checks.append(_check_personal_memory(cfg))
         checks.append(_check_tasks_and_routines(cfg))
         checks.append(_check_mcp_servers())
@@ -522,7 +629,8 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
         }
     )
 
-    # 9. Personal Memory, Everyday Tasks/Routines, MCP & Logging Auto-Cleanup
+    # 9. Custom KWS & Voiceprint, Personal Memory, Everyday Tasks/Routines, MCP & Logging Auto-Cleanup
+    checks.append(_check_kws_and_voiceprint(cfg))
     checks.append(_check_personal_memory(cfg))
     checks.append(_check_tasks_and_routines(cfg))
     checks.append(_check_mcp_servers())
@@ -576,9 +684,40 @@ def main() -> None:
         default=str(DEFAULT_MCP_CONFIG_PATH),
         help="Custom path to mcp_servers.json (used with --setup-mcp)",
     )
+    parser.add_argument(
+        "--enroll-voice",
+        action="store_true",
+        help="Record 3 short voice samples locally and save owner voiceprint (~/.perla/voiceprint.npy)",
+    )
+    parser.add_argument(
+        "--clear-voiceprint",
+        action="store_true",
+        help="Delete the stored local owner voiceprint (~/.perla/voiceprint.npy)",
+    )
     args = parser.parse_args()
 
     cfg_path = Path(args.config)
+    if args.enroll_voice:
+        cfg = load_config(str(cfg_path))
+        ok, msg = _enroll_voice_cli(cfg)
+        print(msg)
+        sys.exit(0 if ok else 1)
+    if args.clear_voiceprint:
+        cfg = load_config(str(cfg_path))
+        vp = OwnerVoiceprintVerifier(
+            voiceprint_path=cfg.wake.voiceprint_path,
+            enabled=cfg.wake.voiceprint_enabled,
+            threshold=cfg.wake.voiceprint_threshold,
+            sherpa_model_path=cfg.wake.voiceprint_model_path,
+            sample_rate=cfg.audio.sample_rate,
+        )
+        removed = vp.clear_voiceprint()
+        print(
+            f"Cleared owner voiceprint at {vp.voiceprint_path}"
+            if removed
+            else f"No owner voiceprint found at {vp.voiceprint_path}"
+        )
+        sys.exit(0)
     if args.setup_mcp is not None:
         ok, target, msg = setup_mcp_config(args.setup_mcp, config_path=Path(args.mcp_config))
         print(msg)

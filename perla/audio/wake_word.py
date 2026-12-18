@@ -1,4 +1,4 @@
-"""Streaming openWakeWord ONNX wake-word detector with graceful fallback to Silero VAD + Whisper."""
+"""Streaming wake-word detector supporting `sherpa-onnx` KWS, `openWakeWord`, and Whisper fallback."""
 
 from __future__ import annotations
 
@@ -8,6 +8,12 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import numpy as np
+
+from perla.audio.sherpa_kws import (
+    DEFAULT_KEYWORDS_PATH,
+    SherpaKWSDetector,
+    SherpaKWSResult,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -26,11 +32,10 @@ def _to_int16_mono(chunk: np.ndarray) -> np.ndarray:
 
 
 class StreamingWakeWordDetector:
-    """80ms (1280-sample @ 16kHz) streaming ONNX keyword spotter powered by `openWakeWord`.
+    """Streaming keyword spotter supporting `sherpa-onnx` (zero-training), `openWakeWord`, or Whisper fallback.
 
-    Never fakes a missing `.onnx` model: if `openwakeword` is not installed or the configured
-    `.onnx` model path does not exist, `load()` returns `False` and Perla automatically falls
-    back to Silero VAD + Whisper phrase wake detection.
+    Never fakes missing ONNX models or uninstalled packages: if the selected engine cannot
+    load, `load()` returns `False` and Perla automatically falls back to Silero VAD + Whisper.
     """
 
     def __init__(
@@ -43,6 +48,10 @@ class StreamingWakeWordDetector:
         sample_rate: int = 16000,
         frame_samples: int = 1280,
         inference_framework: str = "onnx",
+        kws_engine: str = "auto",
+        keywords_file: Optional[str | Path] = None,
+        sherpa_model_dir: Optional[str | Path] = None,
+        sherpa_detector: Optional[SherpaKWSDetector] = None,
         model_loader: Optional[Callable[[Path, str], Any]] = None,
     ) -> None:
         self.model_path = str(model_path).strip() if model_path else None
@@ -52,19 +61,35 @@ class StreamingWakeWordDetector:
         self.sample_rate = int(sample_rate)
         self.frame_samples = max(160, int(frame_samples))
         self.inference_framework = (inference_framework or "onnx").strip().lower()
+        self.kws_engine = (kws_engine or "auto").strip().lower()
+        self.keywords_file = str(keywords_file).strip() if keywords_file else str(DEFAULT_KEYWORDS_PATH)
+        self.sherpa_model_dir = str(sherpa_model_dir).strip() if sherpa_model_dir else None
+        self._sherpa_injected = sherpa_detector
+        self._sherpa: Optional[SherpaKWSDetector] = None
         self._model_loader = model_loader
 
         self._model: Any = None
         self._resolved_path: Optional[Path] = None
         self._ready: bool = False
+        self._active_engine: str = "whisper"
         self._status_detail: str = "Disabled (no KWS model configured)"
         self._last_trigger_ts: float = -1e9
         self._last_score: float = 0.0
+        self._last_action: str = ""
+        self._last_keyword: str = ""
         self._buffer: np.ndarray = np.empty(0, dtype=np.int16)
 
     @property
     def is_ready(self) -> bool:
-        return self._ready and self._model is not None
+        if not self._ready:
+            return False
+        if self._active_engine == "sherpa":
+            return self._sherpa is not None and self._sherpa.is_ready
+        return self._model is not None
+
+    @property
+    def active_engine(self) -> str:
+        return self._active_engine
 
     @property
     def resolved_path(self) -> Optional[Path]:
@@ -78,6 +103,14 @@ class StreamingWakeWordDetector:
     def last_score(self) -> float:
         return self._last_score
 
+    @property
+    def last_action(self) -> str:
+        return self._last_action
+
+    @property
+    def last_keyword(self) -> str:
+        return self._last_keyword
+
     def _resolve_model_path(self) -> Optional[Path]:
         if not self.model_path:
             return None
@@ -90,12 +123,54 @@ class StreamingWakeWordDetector:
                 return rel
         return None
 
-    def load(self) -> bool:
-        """Load the configured `.onnx` wake-word model if available; never fakes missing files."""
-        self._ready = False
-        self._model = None
-        self._resolved_path = None
+    def _should_try_sherpa_in_auto(self) -> bool:
+        if self._sherpa_injected is not None or self.sherpa_model_dir:
+            return True
+        if self.model_path:
+            p = Path(self.model_path).expanduser()
+            if p.is_dir():
+                return True
+            if not p.is_absolute() and self.base_dir is not None and (self.base_dir / p).is_dir():
+                return True
+        default_dirs = [Path.home() / ".perla" / "models" / "sherpa-kws"]
+        if self.base_dir is not None:
+            default_dirs.insert(0, self.base_dir / "models" / "sherpa-kws")
+        return any((d / "tokens.txt").is_file() for d in default_dirs)
 
+    def _load_sherpa(self) -> bool:
+        if self._sherpa_injected is not None:
+            detector = self._sherpa_injected
+            detector.cooldown_seconds = self.cooldown_seconds
+        else:
+            model_dir = self.sherpa_model_dir
+            if not model_dir and self.model_path:
+                p = Path(self.model_path).expanduser()
+                if p.is_dir():
+                    model_dir = str(p)
+                elif not p.is_absolute() and self.base_dir is not None and (self.base_dir / p).is_dir():
+                    model_dir = str(self.base_dir / p)
+            detector = SherpaKWSDetector(
+                model_dir=model_dir,
+                keywords_file=self.keywords_file,
+                base_dir=self.base_dir,
+                threshold=min(max(self.threshold, 0.05), 0.95),
+                cooldown_seconds=self.cooldown_seconds,
+                sample_rate=self.sample_rate,
+            )
+
+        if detector.load():
+            self._sherpa = detector
+            self._resolved_path = detector.resolved_model_dir
+            self._active_engine = "sherpa"
+            self._ready = True
+            self._status_detail = detector.status_detail
+            return True
+
+        self._sherpa = None
+        self._status_detail = detector.status_detail
+        return False
+
+    def _load_openwakeword(self) -> bool:
         if not self.model_path:
             self._status_detail = "Disabled (no wake.kws_model_path configured; using Silero VAD + Whisper)"
             return False
@@ -140,6 +215,7 @@ class StreamingWakeWordDetector:
 
         self._model = model
         self._resolved_path = resolved
+        self._active_engine = "openwakeword"
         self._ready = True
         self._buffer = np.empty(0, dtype=np.int16)
         self._status_detail = (
@@ -149,10 +225,45 @@ class StreamingWakeWordDetector:
         logger.info("%s", self._status_detail)
         return True
 
+    def load(self) -> bool:
+        """Load the configured KWS engine (`sherpa`, `openwakeword`, `auto`, or `whisper`)."""
+        self._ready = False
+        self._model = None
+        self._sherpa = None
+        self._resolved_path = None
+        self._active_engine = "whisper"
+        self._last_action = ""
+        self._last_keyword = ""
+
+        engine = (self.kws_engine or "auto").strip().lower()
+        if engine == "whisper":
+            self._status_detail = "Disabled (kws_engine=whisper; using Silero VAD + Whisper)"
+            return False
+
+        if engine == "sherpa":
+            return self._load_sherpa()
+
+        if engine == "openwakeword":
+            return self._load_openwakeword()
+
+        # Default "auto": prefer zero-training sherpa-onnx when configured/available, then openWakeWord
+        if self._should_try_sherpa_in_auto():
+            if self._load_sherpa():
+                return True
+            if self.model_path and not Path(self.model_path).expanduser().is_dir():
+                return self._load_openwakeword()
+            return False
+
+        return self._load_openwakeword()
+
     def reset(self) -> None:
         """Clear pending audio buffer and underlying model state."""
         self._buffer = np.empty(0, dtype=np.int16)
         self._last_score = 0.0
+        self._last_action = ""
+        self._last_keyword = ""
+        if self._sherpa is not None:
+            self._sherpa.reset()
         if self._model is not None and hasattr(self._model, "reset"):
             try:
                 self._model.reset()
@@ -168,18 +279,36 @@ class StreamingWakeWordDetector:
             return float(raw)
         return 0.0
 
-    def process_frame(
+    def process_frame_detailed(
+        self,
+        chunk: np.ndarray,
+        now: Optional[float] = None,
+    ) -> SherpaKWSResult:
+        """Process an audio frame and return structured keyword + action (`wake`/`sleep`/`stop`)."""
+        if not self.is_ready:
+            return SherpaKWSResult(triggered=False)
+
+        if self._active_engine == "sherpa" and self._sherpa is not None:
+            self._sherpa.cooldown_seconds = self.cooldown_seconds
+            res = self._sherpa.process_frame(chunk, now=now)
+            self._last_score = res.score
+            if res.triggered:
+                self._last_action = res.action
+                self._last_keyword = res.keyword
+            return res
+
+        triggered, score = self._process_openwakeword_frame(chunk, now=now)
+        if triggered:
+            self._last_action = "wake"
+            self._last_keyword = "wake"
+            return SherpaKWSResult(triggered=True, keyword="wake", action="wake", score=score)
+        return SherpaKWSResult(triggered=False, score=score)
+
+    def _process_openwakeword_frame(
         self,
         chunk: np.ndarray,
         now: Optional[float] = None,
     ) -> tuple[bool, float]:
-        """Score an incoming audio chunk in 1280-sample (80ms) steps.
-
-        Returns ``(triggered, max_score)`` while enforcing cooldown between triggers.
-        """
-        if not self.is_ready:
-            return False, 0.0
-
         pcm = _to_int16_mono(chunk)
         if pcm.size == 0:
             return False, 0.0
@@ -219,3 +348,20 @@ class StreamingWakeWordDetector:
 
         self._last_score = max_score
         return triggered, max_score
+
+    def process_frame(
+        self,
+        chunk: np.ndarray,
+        now: Optional[float] = None,
+    ) -> tuple[bool, float]:
+        """Score an incoming audio chunk and return ``(triggered, max_score)``."""
+        if not self.is_ready:
+            return False, 0.0
+        if self._active_engine == "sherpa":
+            res = self.process_frame_detailed(chunk, now=now)
+            return res.triggered, res.score
+        triggered, score = self._process_openwakeword_frame(chunk, now=now)
+        if triggered:
+            self._last_action = "wake"
+            self._last_keyword = "wake"
+        return triggered, score

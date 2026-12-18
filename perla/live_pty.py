@@ -57,6 +57,7 @@ from perla.audio.capture import AudioCapture
 from perla.audio.cues import AudioCues
 from perla.audio.playback import AudioPlayback
 from perla.audio.vad import SileroVAD
+from perla.audio.voiceprint import OwnerVoiceprintVerifier
 from perla.audio.wake_word import StreamingWakeWordDetector
 from perla.brain import StandaloneBrain, is_standalone_backend
 from perla.bridge import TelegramBridge, build_bridge_from_config
@@ -719,6 +720,16 @@ class PerlaLivePTY:
             sample_rate=config.audio.sample_rate,
             frame_samples=config.audio.chunk_size,
             inference_framework=config.wake.inference_framework,
+            kws_engine=config.wake.kws_engine,
+            keywords_file=config.wake.keywords_file,
+            sherpa_model_dir=config.wake.sherpa_kws_model_dir,
+        )
+        self.voiceprint = OwnerVoiceprintVerifier(
+            voiceprint_path=config.wake.voiceprint_path,
+            enabled=config.wake.voiceprint_enabled,
+            threshold=config.wake.voiceprint_threshold,
+            sherpa_model_path=config.wake.voiceprint_model_path,
+            sample_rate=config.audio.sample_rate,
         )
         self.hud = PerlaHUD(
             base_dir=base_dir,
@@ -852,6 +863,9 @@ class PerlaLivePTY:
             self.stt.idle_unload_seconds = max(0.0, float(new_cfg.stt.idle_unload_seconds))
         self.kws.threshold = float(new_cfg.wake.kws_threshold)
         self.kws.cooldown_seconds = max(0.0, float(new_cfg.wake.kws_cooldown_seconds))
+        self.kws.kws_engine = (new_cfg.wake.kws_engine or "auto").strip().lower()
+        self.voiceprint.enabled = bool(new_cfg.wake.voiceprint_enabled)
+        self.voiceprint.threshold = float(new_cfg.wake.voiceprint_threshold)
         new_wake_tokens = new_cfg.wake.phrase.strip().split()
         if new_wake_tokens:
             self.stt.wake_prompt = f"{new_cfg.wake.phrase.strip().title()}, {new_wake_tokens[-1].title()}."
@@ -2022,6 +2036,34 @@ class PerlaLivePTY:
             return True
 
         lower = text.lower().strip(" .,!?")
+        if lower in (
+            "voiceprint status",
+            "voice print status",
+            "voice lock status",
+            "check voiceprint",
+            "mera voiceprint",
+            "owner voiceprint status",
+        ):
+            vp = self.voiceprint.status_summary()
+            if vp["active"]:
+                msg = (
+                    f"Owner voiceprint active hai ({vp['engine']}, threshold {vp['threshold']:.2f}, "
+                    f"{vp['sample_count']} sample enrolled)."
+                )
+            elif vp["enrolled"]:
+                msg = (
+                    f"Voiceprint enrolled hai ({vp['sample_count']} samples), par abhi config mein "
+                    "voiceprint_enabled false hai."
+                )
+            else:
+                msg = (
+                    "Abhi owner voiceprint enrolled nahi hai. Terminal mein perla-doctor --enroll-voice "
+                    "run karke enroll kar sakte ho."
+                )
+            self._hud("action", "Perla · Voiceprint", msg)
+            if not self._muted_event.is_set():
+                self._speak_queue.put(msg)
+            return True
         if match_sleep_command(text):
             self._consecutive_empty_follow_ups = 0
             self._reset_turn_timing()
@@ -2077,6 +2119,35 @@ class PerlaLivePTY:
         if p_matched and p_remainder:
             return p_remainder, extra_ms
         return fast_remainder, extra_ms
+
+    def _check_owner_voiceprint(
+        self,
+        audio: np.ndarray,
+        sample_rate: int,
+        *,
+        context: str = "follow_up",
+    ) -> bool:
+        """Gate utterances against the enrolled owner voiceprint when enabled & enrolled."""
+        if not self.voiceprint.enabled or not self.voiceprint.is_enrolled():
+            return True
+        res = self.voiceprint.verify(audio, sr=sample_rate)
+        if res.matched or res.reason in ("too_short", "not_enrolled", "disabled"):
+            return True
+        logger.info(
+            "Voiceprint gate ignored non-owner audio (context=%s, score=%.3f, reason=%s, engine=%s)",
+            context,
+            res.score,
+            res.reason,
+            res.engine,
+        )
+        log_event(
+            "voiceprint_rejected",
+            context=context,
+            score=round(res.score, 3),
+            reason=res.reason,
+            engine=res.engine,
+        )
+        return False
 
     def _prepare_kws_and_wake_model(self) -> bool:
         """Initialize optional streaming KWS model; skip 480MB wake_model when KWS is active."""
@@ -2470,6 +2541,10 @@ class PerlaLivePTY:
                         self._consecutive_empty_follow_ups += 1
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
                         continue
+                    if not self._check_owner_voiceprint(audio, sr, context="follow_up"):
+                        self._consecutive_empty_follow_ups += 1
+                        self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+                        continue
                     preview = self._last_stream_final
                     fin_ms = self._last_stream_finalize_ms or 0.0
                     self._hud("processing", "Perla · Transcribing...", preview or "Typing your prompt...")
@@ -2520,8 +2595,8 @@ class PerlaLivePTY:
                     wake_pre_roll.pop(0)
 
                 if self.kws.is_ready:
-                    kws_hit, kws_score = self.kws.process_frame(chunk)
-                    if not kws_hit:
+                    kws_res = self.kws.process_frame_detailed(chunk)
+                    if not kws_res.triggered:
                         idle_silence_chunks += 1
                         if idle_silence_chunks >= vad_reset_chunks:
                             idle_silence_chunks = 0
@@ -2534,8 +2609,28 @@ class PerlaLivePTY:
                     self._reset_turn_timing()
                     handoff_pre_roll = list(wake_pre_roll)
                     wake_pre_roll.clear()
-                    logger.info("Streaming KWS triggered (score=%.3f)", kws_score)
-                    log_event("kws_wake", score=round(kws_score, 3))
+                    logger.info(
+                        "Streaming KWS triggered (engine=%s, action=%s, keyword=%r, score=%.3f)",
+                        self.kws.active_engine,
+                        kws_res.action,
+                        kws_res.keyword,
+                        kws_res.score,
+                    )
+                    log_event(
+                        "kws_wake",
+                        engine=self.kws.active_engine,
+                        action=kws_res.action,
+                        keyword=kws_res.keyword,
+                        score=round(kws_res.score, 3),
+                    )
+                    if kws_res.action == "sleep":
+                        self._follow_up_event.clear()
+                        self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}"')
+                        continue
+                    if kws_res.action == "stop":
+                        self.trigger_stop_now()
+                        self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}"')
+                        continue
                     if not is_using_builtin_speakers():
                         self.cues.play_wake(blocking=False)
                         self.capture.drain()
@@ -2629,6 +2724,9 @@ class PerlaLivePTY:
                             f"wake_vad_rejected audio_sec={len(audio) / sr:.2f}",
                         )
                         continue
+
+                if not self._check_owner_voiceprint(audio, sr, context="standby"):
+                    continue
 
                 stt_t0 = time.monotonic()
                 text = self.stt.transcribe(audio, sample_rate=sr, fast_wake=True)

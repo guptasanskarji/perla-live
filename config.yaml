@@ -21,6 +21,11 @@ wake:
   model: "hey_perla"
   threshold: 0.5
   inference_framework: "onnx"
+  # Streaming KWS engine: "auto" (sherpa-onnx if present, else openWakeWord, else Whisper),
+  # "sherpa" (zero-training plain-text ~/.perla/keywords.txt), "openwakeword", or "whisper".
+  kws_engine: "auto"
+  keywords_file: "~/.perla/keywords.txt"
+  sherpa_kws_model_dir: null
   # Optional streaming openWakeWord ONNX model (80ms frames, ~0.3% idle CPU, zero 0.75s silence wait).
   # Automatically falls back to Silero VAD + Whisper wake when unset or model file is absent.
   kws_model_path: null
@@ -28,6 +33,12 @@ wake:
   kws_cooldown_seconds: 1.5
   # Skip loading the ~480 MB whisper-small wake_model when a streaming KWS .onnx model is active
   skip_wake_model_when_kws_ready: true
+  # Owner Voiceprint Lock (3D-Speaker CAM++ ONNX or built-in offline DSP MFCC+pitch embedding).
+  # Kept disabled until enrolled via `perla-doctor --enroll-voice` so users are never locked out.
+  voiceprint_enabled: false
+  voiceprint_path: "~/.perla/voiceprint.npy"
+  voiceprint_threshold: 0.72
+  voiceprint_model_path: null
 
 stt:
   # Engine options:

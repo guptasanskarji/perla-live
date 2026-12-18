@@ -33,10 +33,17 @@ class WakeConfig:
     model: str = "hey_perla"
     threshold: float = 0.5
     inference_framework: str = "onnx"
+    kws_engine: str = "auto"
+    keywords_file: str = "~/.perla/keywords.txt"
+    sherpa_kws_model_dir: Optional[str] = None
     kws_model_path: Optional[str] = None
     kws_threshold: float = 0.5
     kws_cooldown_seconds: float = 1.5
     skip_wake_model_when_kws_ready: bool = True
+    voiceprint_enabled: bool = False
+    voiceprint_path: str = "~/.perla/voiceprint.npy"
+    voiceprint_threshold: float = 0.72
+    voiceprint_model_path: Optional[str] = None
 
 
 @dataclass
