@@ -40,6 +40,7 @@ from perla.utils.model_provisioner import (
     discover_kws_model_dir,
     discover_voiceprint_model_path,
     get_models_dir,
+    is_valid_kws_model_dir,
     provision_models,
 )
 from perla.utils.notes_timers import NotesAndTimersManager
@@ -84,7 +85,7 @@ def _check_kws_and_voiceprint(cfg: PerlaConfig) -> dict[str, Any]:
         if cfg.wake.sherpa_kws_model_dir
         else discover_kws_model_dir()
     )
-    kws_model_ready = bool(kws_dir is not None and kws_dir.is_dir())
+    kws_model_ready = bool(kws_dir is not None and is_valid_kws_model_dir(kws_dir))
     vp_model_path = (
         Path(cfg.wake.voiceprint_model_path).expanduser()
         if cfg.wake.voiceprint_model_path

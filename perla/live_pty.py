@@ -1285,6 +1285,8 @@ class PerlaLivePTY:
 
     def _restart_capture_safely(self, reason: str) -> bool:
         """Restart microphone capture cleanly on the voice thread (with fallback for mocks)."""
+        if self._stop_event.is_set():
+            return False
         self._reset_wake_detectors()
         try:
             if hasattr(self.capture, "restart"):
@@ -1460,18 +1462,24 @@ class PerlaLivePTY:
                 dry_run=dr,
             )
         elif action == "capture_screen":
-            threading.Thread(
-                target=self._handle_screen_request,
-                args=("Check what is on my screen and help with anything important.",),
-                name="perla-screen",
-                daemon=True,
-            ).start()
+            if not self._stop_event.is_set():
+                self._register_worker_thread(
+                    threading.Thread(
+                        target=self._handle_screen_request,
+                        args=("Check what is on my screen and help with anything important.",),
+                        name="perla-screen",
+                        daemon=True,
+                    )
+                ).start()
         elif action == "run_diagnostics":
-            threading.Thread(
-                target=self._handle_diagnostics_request,
-                name="perla-diagnostics",
-                daemon=True,
-            ).start()
+            if not self._stop_event.is_set():
+                self._register_worker_thread(
+                    threading.Thread(
+                        target=self._handle_diagnostics_request,
+                        name="perla-diagnostics",
+                        daemon=True,
+                    )
+                ).start()
         elif action == "quit":
             self._stop_event.set()
 
@@ -1656,7 +1664,12 @@ class PerlaLivePTY:
                     if not first_clause_seen and not self._muted_event.is_set() and not self._stop_event.is_set():
                         self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}"')
 
-        threading.Thread(target=_worker, name="perla-vision-turn", daemon=True).start()
+        if self._stop_event.is_set():
+            self._stream_turn_active.clear()
+            return
+        self._register_worker_thread(
+            threading.Thread(target=_worker, name="perla-vision-turn", daemon=True)
+        ).start()
 
     def _handle_screen_request(self, user_text: str) -> None:
         """Run Vision Privacy Guard first, then inspect screen via multimodal VisionClient or PTY file-path."""
@@ -1902,7 +1915,14 @@ class PerlaLivePTY:
                     if not first_clause_seen and not self._muted_event.is_set() and not self._stop_event.is_set():
                         self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}"')
 
-        threading.Thread(target=_worker, name="perla-brain-turn", daemon=True).start()
+        if self._stop_event.is_set():
+            if bc_timer is not None:
+                bc_timer.cancel()
+            self._stream_turn_active.clear()
+            return
+        self._register_worker_thread(
+            threading.Thread(target=_worker, name="perla-brain-turn", daemon=True)
+        ).start()
 
     def _resolve_agy_transcript_path(self) -> Optional[Path]:
         if self._transcript_path is not None:
@@ -3781,6 +3801,9 @@ class PerlaLivePTY:
                 threading.Thread(target=self._transcript_watcher, name="perla-watch", daemon=True)
             ).start()
 
+            if self._stop_event.is_set():
+                return
+
             if self.telegram_bridge is not None:
                 self.telegram_bridge.start()
             if self.dashboard is not None:
@@ -3800,6 +3823,8 @@ class PerlaLivePTY:
                 threading.Thread(target=self._config_watcher, name="perla-config", daemon=True),
             ]
             for t in threads:
+                if self._stop_event.is_set():
+                    return
                 self._register_worker_thread(t).start()
         except Exception as e:
             logger.warning("Perla voice stack startup failed: %s", e)
@@ -3849,13 +3874,30 @@ class PerlaLivePTY:
 
         # Join worker threads BEFORE returning to Py_FinalizeEx / sounddevice Pa_Terminate()
         # so no background thread can invoke PortAudio/cffi after C library teardown (SIGSEGV).
+        # Drain in up to 3 bounded passes so workers spawned mid-teardown are also joined.
         cur = threading.current_thread()
-        with self._worker_threads_lock:
-            workers = list(self._worker_threads)
-            self._worker_threads.clear()
-        for t in workers:
-            if t is not cur and t.is_alive():
-                t.join(timeout=1.5)
+        for _ in range(3):
+            with self._worker_threads_lock:
+                workers = [t for t in self._worker_threads if t is not cur]
+                self._worker_threads.clear()
+            live_workers = [t for t in workers if t.is_alive()]
+            if not live_workers:
+                break
+            for t in live_workers:
+                if t is not cur and t.is_alive():
+                    t.join(timeout=1.5)
+
+        # Final post-join audio teardown: guarantees no worker thread reopened PortAudio
+        # between the initial stop() and worker exit before Py_FinalizeEx / Pa_Terminate().
+        try:
+            self.capture.stop()
+        except Exception:
+            pass
+        try:
+            self.playback.stop()
+        except Exception:
+            pass
+        MacOSFallbackTTS.stop()
 
         if self.log_maintainer is not None:
             self.log_maintainer.stop()

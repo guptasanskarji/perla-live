@@ -14,6 +14,7 @@ from perla.audio.sherpa_kws import (
     SherpaKWSDetector,
     SherpaKWSResult,
 )
+from perla.utils.model_provisioner import discover_kws_model_dir
 
 logger = logging.getLogger(__name__)
 
@@ -132,10 +133,16 @@ class StreamingWakeWordDetector:
                 return True
             if not p.is_absolute() and self.base_dir is not None and (self.base_dir / p).is_dir():
                 return True
-        default_dirs = [Path.home() / ".perla" / "models" / "sherpa-kws"]
+        if discover_kws_model_dir() is not None:
+            return True
         if self.base_dir is not None:
-            default_dirs.insert(0, self.base_dir / "models" / "sherpa-kws")
-        return any((d / "tokens.txt").is_file() for d in default_dirs)
+            base_dirs = (
+                self.base_dir / "models" / "sherpa-kws",
+                self.base_dir / "models" / "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01",
+            )
+            if any((d / "tokens.txt").is_file() for d in base_dirs):
+                return True
+        return False
 
     def _load_sherpa(self) -> bool:
         if self._sherpa_injected is not None:

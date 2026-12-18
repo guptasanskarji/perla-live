@@ -341,7 +341,7 @@ class DashboardServer:
             "tts_engine": self.config.tts.engine,
             "pending_todos": pending_todos,
             "latency_turns": int(lat.get("count", 0)),
-            "voiceprint_active": vp.status_summary()["active"],
+            "voiceprint_active": bool(self.config.wake.voiceprint_enabled and vp.is_enrolled()),
         }
 
     def _get_overview(self) -> dict[str, Any]:

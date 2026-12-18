@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import importlib.machinery
 import io
 import json
 import re
+import sys
 import tarfile
 import threading
 import time
@@ -26,6 +28,7 @@ from perla.audio.sherpa_kws import (
     _tokenize_phrase_for_model,
 )
 from perla.audio.voiceprint import OwnerVoiceprintVerifier
+from perla.audio.wake_word import StreamingWakeWordDetector
 from perla.config import load_config
 from perla.doctor import _check_kws_and_voiceprint, _check_smart_turn, _setup_models_cli
 from perla.stt.smart_turn import SmartTurnDetector
@@ -74,11 +77,13 @@ class _LocalArtifactServer:
         self,
         routes: dict[str, bytes],
         *,
+        redirects: dict[str, str] | None = None,
         delay_s: float = 0.0,
         gate: threading.Event | None = None,
         entered: threading.Event | None = None,
     ) -> None:
         self.routes = dict(routes)
+        self.redirects = dict(redirects or {})
         self.delay_s = float(delay_s)
         self.gate = gate
         self.entered = entered
@@ -101,6 +106,15 @@ class _LocalArtifactServer:
                     srv.gate.wait(timeout=3.0)
                 if srv.delay_s > 0:
                     time.sleep(srv.delay_s)
+                redirect_to = srv.redirects.get(self.path)
+                if redirect_to is not None:
+                    with srv._lock:
+                        srv.hits[self.path] = srv.hits.get(self.path, 0) + 1
+                    self.send_response(302)
+                    self.send_header("Location", redirect_to)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 payload = srv.routes.get(self.path)
                 with srv._lock:
                     srv.hits[self.path] = srv.hits.get(self.path, 0) + 1
@@ -401,6 +415,83 @@ class TestProvisionerE2EAndSecurity:
             assert not (tmp_path / "evil.txt").exists()
             assert not (tmp_path.parent / "evil.txt").exists()
 
+    def test_http_302_redirect_downgrade_rejected_and_empty_sha256_fail_closed(self, tmp_path: Path):
+        payload = b"SMART_TURN_REAL_BYTES" * 8
+        models_dir = tmp_path / "models_sec"
+        with _LocalArtifactServer(
+            {"/good.onnx": payload},
+            redirects={"/downgrade.onnx": "http://evil.example/model.onnx"},
+        ) as srv:
+            # 1) Real 302 redirect downgrade -> http://evil.example/model.onnx is hard-rejected
+            redirect_spec = {
+                "smart_turn": NeuralModelSpec(
+                    key="smart_turn",
+                    cli_key="smart-turn",
+                    name="Redirect Smart Turn",
+                    url=f"{srv.base_url}/downgrade.onnx",
+                    filename="smart-turn-v3.2-cpu.onnx",
+                    target_name="smart-turn-v3.2-cpu.onnx",
+                    size_bytes=len(payload),
+                    sha256=hashlib.sha256(payload).hexdigest(),
+                    archive=False,
+                    license="BSD-2-Clause",
+                    description="302 downgrade test",
+                )
+            }
+            res_redir = provision_models(
+                ["smart-turn"],
+                models_dir=models_dir,
+                specs=redirect_spec,
+                allow_http_localhost=True,
+            )
+            assert srv.hits.get("/downgrade.onnx") == 1
+            assert len(res_redir) == 1
+            assert res_redir[0].ok is False
+            assert res_redir[0].status == "failed"
+            assert "non-https" in res_redir[0].message.lower()
+            assert list(models_dir.iterdir()) == []
+
+            # 2) Empty expected_sha256 fails closed (never skips SHA-256 verification)
+            empty_sha_spec = {
+                "smart_turn": NeuralModelSpec(
+                    key="smart_turn",
+                    cli_key="smart-turn",
+                    name="No-Hash Smart Turn",
+                    url=f"{srv.base_url}/good.onnx",
+                    filename="smart-turn-v3.2-cpu.onnx",
+                    target_name="smart-turn-v3.2-cpu.onnx",
+                    size_bytes=len(payload),
+                    sha256="",
+                    archive=False,
+                    license="BSD-2-Clause",
+                    description="fail-closed sha256 test",
+                )
+            }
+            res_empty = provision_models(
+                ["smart-turn"],
+                models_dir=models_dir,
+                specs=empty_sha_spec,
+                allow_http_localhost=True,
+            )
+            assert len(res_empty) == 1
+            assert res_empty[0].ok is False
+            assert res_empty[0].status == "failed"
+            assert "sha-256" in res_empty[0].message.lower()
+            assert list(models_dir.iterdir()) == []
+
+        # 3) doctor._check_kws_and_voiceprint() validates explicit sherpa_kws_model_dir via is_valid_kws_model_dir
+        empty_kws_dir = tmp_path / "empty_kws_dir"
+        empty_kws_dir.mkdir()
+        cfg_path = tmp_path / "doctor_kws.yaml"
+        cfg_path.write_text(
+            f"ui:\n  enabled: false\nwake:\n  sherpa_kws_model_dir: {json.dumps(str(empty_kws_dir))}\n",
+            encoding="utf-8",
+        )
+        cfg = load_config(cfg_path)
+        chk = _check_kws_and_voiceprint(cfg)
+        assert chk["ok"] is True
+        assert "kws_model=missing" in chk["detail"]
+
 
 class TestKWSBPECompilerAndAutoDiscovery:
     def _make_bpe_kws_dir(self, model_dir: Path) -> Path:
@@ -575,6 +666,126 @@ class TestKWSBPECompilerAndAutoDiscovery:
 
         st_chk = _check_smart_turn(cfg, tmp_path)
         assert st_chk["ok"] is True
+
+    def test_streaming_wake_word_detector_auto_discovers_provisioned_kws_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        iso_models = model_provisioner.get_models_dir()
+        kws_dir = self._make_bpe_kws_dir(iso_models / NEURAL_MODELS["kws"].target_name)
+
+        captured: dict = {}
+        fake_sherpa = types.ModuleType("sherpa_onnx")
+        fake_sherpa.__spec__ = importlib.machinery.ModuleSpec("sherpa_onnx", loader=None)
+
+        def _fake_spotter(**kwargs):
+            captured.update(kwargs)
+            return types.SimpleNamespace(create_stream=lambda: object())
+
+        fake_sherpa.KeywordSpotter = _fake_spotter  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_sherpa)
+
+        det = StreamingWakeWordDetector(
+            kws_engine="auto",
+            sherpa_model_dir=None,
+            keywords_file=tmp_path / "keywords.txt",
+        )
+        assert det.load() is True
+        assert det.is_ready is True
+        assert det.active_engine == "sherpa"
+        assert det.resolved_path == kws_dir
+        assert captured["tokens"] == str(kws_dir / "tokens.txt")
+
+        # Also verify base_dir/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01 discovery
+        empty_models = tmp_path / "empty_models"
+        empty_models.mkdir()
+        monkeypatch.setattr(model_provisioner, "DEFAULT_MODELS_DIR", empty_models)
+        base_dir = tmp_path / "repo"
+        repo_kws_dir = self._make_bpe_kws_dir(base_dir / "models" / NEURAL_MODELS["kws"].target_name)
+        captured.clear()
+
+        det_repo = StreamingWakeWordDetector(
+            kws_engine="auto",
+            sherpa_model_dir=None,
+            base_dir=base_dir,
+            keywords_file=tmp_path / "keywords_repo.txt",
+        )
+        assert det_repo.load() is True
+        assert det_repo.active_engine == "sherpa"
+        assert det_repo.resolved_path == repo_kws_dir
+        assert captured["tokens"] == str(repo_kws_dir / "tokens.txt")
+
+    def test_status_summary_and_dashboard_heartbeat_never_load_campplus_onnx(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        iso_models = model_provisioner.get_models_dir()
+        iso_models.mkdir(parents=True, exist_ok=True)
+        vp_file = iso_models / NEURAL_MODELS["voiceprint"].target_name
+        vp_file.write_bytes(b"campp-onnx-model-bytes")
+
+        extractor_calls: list[object] = []
+        fake_sherpa = types.ModuleType("sherpa_onnx")
+        fake_sherpa.__spec__ = importlib.machinery.ModuleSpec("sherpa_onnx", loader=None)
+
+        def _boom_extractor(*args, **kwargs):
+            extractor_calls.append((args, kwargs))
+            raise AssertionError("SpeakerEmbeddingExtractor must NEVER be constructed during status/heartbeat")
+
+        fake_sherpa.SpeakerEmbeddingExtractorConfig = lambda **kw: kw  # type: ignore[attr-defined]
+        fake_sherpa.SpeakerEmbeddingExtractor = _boom_extractor  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_sherpa)
+
+        ensure_calls = {"n": 0}
+        orig_ensure = OwnerVoiceprintVerifier._ensure_sherpa_extractor
+
+        def _spy_ensure(self_vp):
+            ensure_calls["n"] += 1
+            return orig_ensure(self_vp)
+
+        monkeypatch.setattr(OwnerVoiceprintVerifier, "_ensure_sherpa_extractor", _spy_ensure)
+
+        vp_path = tmp_path / "voiceprint.npy"
+        vp = OwnerVoiceprintVerifier(
+            voiceprint_path=vp_path,
+            enabled=True,
+            sherpa_model_path=None,
+            extractor_factory=lambda p: _boom_extractor(p),
+        )
+        summary = vp.status_summary()
+        assert summary["enrolled"] is False
+        assert summary["active"] is False
+        assert summary["engine"] == "sherpa_campplus"
+        assert ensure_calls["n"] == 0
+        assert extractor_calls == []
+        assert vp._sherpa_extractor is None
+
+        # DashboardServer._build_heartbeat_payload() must also NEVER initialize ONNX
+        cfg_path = tmp_path / "config_hb.yaml"
+        cfg_path.write_text("ui:\n  enabled: false\nwake:\n  voiceprint_enabled: true\n", encoding="utf-8")
+        cfg = load_config(cfg_path)
+        paths = DashboardPaths(
+            config_path=cfg_path,
+            memory_dir=tmp_path / "memory",
+            tasks_state_path=tmp_path / "tasks_state.json",
+            mcp_config_path=tmp_path / "mcp_servers.json",
+            meetings_dir=tmp_path / "meetings",
+            secrets_path=tmp_path / "secrets.env",
+            voiceprint_path=vp_path,
+            routines_path=tmp_path / "routines.yaml",
+            latency_path=tmp_path / "latency.jsonl",
+            models_dir=iso_models,
+        )
+        dash = DashboardServer(config_path=cfg_path, config=cfg, port=0, paths=paths)
+        hb_unenrolled = dash._build_heartbeat_payload()
+        assert hb_unenrolled["voiceprint_active"] is False
+        assert ensure_calls["n"] == 0
+        assert extractor_calls == []
+
+        vec = np.ones(192, dtype=np.float32)
+        np.save(vp_path, vec / np.linalg.norm(vec))
+        hb_enrolled = dash._build_heartbeat_payload()
+        assert hb_enrolled["voiceprint_active"] is True
+        assert ensure_calls["n"] == 0
+        assert extractor_calls == []
 
 
 class TestDoctorCLIAndDashboardModelsAPI:

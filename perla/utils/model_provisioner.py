@@ -369,9 +369,10 @@ def _download_and_verify(
                     on_chunk(downloaded, total_bytes)
 
     digest = hasher.hexdigest().lower()
-    if expected_sha256 and digest != expected_sha256.lower():
+    expected_clean = (expected_sha256 or "").strip().lower()
+    if not expected_clean or digest != expected_clean:
         raise ValueError(
-            f"SHA-256 mismatch: expected {expected_sha256.lower()}, got {digest}"
+            f"SHA-256 mismatch: expected {expected_clean or '<empty>'}, got {digest}"
         )
     return downloaded, digest
 

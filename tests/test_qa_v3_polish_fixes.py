@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -531,3 +532,124 @@ class TestCleanShutdownWorkerJoin:
         assert exited.is_set()
         assert not t.is_alive()
         assert app._barge_in_event.is_set()
+
+    def test_shutdown_blocks_capture_restart_joins_adhoc_threads_and_stops_audio_post_join(self, tmp_path: Path):
+        """Regression for P2-01: stop guard on capture restart, ad-hoc thread registration,
+        multi-pass join drain, and post-join capture.stop()/playback.stop() ordering."""
+        from perla.config import load_config
+        from perla.live_pty import PerlaLivePTY
+
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text("ui:\n  enabled: false\nconversation:\n  vad_enabled: false\n")
+        cfg = load_config(str(cfg_path))
+        app = PerlaLivePTY(cfg, tmp_path, backend="auto", config_path=cfg_path)
+
+        events: list[str] = []
+
+        class _OrderedCapture:
+            restart_calls = 0
+            start_calls = 0
+
+            def restart(self) -> None:
+                self.restart_calls += 1
+
+            def start(self) -> None:
+                self.start_calls += 1
+
+            def stop(self) -> None:
+                events.append("capture_stop")
+
+            def drain(self) -> None:
+                return
+
+        class _OrderedPlayback:
+            def stop(self) -> None:
+                events.append("playback_stop")
+
+        app.capture = _OrderedCapture()  # type: ignore[assignment]
+        app.playback = _OrderedPlayback()  # type: ignore[assignment]
+
+        screen_started = threading.Event()
+        diag_started = threading.Event()
+        vision_started = threading.Event()
+        brain_started = threading.Event()
+        child_exited = threading.Event()
+
+        def _fake_screen(_prompt: str) -> None:
+            screen_started.set()
+            app._stop_event.wait(timeout=3.0)
+
+            def _pass2_child() -> None:
+                time.sleep(0.03)
+                events.append("pass2_child_exit")
+                child_exited.set()
+
+            app._register_worker_thread(
+                threading.Thread(target=_pass2_child, name="perla-pass2-child", daemon=True)
+            ).start()
+            events.append("screen_exit")
+
+        def _fake_diag() -> str:
+            diag_started.set()
+            app._stop_event.wait(timeout=3.0)
+            time.sleep(0.03)
+            events.append("diag_exit")
+            return ""
+
+        class _SlowVision:
+            def analyze_image(self, *_a, **_kw):
+                vision_started.set()
+                app._stop_event.wait(timeout=3.0)
+                time.sleep(0.02)
+                events.append("vision_exit")
+                return types.SimpleNamespace(error=None)
+
+        class _SlowBrain:
+            def respond(self, *_a, **_kw):
+                brain_started.set()
+                app._stop_event.wait(timeout=3.0)
+                time.sleep(0.02)
+                events.append("brain_exit")
+                return types.SimpleNamespace(error=None)
+
+            def close(self) -> None:
+                return
+
+        app._handle_screen_request = _fake_screen  # type: ignore[method-assign]
+        app._handle_diagnostics_request = _fake_diag  # type: ignore[method-assign]
+        app.vision = _SlowVision()  # type: ignore[assignment]
+        app.brain = _SlowBrain()  # type: ignore[assignment]
+        app.config.brain.backchannels_enabled = False
+
+        app.handle_hud_action("capture_screen")
+        app.handle_hud_action("run_diagnostics")
+        app._start_standalone_vision_turn("what is this", b"jpeg-bytes")
+        app._start_standalone_turn("hello")
+
+        assert screen_started.wait(timeout=2.0)
+        assert diag_started.wait(timeout=2.0)
+        assert vision_started.wait(timeout=2.0)
+        assert brain_started.wait(timeout=2.0)
+
+        with app._worker_threads_lock:
+            reg_names = {t.name for t in app._worker_threads}
+        assert {"perla-screen", "perla-diagnostics", "perla-vision-turn", "perla-brain-turn"}.issubset(reg_names)
+
+        app._cleanup_runtime()
+
+        assert child_exited.is_set()
+        for marker in ("screen_exit", "diag_exit", "vision_exit", "brain_exit", "pass2_child_exit"):
+            assert marker in events
+        last_worker_exit = max(
+            events.index(m)
+            for m in ("screen_exit", "diag_exit", "vision_exit", "brain_exit", "pass2_child_exit")
+        )
+        last_capture_stop = len(events) - 1 - events[::-1].index("capture_stop")
+        last_playback_stop = len(events) - 1 - events[::-1].index("playback_stop")
+        assert last_capture_stop > last_worker_exit
+        assert last_playback_stop > last_worker_exit
+
+        assert app._stop_event.is_set()
+        assert app._restart_capture_safely(reason="stalled") is False
+        assert app.capture.restart_calls == 0
+        assert app.capture.start_calls == 0

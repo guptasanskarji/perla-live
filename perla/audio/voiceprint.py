@@ -6,6 +6,7 @@ with metadata in `~/.perla/voiceprint.json` (100% offline, zero cloud uploads).
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import math
@@ -500,6 +501,18 @@ class OwnerVoiceprintVerifier:
         self._meta = {}
         return removed
 
+    def _probe_available_engine(self) -> str:
+        """Lightweight metadata/spec probe for engine status without initializing ONNX."""
+        if self._sherpa_extractor is not None:
+            return "sherpa_campplus"
+        try:
+            sherpa_spec = importlib.util.find_spec("sherpa_onnx")
+        except (ValueError, ImportError):
+            sherpa_spec = None
+        if sherpa_spec is not None and self._resolve_sherpa_model() is not None:
+            return "sherpa_campplus"
+        return "dsp_mfcc"
+
     def status_summary(self) -> dict[str, Any]:
         """Return a clean diagnostic summary for CLI, voice command, and local dashboard."""
         enrolled = self.is_enrolled()
@@ -507,7 +520,7 @@ class OwnerVoiceprintVerifier:
             "enrolled": enrolled,
             "enabled": bool(self.enabled),
             "active": bool(self.enabled and enrolled),
-            "engine": str(self._meta.get("engine") or self.active_engine),
+            "engine": str(self._meta.get("engine") or self._probe_available_engine()),
             "threshold": round(float(self.threshold), 3),
             "sample_count": int(self._meta.get("sample_count", 0)) if enrolled else 0,
             "enrolled_at": str(self._meta.get("enrolled_at", "")) if enrolled else "",
