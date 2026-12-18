@@ -150,9 +150,8 @@ gateway:
       kind: "agy"
       binary: "agy"
       persistent_stream: true
+      # Optional: pin your own agy conversation locally via PERLA_AGY_CONVERSATION in ~/.perla/secrets.env
       extra_args:
-        - "--conversation"
-        - "dbc2dacc-d87a-4516-8b93-e8612b4c313f"
         - "--model"
         - "gemini-4-neon-high"
         - "--mode"

@@ -61,6 +61,7 @@ from perla.audio.vad import SileroVAD
 from perla.audio.voiceprint import OwnerVoiceprintVerifier
 from perla.audio.wake_word import StreamingWakeWordDetector
 from perla.brain import StandaloneBrain, is_standalone_backend
+from perla.brain.providers import load_secrets_env
 from perla.bridge import TelegramBridge, build_bridge_from_config, is_agy_failure_response
 from perla.config import PerlaConfig, load_config
 from perla.gateway.claude_watcher import ClaudeTranscriptWatcher
@@ -139,13 +140,47 @@ def _get_tty_winsize() -> tuple[int, int]:
 
 
 def _extract_agy_conversation_id(config: PerlaConfig) -> Optional[str]:
-    """Read configured --conversation ID from config.yaml agy backend."""
+    """Read pinned `agy` conversation ID from `config.yaml` or `PERLA_AGY_CONVERSATION` (env / `~/.perla/secrets.env`)."""
     agy_cfg = config.gateway.backends.get("agy") or {}
     extra = list(agy_cfg.get("extra_args") or [])
     for i, arg in enumerate(extra):
         if arg in ("--conversation", "-r", "--resume") and i + 1 < len(extra):
-            return extra[i + 1]
+            val = str(extra[i + 1]).strip()
+            if val:
+                return val
+    env_val = (os.environ.get("PERLA_AGY_CONVERSATION") or "").strip()
+    if env_val:
+        return env_val
+    try:
+        sec_val = (load_secrets_env().get("PERLA_AGY_CONVERSATION") or "").strip()
+        if sec_val:
+            return sec_val
+    except Exception:
+        pass
     return None
+
+
+def _discover_latest_agy_transcript(since_epoch: float = 0.0) -> Optional[Path]:
+    """Find the most recently modified `agy` transcript.jsonl created/updated after `since_epoch`."""
+    brain_dir = Path.home() / ".gemini/antigravity-cli/brain"
+    if not brain_dir.is_dir():
+        return None
+    best_path: Optional[Path] = None
+    best_mtime = since_epoch
+    try:
+        for child in brain_dir.iterdir():
+            cand = child / ".system_generated/logs/transcript.jsonl"
+            try:
+                if cand.is_file():
+                    mtime = cand.stat().st_mtime
+                    if mtime >= best_mtime:
+                        best_mtime = mtime
+                        best_path = cand
+            except OSError:
+                continue
+    except OSError:
+        return None
+    return best_path
 
 
 def _build_interactive_cmd(config: PerlaConfig, backend: str) -> list[str]:
@@ -157,6 +192,7 @@ def _build_interactive_cmd(config: PerlaConfig, backend: str) -> list[str]:
     if backend == "agy":
         cmd = [bin_path]
         extra = list(spec.get("extra_args") or [])
+        has_conv = any(a in ("--conversation", "-r", "--resume") for a in extra)
         # Pass conversation, model, mode — omit print-only flags like --disable-slash-commands
         skip_next = False
         for arg in extra:
@@ -169,6 +205,10 @@ def _build_interactive_cmd(config: PerlaConfig, backend: str) -> list[str]:
                 skip_next = True
                 continue
             cmd.append(arg)
+        if not has_conv:
+            conv_id = _extract_agy_conversation_id(config)
+            if conv_id:
+                cmd.extend(["--conversation", conv_id])
         return cmd
 
     if backend == "claude":
@@ -1809,14 +1849,17 @@ class PerlaLivePTY:
     def _resolve_agy_transcript_path(self) -> Optional[Path]:
         if self._transcript_path is not None:
             return self._transcript_path
-        if not self.conversation_id:
-            return None
-        return (
-            Path.home()
-            / ".gemini/antigravity-cli/brain"
-            / self.conversation_id
-            / ".system_generated/logs/transcript.jsonl"
-        )
+        if self.conversation_id:
+            return (
+                Path.home()
+                / ".gemini/antigravity-cli/brain"
+                / self.conversation_id
+                / ".system_generated/logs/transcript.jsonl"
+            )
+        discovered = _discover_latest_agy_transcript(since_epoch=getattr(self, "_started_epoch", 0.0))
+        if discovered is not None:
+            self._transcript_path = discovered
+        return discovered
 
     def _is_agy_pty_active(self) -> bool:
         if self.is_standalone or self.backend != "agy" or self._stop_event.is_set():
@@ -2224,7 +2267,12 @@ class PerlaLivePTY:
                 time.sleep(0.25)
             return
 
+        self._started_epoch = time.time() - 2.0
         transcript = self._resolve_agy_transcript_path()
+        # Wait lazily for brand-new unpinned `agy` sessions to create their first transcript.jsonl
+        while transcript is None and not self._stop_event.is_set():
+            time.sleep(0.5)
+            transcript = self._resolve_agy_transcript_path()
         if transcript is None:
             return
         # Start from end of existing transcript so we don't speak old history

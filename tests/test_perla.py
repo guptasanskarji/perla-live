@@ -825,3 +825,38 @@ class TestNotesAndTimers:
         assert app.notes_timers.active_timer_count == 1
         assert app._handle_quick_command("cancel timer") is True
         assert app.notes_timers.active_timer_count == 0
+
+
+class TestOpenSourceAgyConversationPortability:
+    def test_repo_config_has_no_hardcoded_personal_conversation_id(self):
+        repo_cfg = Path(__file__).resolve().parent.parent / "config.yaml"
+        raw = yaml.safe_load(repo_cfg.read_text(encoding="utf-8"))
+        extra = list(((raw.get("gateway") or {}).get("backends") or {}).get("agy", {}).get("extra_args") or [])
+        assert "--conversation" not in extra
+        assert "dbc2dacc-d87a-4516-8b93-e8612b4c313f" not in extra
+
+    def test_agy_conversation_env_override_and_latest_transcript_discovery(self, tmp_path: Path, monkeypatch):
+        from perla.live_pty import (
+            _build_interactive_cmd,
+            _discover_latest_agy_transcript,
+            _extract_agy_conversation_id,
+        )
+
+        cfg = load_config(str(Path(__file__).resolve().parent.parent / "config.yaml"))
+        monkeypatch.setattr("perla.live_pty.load_secrets_env", lambda: {})
+        monkeypatch.delenv("PERLA_AGY_CONVERSATION", raising=False)
+        assert _extract_agy_conversation_id(cfg) is None
+        assert "--conversation" not in _build_interactive_cmd(cfg, "agy")
+
+        monkeypatch.setenv("PERLA_AGY_CONVERSATION", "conv-user-123")
+        assert _extract_agy_conversation_id(cfg) == "conv-user-123"
+        cmd = _build_interactive_cmd(cfg, "agy")
+        assert "--conversation" in cmd and "conv-user-123" in cmd
+
+        fake_home = tmp_path / "home"
+        t_dir = fake_home / ".gemini/antigravity-cli/brain/auto-conv/.system_generated/logs"
+        t_dir.mkdir(parents=True)
+        t_file = t_dir / "transcript.jsonl"
+        t_file.write_text('{"step":"ok"}\n', encoding="utf-8")
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        assert _discover_latest_agy_transcript(since_epoch=0.0) == t_file
