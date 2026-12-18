@@ -3917,7 +3917,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
             "perla-live — Hands-free 'Hey Perla' voice + HUD wrapping interactive agy/claude PTY "
-            "or running the built-in Standalone Streaming Brain (auto/groq/gemini/nvidia/ollama)"
+            "or running the built-in Standalone Streaming Brain (auto/groq/gemini/nvidia/ollama/apple-fm)"
         ),
         prog="perla-live",
     )
@@ -3932,7 +3932,7 @@ def main() -> None:
         default=None,
         help=(
             "Backend to use: PTY CLI ('agy', 'claude') or Standalone Streaming Brain "
-            "('auto', 'groq', 'gemini', 'nvidia', 'ollama', 'openai-compat'; default from config.yaml: agy)"
+            "('auto', 'groq', 'gemini', 'nvidia', 'ollama', 'openai-compat', 'apple-fm'; default from config.yaml: agy)"
         ),
     )
     parser.add_argument(

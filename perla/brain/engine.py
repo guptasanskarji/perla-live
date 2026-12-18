@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+from perla.brain.apple_fm import AppleFoundationModelsClient
 from perla.brain.clause_splitter import ClauseSplitter
 from perla.brain.providers import (
     ResolvedProvider,
@@ -65,7 +66,9 @@ class StandaloneBrain:
         self,
         config: Optional[BrainConfig] = None,
         *,
+        provider: Optional[str] = None,
         client: Optional[OpenAICompatStreamingClient] = None,
+        apple_fm_client: Optional[AppleFoundationModelsClient] = None,
         tools: Optional[BrainToolRegistry] = None,
         session: Optional[BrainSession] = None,
         memory: Optional[PersonalMemoryManager] = None,
@@ -76,13 +79,20 @@ class StandaloneBrain:
         max_memory_chars: int = 320,
         environ: Optional[dict[str, str]] = None,
         ollama_probe: Optional[Callable[[str], bool]] = None,
+        apple_fm_probe: Optional[Callable[[], bool]] = None,
         mcp_manager: Optional[MCPManager] = None,
         rag_index: Optional[Any] = None,
     ) -> None:
-        self.config = config or BrainConfig()
+        if config is None:
+            self.config = BrainConfig(provider=provider) if provider else BrainConfig()
+            self._default_provider_override: Optional[str] = None
+        else:
+            self.config = config
+            self._default_provider_override = provider
         self.memory = memory or PersonalMemoryManager()
         self.notes_timers = notes_timers or NotesAndTimersManager()
         self.client = client or OpenAICompatStreamingClient()
+        self._apple_fm_client = apple_fm_client
         self.tools = tools or BrainToolRegistry(
             memory=self.memory,
             notes_timers=self.notes_timers,
@@ -100,18 +110,31 @@ class StandaloneBrain:
         self.max_memory_chars = max_memory_chars
         self._environ = environ
         self._ollama_probe = ollama_probe
+        self._apple_fm_probe = apple_fm_probe
+
+    def _get_apple_fm_client(self) -> AppleFoundationModelsClient:
+        if self._apple_fm_client is None:
+            self._apple_fm_client = AppleFoundationModelsClient()
+        return self._apple_fm_client
 
     def close(self) -> None:
-        """Release any managed MCP server subprocesses cleanly."""
+        """Release any managed MCP server or Apple FoundationModels subprocesses cleanly."""
+        if self._apple_fm_client is not None:
+            try:
+                self._apple_fm_client.close()
+            except Exception:
+                pass
         self.tools.close()
 
     def get_provider_chain(self, provider_override: Optional[str] = None) -> list[ResolvedProvider]:
+        effective = provider_override if provider_override is not None else self._default_provider_override
         return resolve_provider_chain(
             self.config,
-            requested=provider_override,
+            requested=effective,
             secrets_path=self.config.secrets_file,
             environ=self._environ,
             ollama_probe=self._ollama_probe,
+            apple_fm_probe=self._apple_fm_probe,
         )
 
     def _emit_fallback(
@@ -234,16 +257,24 @@ class StandaloneBrain:
                             if on_clause is not None:
                                 on_clause(clause)
 
-                    stream_res = self.client.stream_chat(
-                        provider,
-                        messages,
-                        tools=tool_schemas,
-                        temperature=self.config.temperature,
-                        max_tokens=self.config.max_tokens,
-                        timeout=self.config.timeout_seconds,
-                        on_token=_handle_token,
-                        cancel_event=cancel_event,
-                    )
+                    if provider.name == "apple-fm":
+                        stream_res = self._get_apple_fm_client().stream_chat(
+                            messages,
+                            on_delta=_handle_token,
+                            cancel_event=cancel_event,
+                            timeout=self.config.timeout_seconds,
+                        )
+                    else:
+                        stream_res = self.client.stream_chat(
+                            provider,
+                            messages,
+                            tools=tool_schemas,
+                            temperature=self.config.temperature,
+                            max_tokens=self.config.max_tokens,
+                            timeout=self.config.timeout_seconds,
+                            on_token=_handle_token,
+                            cancel_event=cancel_event,
+                        )
 
                     if first_ttft is None and stream_res.ttft_ms is not None:
                         first_ttft = stream_res.ttft_ms

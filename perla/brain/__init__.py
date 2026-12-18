@@ -1,5 +1,13 @@
 """Standalone Streaming Brain engine for Perla (no external CLI PTY required)."""
 
+from perla.brain.apple_fm import (
+    APPLE_FM_CONTEXT_TOKENS,
+    APPLE_FM_SOFT_TOKEN_CAP,
+    AppleFoundationModelsClient,
+    compact_messages_to_summary,
+    estimate_tokens,
+    format_apple_fm_hint,
+)
 from perla.brain.clause_splitter import ClauseSplitter
 from perla.brain.engine import BrainTurnResult, StandaloneBrain
 from perla.brain.providers import (
@@ -9,6 +17,7 @@ from perla.brain.providers import (
     ProviderSpec,
     ResolvedProvider,
     detect_available_providers,
+    is_apple_fm_available,
     is_ollama_reachable,
     is_standalone_backend,
     load_secrets_env,
@@ -28,6 +37,9 @@ from perla.brain.streaming_client import (
 from perla.brain.tools import BrainToolRegistry
 
 __all__ = [
+    "APPLE_FM_CONTEXT_TOKENS",
+    "APPLE_FM_SOFT_TOKEN_CAP",
+    "AppleFoundationModelsClient",
     "AuthError",
     "BrainClientError",
     "BrainSession",
@@ -45,7 +57,11 @@ __all__ = [
     "StandaloneBrain",
     "StreamResult",
     "build_system_prompt",
+    "compact_messages_to_summary",
     "detect_available_providers",
+    "estimate_tokens",
+    "format_apple_fm_hint",
+    "is_apple_fm_available",
     "is_ollama_reachable",
     "is_standalone_backend",
     "load_secrets_env",

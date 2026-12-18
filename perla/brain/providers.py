@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 DEFAULT_SECRETS_PATH = Path.home() / ".perla" / "secrets.env"
 DEFAULT_FALLBACK_ORDER: tuple[str, ...] = ("groq", "gemini", "nvidia", "ollama")
 STANDALONE_BACKENDS: frozenset[str] = frozenset(
-    {"auto", "groq", "gemini", "nvidia", "ollama", "openai-compat"}
+    {"auto", "groq", "gemini", "nvidia", "ollama", "openai-compat", "apple-fm"}
 )
 
 
@@ -86,6 +86,15 @@ PROVIDERS: dict[str, ProviderSpec] = {
         api_key_env="OPENAI_API_KEY",
         requires_api_key=True,
         supports_tools=True,
+    ),
+    "apple-fm": ProviderSpec(
+        name="apple-fm",
+        display_name="Apple FoundationModels",
+        base_url="apple-fm://local",
+        default_model="apple-foundation-model",
+        api_key_env="",
+        requires_api_key=False,
+        supports_tools=False,
     ),
 }
 
@@ -169,6 +178,14 @@ def is_ollama_reachable(
         return False
 
 
+def is_apple_fm_available() -> bool:
+    """Return True if macOS 26+ Apple FoundationModels is available on this device."""
+    from perla.brain.apple_fm import AppleFoundationModelsClient
+
+    ok, _reason = AppleFoundationModelsClient().check_availability()
+    return ok
+
+
 def _resolve_single(
     name: str,
     *,
@@ -225,6 +242,7 @@ def detect_available_providers(
     secrets_path: Optional[str | Path] = None,
     environ: Optional[dict[str, str]] = None,
     ollama_probe: Optional[Callable[[str], bool]] = None,
+    apple_fm_probe: Optional[Callable[[], bool]] = None,
 ) -> list[ResolvedProvider]:
     """Detect all configured/reachable standalone providers in fallback order."""
     order = (
@@ -233,6 +251,7 @@ def detect_available_providers(
         else list(DEFAULT_FALLBACK_ORDER)
     )
     probe = ollama_probe or is_ollama_reachable
+    fm_probe = apple_fm_probe or is_apple_fm_available
     available: list[ResolvedProvider] = []
     seen: set[str] = set()
 
@@ -250,7 +269,10 @@ def detect_available_providers(
         )
         if resolved is None:
             continue
-        if resolved.requires_api_key:
+        if resolved.name == "apple-fm":
+            if fm_probe():
+                available.append(resolved)
+        elif resolved.requires_api_key:
             if resolved.api_key:
                 available.append(resolved)
         else:
@@ -266,6 +288,7 @@ def resolve_provider_chain(
     secrets_path: Optional[str | Path] = None,
     environ: Optional[dict[str, str]] = None,
     ollama_probe: Optional[Callable[[str], bool]] = None,
+    apple_fm_probe: Optional[Callable[[], bool]] = None,
 ) -> list[ResolvedProvider]:
     """Resolve the ordered list of providers to try for a turn."""
     target = (requested or (config.provider if config is not None else "auto") or "auto").strip().lower()
@@ -275,6 +298,7 @@ def resolve_provider_chain(
             secrets_path=secrets_path,
             environ=environ,
             ollama_probe=ollama_probe,
+            apple_fm_probe=apple_fm_probe,
         )
 
     resolved = _resolve_single(

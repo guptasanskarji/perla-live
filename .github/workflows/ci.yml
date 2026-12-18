@@ -92,8 +92,12 @@ jobs:
             echo "==> Compiling ui/PerlaSTT.swift (macOS 26+ SpeechAnalyzer SDK)..."
             swiftc -parse-as-library -O ui/PerlaSTT.swift -o "$OUT_DIR/perla-stt" \
               -framework Speech -framework AVFAudio -framework Foundation
+            echo "==> Compiling ui/PerlaAppleLLM.swift (macOS 26+ FoundationModels SDK)..."
+            swiftc -parse-as-library -O ui/PerlaAppleLLM.swift -o "$OUT_DIR/perla-apple-llm" \
+              -framework FoundationModels -framework Foundation
           else
             echo "::notice::Skipping ui/PerlaSTT.swift compilation on macOS SDK ${SDK_VER} (requires macOS 26+ SpeechAnalyzer SDK)."
+            echo "::notice::Skipping ui/PerlaAppleLLM.swift compilation on macOS SDK ${SDK_VER} (requires macOS 26+ FoundationModels SDK)."
           fi
 
   build-package:

@@ -20,6 +20,7 @@ from perla.actions.routines import RoutineManager
 from perla.audio.capture import AudioCapture
 from perla.audio.vad import find_silero_vad_model
 from perla.audio.voiceprint import OwnerVoiceprintVerifier
+from perla.brain.apple_fm import AppleFoundationModelsClient, format_apple_fm_hint
 from perla.bridge import resolve_telegram_credentials
 from perla.config import PerlaConfig, load_config
 from perla.live_pty import is_using_builtin_speakers
@@ -38,6 +39,36 @@ from perla.utils.logging_manager import get_log_health
 from perla.utils.notes_timers import NotesAndTimersManager
 from perla.utils.screen import capture_screen
 from perla.vision.documents import is_sensitive_document_path
+
+
+def _check_apple_foundation_models(base_dir: Path) -> dict[str, Any]:
+    """Metadata readiness check for macOS 26 on-device Apple FoundationModels (`--backend apple-fm`)."""
+    fm_bin = base_dir / "ui" / "perla-apple-llm"
+    client = AppleFoundationModelsClient(binary_path=fm_bin)
+    available, reason = client.check_availability()
+    if available:
+        detail = f"Ready (macOS 26 on-device, {client.context_window_tokens}-token context, `--backend apple-fm`)"
+    elif reason == "appleIntelligenceNotEnabled":
+        detail = (
+            "Optional (Apple Intelligence off — enable in System Settings > Apple Intelligence & Siri "
+            "to use `--backend apple-fm`)"
+        )
+    elif sys.platform != "darwin":
+        detail = "Optional (Requires macOS 26+ Apple Silicon)"
+    elif not fm_bin.is_file():
+        detail = (
+            "Optional (ui/perla-apple-llm not compiled; run "
+            "`swiftc -parse-as-library -O ui/PerlaAppleLLM.swift -o ui/perla-apple-llm "
+            "-framework FoundationModels -framework Foundation`)"
+        )
+    else:
+        detail = f"Optional ({format_apple_fm_hint(reason)})"
+    return {
+        "name": "Apple FoundationModels",
+        "ok": True,
+        "detail": detail,
+        "fix": "",
+    }
 
 
 def _check_kws_and_voiceprint(cfg: PerlaConfig) -> dict[str, Any]:
@@ -755,7 +786,8 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
             }
         )
 
-        # 10. Custom KWS & Voiceprint, Smart Turn, Personal Memory, Second-Brain RAG, Tasks/Routines, MCP & Logging Auto-Cleanup
+        # 10. Apple FoundationModels, Custom KWS & Voiceprint, Smart Turn, Personal Memory, Second-Brain RAG, Tasks/Routines, MCP & Logging Auto-Cleanup
+        checks.append(_check_apple_foundation_models(base_dir))
         checks.append(_check_kws_and_voiceprint(cfg))
         checks.append(_check_smart_turn(cfg, base_dir))
         checks.append(_check_personal_memory(cfg))
@@ -962,7 +994,8 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
         }
     )
 
-    # 9. Custom KWS & Voiceprint, Smart Turn, Personal Memory, Second-Brain RAG, Everyday Tasks/Routines, MCP & Logging Auto-Cleanup
+    # 9. Apple FoundationModels, Custom KWS & Voiceprint, Smart Turn, Personal Memory, Second-Brain RAG, Everyday Tasks/Routines, MCP & Logging Auto-Cleanup
+    checks.append(_check_apple_foundation_models(base_dir))
     checks.append(_check_kws_and_voiceprint(cfg))
     checks.append(_check_smart_turn(cfg, base_dir))
     checks.append(_check_personal_memory(cfg))
