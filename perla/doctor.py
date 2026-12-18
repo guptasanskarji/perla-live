@@ -216,6 +216,63 @@ def _check_second_brain_rag(cfg: PerlaConfig) -> dict[str, Any]:
     }
 
 
+def _consume_yaml_flow_list(lines: list[str], start_idx: int, first_rest: str) -> int:
+    """Scan a YAML flow list `[...]` across lines using quote-aware bracket depth.
+
+    Returns the line index containing the matching closing `]`, or the last line index
+    if unclosed. Tracks single quotes (`''` escapes), double quotes (`\\` escapes), and
+    ignores `#` comments only outside quotes.
+    """
+    depth = 0
+    in_single = False
+    in_double = False
+    idx = start_idx
+
+    while idx < len(lines):
+        segment = first_rest if idx == start_idx else lines[idx]
+        escaped = False
+        pos = 0
+        seg_len = len(segment)
+        while pos < seg_len:
+            ch = segment[pos]
+            if in_double:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_double = False
+                pos += 1
+                continue
+            if in_single:
+                if ch == "'":
+                    if pos + 1 < seg_len and segment[pos + 1] == "'":
+                        pos += 2
+                        continue
+                    in_single = False
+                pos += 1
+                continue
+            # Outside quotes: ignore `#` comments only when starting a comment token
+            if ch == "#" and (pos == 0 or segment[pos - 1].isspace() or segment[pos - 1] in "[,]"):
+                break
+            if ch == '"' and (pos == 0 or segment[pos - 1].isspace() or segment[pos - 1] in "[,"):
+                in_double = True
+                escaped = False
+            elif ch == "'" and (pos == 0 or segment[pos - 1].isspace() or segment[pos - 1] in "[,"):
+                in_single = True
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth <= 0:
+                    return idx
+            pos += 1
+        if idx + 1 >= len(lines):
+            return idx
+        idx += 1
+    return idx
+
+
 def _add_rag_folder_to_config(config_path: Path, folder_path: Path) -> bool:
     """Safely add a folder path to `rag.folders` in config.yaml while preserving comments."""
     folder_resolved = str(folder_path.expanduser().resolve(strict=False))
@@ -279,11 +336,8 @@ def _add_rag_folder_to_config(config_path: Path, folder_path: Path) -> bool:
                 if m_inline:
                     indent = m_inline.group(1)
                     rest = m_inline.group(2)
-                    # Consume continuation lines if multi-line flow list does not close on same line
-                    code_part = rest.split("#", 1)[0]
-                    while "]" not in code_part and (i + 1) < len(lines):
-                        i += 1
-                        code_part = lines[i].split("#", 1)[0]
+                    # Consume continuation lines using quote-aware bracket-depth scanning
+                    i = _consume_yaml_flow_list(lines, i, rest)
                     updated_lines.append(f"{indent}folders:")
                     for prev_f in existing_folders:
                         updated_lines.append(f"{indent}  - {json.dumps(str(prev_f))}")
@@ -351,13 +405,12 @@ def _add_rag_folder_to_config(config_path: Path, folder_path: Path) -> bool:
             + f"{yaml_item}\n"
         )
 
-    # Strictly validate rendered YAML & folder count BEFORE atomic os.replace()
+    # Strictly validate rendered YAML, folder count, and full-config preservation BEFORE atomic os.replace()
     loaded = yaml.safe_load(new_text)
-    loaded_folders = (
-        loaded.get("rag", {}).get("folders")
-        if isinstance(loaded, dict) and isinstance(loaded.get("rag"), dict)
-        else None
-    )
+    if not isinstance(loaded, dict) or not isinstance(loaded.get("rag"), dict):
+        raise ValueError("Refused to save config.yaml: rendered YAML missing valid 'rag' section")
+    loaded_rag = loaded["rag"]
+    loaded_folders = loaded_rag.get("folders")
     if not isinstance(loaded_folders, list) or len(loaded_folders) != len(existing_folders) + 1:
         raise ValueError(
             f"Refused to save config.yaml: expected {len(existing_folders) + 1} rag.folders "
@@ -368,6 +421,20 @@ def _add_rag_folder_to_config(config_path: Path, folder_path: Path) -> bool:
     }
     if folder_resolved not in loaded_resolved:
         raise ValueError(f"Refused to save config.yaml: {folder_resolved} missing from rag.folders")
+
+    expected_top = {k: v for k, v in parsed.items() if k != "rag"}
+    actual_top = {k: v for k, v in loaded.items() if k != "rag"}
+    if actual_top != expected_top:
+        raise ValueError(
+            "Refused to save config.yaml: non-rag top-level keys/values were altered during update"
+        )
+    if isinstance(rag_sec, dict):
+        expected_rag_siblings = {k: v for k, v in rag_sec.items() if k != "folders"}
+        actual_rag_siblings = {k: v for k, v in loaded_rag.items() if k != "folders"}
+        if actual_rag_siblings != expected_rag_siblings:
+            raise ValueError(
+                "Refused to save config.yaml: non-folders sibling keys under 'rag' were altered"
+            )
 
     config_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = config_path.with_name(f".{config_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")

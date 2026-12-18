@@ -1028,13 +1028,22 @@ class PerlaLivePTY:
     def _config_watcher(self) -> None:
         """Background thread polling config.yaml mtime (~0% CPU) for live hot-reload."""
         while not self._stop_event.is_set():
-            if self.config.conversation.hot_reload and self.config_path.is_file():
-                mtime = self._stat_config_mtime()
-                if mtime and mtime != self._config_mtime_ns:
-                    # Short debounce so editors finish writing before we parse
-                    time.sleep(0.15)
-                    self.reload_config()
-            time.sleep(1.0)
+            try:
+                if self.config.conversation.hot_reload and self.config_path.is_file():
+                    mtime = self._stat_config_mtime()
+                    if mtime and mtime != self._config_mtime_ns:
+                        # Short debounce so editors finish writing before we parse
+                        time.sleep(0.15)
+                        try:
+                            self.reload_config()
+                        except Exception as exc:
+                            self._config_mtime_ns = self._stat_config_mtime()
+                            logger.warning("Hot config reload failed (watcher kept alive): %s", exc)
+                            log_event("config_hot_reload_error", level="WARNING", error=str(exc))
+            except Exception as exc:
+                logger.warning("Config watcher tick error (kept alive): %s", exc)
+                log_event("config_watcher_error", level="WARNING", error=str(exc))
+            self._stop_event.wait(timeout=1.0)
 
     def _hud(self, state: str, title: str, subtitle: str = "") -> None:
         self.hud.update(state=state, title=title, subtitle=subtitle, backend=self.backend)

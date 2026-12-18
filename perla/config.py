@@ -239,6 +239,35 @@ class RagConfig:
     max_chunks_per_file: int = 40
     max_files: int = 5000
 
+    def __post_init__(self) -> None:
+        self.enabled = True if self.enabled is None else bool(self.enabled)
+        if isinstance(self.folders, list):
+            self.folders = [str(f) for f in self.folders if f is not None and str(f).strip()]
+        else:
+            self.folders = []
+        raw_db = str(self.db_path).strip() if self.db_path else ""
+        self.db_path = raw_db if raw_db else "~/.perla/second_brain.db"
+        try:
+            self.poll_interval_seconds = (
+                30.0 if self.poll_interval_seconds is None else max(0.1, float(self.poll_interval_seconds))
+            )
+        except (TypeError, ValueError):
+            self.poll_interval_seconds = 30.0
+        try:
+            self.max_file_mb = 5.0 if self.max_file_mb is None else max(0.1, float(self.max_file_mb))
+        except (TypeError, ValueError):
+            self.max_file_mb = 5.0
+        try:
+            self.max_chunks_per_file = (
+                40 if self.max_chunks_per_file is None else max(1, int(self.max_chunks_per_file))
+            )
+        except (TypeError, ValueError):
+            self.max_chunks_per_file = 40
+        try:
+            self.max_files = 5000 if self.max_files is None else max(1, int(self.max_files))
+        except (TypeError, ValueError):
+            self.max_files = 5000
+
 
 @dataclass
 class PerlaConfig:

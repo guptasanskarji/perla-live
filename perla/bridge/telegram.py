@@ -39,7 +39,7 @@ from perla.actions.calendar_sync import (
     is_calendar_query,
 )
 from perla.actions.commands import fetch_weather, search_local_files
-from perla.brain import StandaloneBrain
+from perla.brain import BrainTurnResult, StandaloneBrain
 from perla.brain.providers import DEFAULT_SECRETS_PATH, resolve_api_key
 from perla.brain.tools import BrainToolRegistry
 from perla.config import PerlaConfig, load_config
@@ -441,8 +441,8 @@ class _RemoteSafeToolRegistryProxy:
         return self._inner.execute(tool_name, arguments)
 
     def close(self) -> None:
-        if hasattr(self._inner, "close"):
-            self._inner.close()
+        """No-op: proxy does not own `_inner` or its MCP subprocesses."""
+        return None
 
     def __getattr__(self, item: str) -> Any:
         return getattr(self._inner, item)
@@ -474,11 +474,20 @@ class _RemoteSafeBrainProxy:
     def respond(self, user_text: str, **kwargs: Any) -> Any:
         if self._isolated is not None:
             return self._isolated.respond(user_text, **kwargs)
-        return self._inner.respond(user_text, **kwargs)
+        # Refuse to invoke an arbitrary non-StandaloneBrain with unfiltered `.tools`
+        log_event(
+            "telegram_unisolated_brain_blocked",
+            level="WARNING",
+            brain_type=type(self._inner).__name__,
+        )
+        return BrainTurnResult(
+            text="",
+            error="Custom brain with unrestricted tools is blocked in remote safety mode.",
+        )
 
     def close(self) -> None:
-        if hasattr(self._inner, "close"):
-            self._inner.close()
+        """No-op: proxy does not own `_inner` or its MCP subprocesses."""
+        return None
 
     def __getattr__(self, item: str) -> Any:
         return getattr(self._inner, item)
@@ -516,6 +525,7 @@ class TelegramBridge:
         api_client: Optional[TelegramHTTPClient] = None,
         ogg_decoder: Optional[Callable[[Path], Optional[np.ndarray]]] = None,
         voice_synthesizer: Optional[Callable[[str], Optional[Path]]] = None,
+        _owns_brain: bool = False,
     ) -> None:
         env_token, env_chat = resolve_telegram_credentials(
             secrets_path=secrets_path,
@@ -527,6 +537,7 @@ class TelegramBridge:
         )
         self.memory = memory or PersonalMemoryManager()
         self.notes_timers = notes_timers or NotesAndTimersManager()
+        self._owns_brain: bool = bool(_owns_brain)
         self.brain = _isolate_remote_brain(brain)
         self.transcriber = transcriber
         self.voice_replies = bool(voice_replies)
@@ -774,7 +785,7 @@ class TelegramBridge:
             self._thread = None
         if t is not None and t.is_alive():
             t.join(timeout=timeout)
-        if self.brain is not None and hasattr(self.brain, "close"):
+        if self._owns_brain and self.brain is not None and hasattr(self.brain, "close"):
             try:
                 self.brain.close()
             except Exception:
@@ -834,6 +845,7 @@ def build_bridge_from_config(
     """Create a configured `TelegramBridge` wired to Perla's Brain, Memory, and Todos."""
     mem = memory or PersonalMemoryManager()
     nt = notes_timers or NotesAndTimersManager()
+    owns_brain = brain is None
     if brain is None:
         safe_tools = BrainToolRegistry(
             memory=mem,
@@ -867,6 +879,7 @@ def build_bridge_from_config(
         edge_rate=config.tts.edge_rate,
         default_city=config.weather.default_city,
         poll_timeout=tg_cfg.poll_timeout,
+        _owns_brain=owns_brain,
     )
 
 
@@ -903,8 +916,6 @@ def main() -> None:
         pass
     finally:
         bridge.stop()
-        if bridge.brain is not None:
-            bridge.brain.close()
         bridge.notes_timers.shutdown()
         shutdown_logging()
 

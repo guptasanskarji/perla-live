@@ -240,6 +240,7 @@ class DashboardServer:
             else (Path(__file__).resolve().parent.parent.parent / "config.yaml")
         )
         self.config = config if config is not None else load_config(str(self.config_path))
+        self._has_custom_rag_db: bool = bool(paths is not None and paths.rag_db_path is not None)
         self.paths = paths if paths is not None else DashboardPaths.from_config(self.config_path, self.config)
         self._requested_port = int(port)
         self._doctor_fn = doctor_fn
@@ -247,6 +248,7 @@ class DashboardServer:
         self.csrf_token: str = secrets.token_urlsafe(32)
 
         self._lock = threading.Lock()
+        self._rag_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._httpd: Optional[_PerlaHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
@@ -611,13 +613,19 @@ class DashboardServer:
         }
 
     def _reload_rag_config(self) -> None:
-        """Reload `rag` config live from config.yaml so newly added folders work without restart."""
+        """Reload `rag` config live from config.yaml so newly added folders & db_path work without restart."""
         cfg_path = self.paths.config_path if self.paths.config_path is not None else self.config_path
         if cfg_path is None or not cfg_path.is_file():
             return
         try:
             fresh = load_config(str(cfg_path))
             self.config.rag = fresh.rag
+            if not self._has_custom_rag_db:
+                self.paths.rag_db_path = (
+                    Path(fresh.rag.db_path).expanduser()
+                    if fresh.rag.db_path
+                    else DEFAULT_RAG_DB_PATH
+                )
         except Exception as exc:
             logger.debug("Dashboard live RAG config reload skipped: %s", exc)
 
@@ -687,8 +695,8 @@ class DashboardServer:
                 "total_chunks": 0,
                 "stats": idx.get_stats(),
             }
-        with self._lock:
-            stats = idx.index_folders(folders)
+        with self._rag_lock:
+            stats = idx.index_folders(folders, cancel_event=self._stop_event)
         return HTTPStatus.OK, {
             "ok": True,
             "message": f"Synced {stats.total_files} file(s), {stats.total_chunks} chunk(s).",

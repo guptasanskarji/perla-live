@@ -322,6 +322,9 @@ class TestQA3StandbyTelegramWindowsMemoryAndAudio:
             bridge.stop()
             bridge.notes_timers.shutdown()
         assert api_aborted["val"] is True
+        # Caller-owned brain must NOT be closed by TelegramBridge.stop() (QA-5 P2)
+        assert brain_closed["val"] is False
+        brain.close()
         assert brain_closed["val"] is True
 
     def test_windows_no_window_applescript_escape_and_nontext_clipboard(self, monkeypatch):

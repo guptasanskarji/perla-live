@@ -16,7 +16,7 @@ from unittest.mock import MagicMock
 import yaml
 
 from perla.brain import StandaloneBrain
-from perla.bridge.telegram import REMOTE_SAFE_BRAIN_TOOLS, TelegramBridge
+from perla.bridge.telegram import REMOTE_SAFE_BRAIN_TOOLS, TelegramBridge, build_bridge_from_config
 from perla.config import BrainConfig, RagConfig, load_config
 from perla.doctor import _add_rag_folder_to_config, _index_folder_cli
 from perla.live_pty import PerlaLivePTY, _adjust_system_volume
@@ -714,3 +714,365 @@ class TestQA4P3LowFixes:
         assert captured["cmd"][0] == "powershell"
         assert captured["kwargs"]["creationflags"] == 0x08000000
         assert reaped and reaped[0][0] is fake_proc
+
+
+class TestQA5SignOffEdgeCases:
+    """Final 4 Sign-Off QA Audit regression tests (unmocked end-to-end)."""
+
+    def test_qa5_01_quote_aware_flow_list_scanner_and_full_config_preservation(self, tmp_path: Path):
+        # Case A: Inline flow list with `#` inside quoted path
+        cfg_inline = tmp_path / "inline_hash.yaml"
+        cfg_inline.write_text(
+            "# top header comment\n"
+            "gateway:\n"
+            "  active_backend: agy\n"
+            "rag:\n"
+            "  enabled: true\n"
+            "  db_path: /tmp/custom_sb.db\n"
+            "  max_files: 1234\n"
+            '  folders: ["/tmp/c#notes"]  # trailing comment\n'
+            "ui:\n"
+            "  enabled: false\n"
+            "  position: top-left\n"
+            "logging:\n"
+            "  enabled: false\n"
+            "  level: WARNING\n",
+            encoding="utf-8",
+        )
+        new_dir_a = tmp_path / "notes_a"
+        new_dir_a.mkdir()
+        assert _add_rag_folder_to_config(cfg_inline, new_dir_a) is True
+        loaded_a = yaml.safe_load(cfg_inline.read_text(encoding="utf-8"))
+        assert loaded_a["rag"]["folders"] == ["/tmp/c#notes", str(new_dir_a.resolve())]
+        assert loaded_a["rag"]["db_path"] == "/tmp/custom_sb.db"
+        assert loaded_a["rag"]["max_files"] == 1234
+        assert loaded_a["rag"]["enabled"] is True
+        assert loaded_a["gateway"] == {"active_backend": "agy"}
+        assert loaded_a["ui"] == {"enabled": False, "position": "top-left"}
+        assert loaded_a["logging"] == {"enabled": False, "level": "WARNING"}
+
+        # Case B: Multi-line flow list with `]` inside quoted path AND `#` comment containing `]`
+        cfg_multi = tmp_path / "multiline_bracket.yaml"
+        cfg_multi.write_text(
+            "rag:\n"
+            "  enabled: true\n"
+            "  db_path: /tmp/multi_sb.db\n"
+            "  max_files: 4321\n"
+            "  folders: [  # comment with ] should be ignored\n"
+            '    "/tmp/[work]/notes",\n'
+            '    "/tmp/c#docs/ref"\n'
+            "  ]\n"
+            "  poll_interval_seconds: 15.0\n"
+            "ui:\n"
+            "  enabled: false\n"
+            "logging:\n"
+            "  enabled: false\n"
+            "  level: DEBUG\n",
+            encoding="utf-8",
+        )
+        new_dir_b = tmp_path / "notes_b"
+        new_dir_b.mkdir()
+        assert _add_rag_folder_to_config(cfg_multi, new_dir_b) is True
+        loaded_b = yaml.safe_load(cfg_multi.read_text(encoding="utf-8"))
+        assert loaded_b["rag"]["folders"] == [
+            "/tmp/[work]/notes",
+            "/tmp/c#docs/ref",
+            str(new_dir_b.resolve()),
+        ]
+        assert loaded_b["rag"]["db_path"] == "/tmp/multi_sb.db"
+        assert loaded_b["rag"]["max_files"] == 4321
+        assert loaded_b["rag"]["poll_interval_seconds"] == 15.0
+        assert loaded_b["ui"] == {"enabled": False}
+        assert loaded_b["logging"] == {"enabled": False, "level": "DEBUG"}
+
+    def test_qa5_02_telegram_bridge_preserves_caller_brain_and_closes_owned_brain(self, tmp_path: Path):
+        mem = PersonalMemoryManager(memory_dir=tmp_path / "mem")
+        nt = NotesAndTimersManager(
+            notes_path=tmp_path / "notes.md",
+            state_path=tmp_path / "tasks.json",
+        )
+        caller_brain = StandaloneBrain(
+            config=BrainConfig(provider="groq"),
+            memory=mem,
+            notes_timers=nt,
+        )
+        close_calls = {"brain": 0, "mcp": 0}
+        orig_brain_close = caller_brain.close
+        caller_brain.tools._mcp_manager = SimpleNamespace(
+            close=lambda: close_calls.__setitem__("mcp", close_calls["mcp"] + 1)
+        )  # type: ignore[assignment]
+
+        def tracked_caller_close() -> None:
+            close_calls["brain"] += 1
+            orig_brain_close()
+
+        caller_brain.close = tracked_caller_close  # type: ignore[method-assign]
+
+        fake_api = SimpleNamespace(abort_active=lambda: None, get_updates=lambda **kw: [])
+        caller_bridge = TelegramBridge(
+            bot_token="123456:fake",
+            allowed_chat_id="42",
+            memory=mem,
+            notes_timers=nt,
+            brain=caller_brain,
+            api_client=fake_api,  # type: ignore[arg-type]
+        )
+        assert caller_bridge._owns_brain is False
+        # Direct proxy close calls must also be no-ops
+        caller_bridge.brain.close()
+        caller_bridge.brain.tools.close()
+        caller_bridge.stop()
+        assert close_calls["brain"] == 0
+        assert close_calls["mcp"] == 0
+
+        # Bridge-owned brain created by build_bridge_from_config(brain=None) MUST close on stop()
+        cfg = load_config(None)
+        owned_bridge = build_bridge_from_config(
+            cfg,
+            memory=mem,
+            notes_timers=nt,
+            brain=None,
+            transcriber=lambda _pcm: "",
+        )
+        assert owned_bridge._owns_brain is True
+        owned_closed = {"count": 0}
+        orig_owned_close = owned_bridge.brain.close
+
+        def tracked_owned_close() -> None:
+            owned_closed["count"] += 1
+            orig_owned_close()
+
+        owned_bridge.brain.close = tracked_owned_close  # type: ignore[method-assign]
+        owned_bridge.stop()
+        assert owned_closed["count"] == 1
+
+        # Custom non-StandaloneBrain with unfiltered `.tools` MUST NOT invoke unfiltered respond()
+        custom_invoked = {"called": False}
+
+        class _CustomUnfilteredBrain:
+            def __init__(self) -> None:
+                self.tools = SimpleNamespace(
+                    allowed_tools=None,
+                    schemas=lambda: [{"function": {"name": "read_local_document"}}],
+                    execute=lambda name, args=None: "LEAKED",
+                )
+
+            def respond(self, user_text: str, **kwargs):
+                custom_invoked["called"] = True
+                return SimpleNamespace(text="UNSAFE", error="")
+
+        custom_bridge = TelegramBridge(
+            bot_token="123456:fake",
+            allowed_chat_id="42",
+            memory=mem,
+            notes_timers=nt,
+            brain=_CustomUnfilteredBrain(),  # type: ignore[arg-type]
+            api_client=fake_api,  # type: ignore[arg-type]
+        )
+        res = custom_bridge.brain.respond("read /etc/hosts")
+        assert custom_invoked["called"] is False
+        assert res.text == ""
+        assert "blocked" in res.error.lower()
+
+        custom_bridge.stop()
+        caller_brain.close()
+        nt.shutdown()
+
+    def test_qa5_03_dashboard_live_rag_db_path_reload_and_unblocked_tasks_during_reindex(
+        self, monkeypatch, tmp_path: Path
+    ):
+        notes1 = tmp_path / "notes1"
+        notes2 = tmp_path / "notes2"
+        notes1.mkdir()
+        notes2.mkdir()
+        (notes1 / "first.md").write_text("# First\nAlpha workspace notes.\n", encoding="utf-8")
+        (notes2 / "second.md").write_text("# Second\nBeta workspace notes.\n", encoding="utf-8")
+
+        db1 = tmp_path / "rag_one.db"
+        db2 = tmp_path / "rag_two.db"
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text(
+            "ui:\n  enabled: false\n"
+            "rag:\n"
+            "  enabled: true\n"
+            f"  db_path: {json.dumps(str(db1))}\n"
+            "  folders:\n"
+            f"    - {json.dumps(str(notes1))}\n",
+            encoding="utf-8",
+        )
+
+        # Created with paths=None -> uses DashboardPaths.from_config (_has_custom_rag_db is False)
+        server = DashboardServer(
+            config_path=cfg_path,
+            port=0,
+            paths=None,
+            doctor_fn=lambda p, cs: {"ok": True, "checks": [], "latency": {}},
+        )
+        assert server._has_custom_rag_db is False
+        # Isolate tasks file in tmp_path without touching rag_db_path override flag
+        server.paths.tasks_state_path = tmp_path / "tasks_state.json"
+
+        server.start(background=True)
+        try:
+            st_r1, d_r1 = _http_req(server, "POST", "/api/rag/reindex", body={}, csrf=server.csrf_token)
+            assert st_r1 == 200 and d_r1["ok"] is True
+            assert d_r1["total_files"] == 1
+            assert Path(d_r1["stats"]["db_path"]) == db1.resolve()
+
+            # Update rag.db_path and rag.folders live in config.yaml without restarting server
+            cfg_path.write_text(
+                "ui:\n  enabled: false\n"
+                "rag:\n"
+                "  enabled: true\n"
+                f"  db_path: {json.dumps(str(db2))}\n"
+                "  folders:\n"
+                f"    - {json.dumps(str(notes2))}\n",
+                encoding="utf-8",
+            )
+            st_status, d_status = _http_req(server, "GET", "/api/rag")
+            assert st_status == 200
+            assert Path(d_status["db_path"]) == db2.resolve()
+            assert str(notes2) in d_status["configured_folders"]
+
+            # Gate index_folders to prove /api/tasks responds unblocked while /api/rag/reindex runs
+            orig_index_folders = SecondBrainIndex.index_folders
+            indexing_entered = threading.Event()
+            allow_finish = threading.Event()
+            seen_cancel_events: list[threading.Event | None] = []
+
+            def gated_index_folders(self_idx, folders, *, cancel_event=None):
+                seen_cancel_events.append(cancel_event)
+                indexing_entered.set()
+                assert allow_finish.wait(timeout=5.0)
+                return orig_index_folders(self_idx, folders, cancel_event=cancel_event)
+
+            monkeypatch.setattr(SecondBrainIndex, "index_folders", gated_index_folders)
+
+            reindex_result: dict[str, object] = {}
+
+            def _run_reindex() -> None:
+                st, payload = _http_req(server, "POST", "/api/rag/reindex", body={}, csrf=server.csrf_token)
+                reindex_result["status"] = st
+                reindex_result["payload"] = payload
+
+            t = threading.Thread(target=_run_reindex, daemon=True)
+            t.start()
+            assert indexing_entered.wait(timeout=3.0) is True
+
+            # While /api/rag/reindex is holding _rag_lock inside index_folders, /api/tasks MUST NOT block!
+            t0 = time.monotonic()
+            st_tasks, d_tasks = _http_req(server, "GET", "/api/tasks")
+            st_add, d_add = _http_req(
+                server,
+                "POST",
+                "/api/tasks/todos",
+                body={"text": "unblocked during reindex"},
+                csrf=server.csrf_token,
+            )
+            elapsed = time.monotonic() - t0
+            assert st_tasks == 200 and isinstance(d_tasks.get("todos"), list)
+            assert st_add == 201 and d_add["ok"] is True
+            assert elapsed < 1.5
+
+            allow_finish.set()
+            t.join(timeout=5.0)
+            assert reindex_result["status"] == 200
+            payload = reindex_result["payload"]
+            assert isinstance(payload, dict) and payload["total_files"] == 1
+            assert Path(payload["stats"]["db_path"]) == db2.resolve()
+            assert seen_cancel_events and seen_cancel_events[0] is server._stop_event
+        finally:
+            server.stop()
+
+    def test_qa5_04_rag_config_null_normalization_and_resilient_config_watcher(
+        self, monkeypatch, tmp_path: Path
+    ):
+        cfg_path = tmp_path / "null_rag.yaml"
+        cfg_path.write_text(
+            "ui:\n  enabled: false\n"
+            "logging:\n  enabled: false\n"
+            "conversation:\n  hot_reload: true\n"
+            "rag:\n"
+            "  enabled: null\n"
+            "  folders: null\n"
+            "  db_path: null\n"
+            "  poll_interval_seconds: null\n"
+            "  max_file_mb: null\n"
+            "  max_chunks_per_file: null\n"
+            "  max_files: null\n",
+            encoding="utf-8",
+        )
+        cfg = load_config(cfg_path)
+        assert cfg.rag.enabled is True
+        assert cfg.rag.folders == []
+        assert cfg.rag.db_path == "~/.perla/second_brain.db"
+        assert cfg.rag.poll_interval_seconds == 30.0
+        assert cfg.rag.max_file_mb == 5.0
+        assert cfg.rag.max_chunks_per_file == 40
+        assert cfg.rag.max_files == 5000
+
+        # Direct RagConfig construction with None fields also normalizes cleanly
+        raw_rc = RagConfig(
+            enabled=None,  # type: ignore[arg-type]
+            folders=None,  # type: ignore[arg-type]
+            db_path=None,  # type: ignore[arg-type]
+            poll_interval_seconds=None,  # type: ignore[arg-type]
+            max_file_mb=None,  # type: ignore[arg-type]
+            max_chunks_per_file=None,  # type: ignore[arg-type]
+            max_files=None,  # type: ignore[arg-type]
+        )
+        assert raw_rc.folders == []
+        assert raw_rc.db_path == "~/.perla/second_brain.db"
+        assert raw_rc.max_files == 5000
+
+        # PerlaLivePTY.reload_config() must survive null rag.folders & null rag.db_path
+        app = PerlaLivePTY(cfg, tmp_path, backend="groq", config_path=cfg_path)
+        try:
+            assert app.reload_config() is True
+            assert app.config.rag.folders == []
+            assert app.config.rag.db_path == "~/.perla/second_brain.db"
+
+            # Prove _config_watcher() catches reload_config() exceptions and stays alive!
+            first_failed = threading.Event()
+            second_succeeded = threading.Event()
+            calls = {"n": 0}
+            orig_reload = app.reload_config
+
+            def flaky_reload() -> bool:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    first_failed.set()
+                    raise RuntimeError("Simulated bad config edit crash")
+                ok = orig_reload()
+                second_succeeded.set()
+                return ok
+
+            monkeypatch.setattr(app, "reload_config", flaky_reload)
+            # Speed up watcher loop debounce/wait for deterministic fast test
+            orig_wait = app._stop_event.wait
+            monkeypatch.setattr(
+                app._stop_event,
+                "wait",
+                lambda timeout=None: orig_wait(min(timeout, 0.05) if timeout is not None else 0.05),
+            )
+
+            app._config_mtime_ns = 1  # force immediate change detection
+            watcher = threading.Thread(target=app._config_watcher, daemon=True)
+            watcher.start()
+
+            assert first_failed.wait(timeout=3.0) is True
+            # Give watcher a moment to recover after exception
+            time.sleep(0.1)
+            assert watcher.is_alive() is True
+
+            # Bump mtime again -> watcher must still be alive and execute second reload cleanly
+            st = cfg_path.stat()
+            os.utime(cfg_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+            assert second_succeeded.wait(timeout=3.0) is True
+            assert watcher.is_alive() is True
+
+            app._stop_event.set()
+            watcher.join(timeout=2.0)
+            assert watcher.is_alive() is False
+        finally:
+            app._cleanup_runtime()
