@@ -69,6 +69,13 @@ from perla.meetings import MeetingCopilot
 from perla.memory import PersonalMemoryManager
 from perla.proactive import SPEAK as PROACTIVE_SPEAK
 from perla.proactive import ProactiveNotification, ProactiveScheduler, is_dnd_active
+from perla.rag import (
+    SecondBrainIndex,
+    SecondBrainWatcher,
+    format_citations,
+    format_rag_speech,
+    parse_rag_voice_command,
+)
 from perla.stt.apple_speech import AppleSpeechSTTEngine
 from perla.stt.endpointing import compute_adaptive_silence_timeout
 from perla.stt.smart_turn import SmartTurnDetector
@@ -654,6 +661,20 @@ class PerlaLivePTY:
         self.modes = VoiceModeManager(initial_mode="normal")
         self.notes_timers = NotesAndTimersManager(on_timer_fired=self._on_timer_fired)
         self.memory = PersonalMemoryManager()
+        self.rag_index = SecondBrainIndex(
+            db_path=config.rag.db_path,
+            max_file_mb=config.rag.max_file_mb,
+            max_chunks_per_file=config.rag.max_chunks_per_file,
+        )
+        self.rag_watcher: Optional[SecondBrainWatcher] = (
+            SecondBrainWatcher(
+                self.rag_index,
+                folders=config.rag.folders,
+                poll_interval_seconds=config.rag.poll_interval_seconds,
+            )
+            if (config.rag.enabled and config.rag.folders)
+            else None
+        )
         self.routines = RoutineManager()
         self.profiler = LatencyProfiler()
         self.log_maintainer: Optional[LogMaintainer] = (
@@ -674,6 +695,7 @@ class PerlaLivePTY:
                 memory_enabled=config.memory.enabled and config.memory.auto_inject,
                 max_memory_items=config.memory.max_context_items,
                 max_memory_chars=config.memory.max_context_chars,
+                rag_index=self.rag_index,
             )
             if self.is_standalone
             else None
@@ -2131,6 +2153,9 @@ class PerlaLivePTY:
                     self._enqueue_speech(mem_res.message, record_latency=False)
                 return True
 
+        if self._handle_rag_command(text):
+            return True
+
         routine_res = self.routines.handle(
             text,
             set_mode=self.set_voice_mode,
@@ -2221,6 +2246,66 @@ class PerlaLivePTY:
             _adjust_system_volume("unmute")
             return True
         return False
+
+    def _handle_rag_command(self, text: str) -> bool:
+        """Handle Local Second-Brain Folder RAG search and re-index voice triggers."""
+        action, query = parse_rag_voice_command(text)
+        if action is None:
+            return False
+
+        if not self.config.rag.enabled:
+            msg = "Second Brain abhi config mein disabled hai (rag.enabled: false)."
+            self._hud("action", "Perla · Second Brain", msg)
+            if not self._muted_event.is_set():
+                self._enqueue_speech(msg, record_latency=False)
+            return True
+
+        if action == "reindex":
+            if not self.config.rag.folders:
+                msg = (
+                    "Abhi koi Second Brain folder configured nahi hai. Terminal mein "
+                    "perla-doctor --index-folder ~/Documents/Notes run karke folder add karo."
+                )
+                self._hud("action", "Perla · Second Brain", msg)
+                if not self._muted_event.is_set():
+                    self._enqueue_speech(msg, record_latency=False)
+                return True
+
+            self._hud("processing", "Perla · Indexing Second Brain...", "Syncing local folders")
+            stats = self.rag_index.index_folders(self.config.rag.folders)
+            msg = (
+                f"Second Brain sync complete: {stats.total_files} files aur {stats.total_chunks} "
+                f"chunks indexed hain ({stats.indexed_files} updated, {stats.pruned_files} pruned)."
+            )
+            self._hud("action", "Perla · Second Brain", msg)
+            if not self._muted_event.is_set():
+                self._enqueue_speech(msg, record_latency=False)
+            return True
+
+        # action == "search"
+        stats = self.rag_index.get_stats()
+        if stats.get("file_count", 0) == 0:
+            if self.config.rag.folders:
+                self.rag_index.index_folders(self.config.rag.folders)
+                stats = self.rag_index.get_stats()
+            if stats.get("file_count", 0) == 0:
+                msg = (
+                    "Abhi koi Second Brain folder indexed nahi hai. Terminal mein "
+                    "perla-doctor --index-folder ~/Documents/Notes run karke apna folder add karo."
+                )
+                self._hud("action", "Perla · Second Brain", msg)
+                if not self._muted_event.is_set():
+                    self._enqueue_speech(msg, record_latency=False)
+                return True
+
+        hits = self.rag_index.search(query, top_k=5)
+        log_event("rag_voice_search", query_len=len(query), hit_count=len(hits))
+        msg = format_rag_speech(query, hits)
+        title = f"Perla · Second Brain ({format_citations(hits, max_items=2)})" if hits else "Perla · Second Brain"
+        self._hud("action", title, msg)
+        if not self._muted_event.is_set():
+            self._enqueue_speech(msg, record_latency=False)
+        return True
 
     def _resolve_one_breath_remainder(
         self,
@@ -3046,6 +3131,8 @@ class PerlaLivePTY:
 
             if self.config.proactive.enabled:
                 self.proactive.start()
+            if self.rag_watcher is not None:
+                self.rag_watcher.start()
             if self.telegram_bridge is not None:
                 self.telegram_bridge.start()
             if self.dashboard is not None:
@@ -3074,6 +3161,8 @@ class PerlaLivePTY:
         self._brain_cancel_event.set()
         self._cancel_backchannel()
         self.proactive.stop()
+        if self.rag_watcher is not None:
+            self.rag_watcher.stop(timeout=2.0)
         if self.telegram_bridge is not None:
             self.telegram_bridge.stop()
         if self.dashboard is not None:

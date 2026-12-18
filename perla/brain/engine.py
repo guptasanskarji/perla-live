@@ -77,6 +77,7 @@ class StandaloneBrain:
         environ: Optional[dict[str, str]] = None,
         ollama_probe: Optional[Callable[[str], bool]] = None,
         mcp_manager: Optional[MCPManager] = None,
+        rag_index: Optional[Any] = None,
     ) -> None:
         self.config = config or BrainConfig()
         self.memory = memory or PersonalMemoryManager()
@@ -88,6 +89,7 @@ class StandaloneBrain:
             default_city=default_city,
             mcp_manager=mcp_manager,
             brain_config=self.config,
+            rag_index=rag_index,
         )
         self.session = session or BrainSession(
             sessions_dir=self.config.sessions_dir,

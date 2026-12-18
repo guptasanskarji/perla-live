@@ -5,10 +5,15 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
+import re
 import shutil
 import sys
+import threading
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from perla.actions.commands import has_accessibility_permission
 from perla.actions.routines import RoutineManager
@@ -20,6 +25,7 @@ from perla.config import PerlaConfig, load_config
 from perla.live_pty import is_using_builtin_speakers
 from perla.mcp import DEFAULT_MCP_CONFIG_PATH, load_mcp_server_configs, setup_mcp_config
 from perla.memory import PersonalMemoryManager
+from perla.rag import SecondBrainIndex
 from perla.stt.apple_speech import AppleSpeechSTTEngine
 from perla.stt.faster_whisper_engine import (
     map_mlx_model_to_faster_whisper,
@@ -31,6 +37,7 @@ from perla.utils.latency import LatencyProfiler
 from perla.utils.logging_manager import get_log_health
 from perla.utils.notes_timers import NotesAndTimersManager
 from perla.utils.screen import capture_screen
+from perla.vision.documents import is_sensitive_document_path
 
 
 def _check_kws_and_voiceprint(cfg: PerlaConfig) -> dict[str, Any]:
@@ -170,6 +177,162 @@ def _check_personal_memory(cfg: PerlaConfig) -> dict[str, Any]:
         "detail": f"Ready (~/.perla/memory, {fact_count} facts)",
         "fix": "",
     }
+
+
+def _check_second_brain_rag(cfg: PerlaConfig) -> dict[str, Any]:
+    if not cfg.rag.enabled:
+        return {
+            "name": "Second-Brain Folder RAG",
+            "ok": True,
+            "detail": "Disabled in config (rag.enabled=false)",
+            "fix": "",
+        }
+    idx = SecondBrainIndex(
+        db_path=cfg.rag.db_path,
+        max_file_mb=cfg.rag.max_file_mb,
+        max_chunks_per_file=cfg.rag.max_chunks_per_file,
+    )
+    stats = idx.get_stats()
+    configured_cnt = len(cfg.rag.folders)
+    file_cnt = int(stats.get("file_count", 0))
+    chunk_cnt = int(stats.get("chunk_count", 0))
+    db_mb = stats.get("db_size_mb", 0.0)
+    if configured_cnt == 0 and file_cnt == 0:
+        detail = (
+            "Optional (0 folders configured; run `perla-doctor --index-folder ~/Documents/Notes` "
+            "to enable local Second Brain search)"
+        )
+    else:
+        detail = (
+            f"Ready ({configured_cnt} folder(s), {file_cnt} file(s), {chunk_cnt} chunk(s), "
+            f"{db_mb} MB @ {stats['db_path']})"
+        )
+    return {
+        "name": "Second-Brain Folder RAG",
+        "ok": True,
+        "detail": detail,
+        "fix": "",
+    }
+
+
+def _add_rag_folder_to_config(config_path: Path, folder_path: Path) -> bool:
+    """Safely add a folder path to `rag.folders` in config.yaml while preserving comments."""
+    folder_resolved = str(folder_path.expanduser().resolve(strict=False))
+    existing_text = config_path.read_text(encoding="utf-8") if config_path.is_file() else ""
+    parsed = yaml.safe_load(existing_text) if existing_text.strip() else {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+    rag_sec = parsed.get("rag")
+    existing_folders = (
+        rag_sec.get("folders", []) if isinstance(rag_sec, dict) and isinstance(rag_sec.get("folders"), list) else []
+    )
+    existing_resolved = {
+        str(Path(str(f)).expanduser().resolve(strict=False)) for f in existing_folders if str(f).strip()
+    }
+    if folder_resolved in existing_resolved:
+        return False
+
+    yaml_item = f'    - {json.dumps(folder_resolved)}'
+    lines = existing_text.splitlines()
+    updated_lines: list[str] = []
+
+    if re.search(r"^rag\s*:", existing_text, re.MULTILINE):
+        in_rag = False
+        inserted = False
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            if re.match(r"^rag\s*:", line):
+                in_rag = True
+                updated_lines.append(line)
+                i += 1
+                continue
+            if in_rag and line and not line[0].isspace() and not line.lstrip().startswith("#"):
+                if not inserted:
+                    updated_lines.append("  folders:")
+                    updated_lines.append(yaml_item)
+                    inserted = True
+                in_rag = False
+            if in_rag and not inserted and re.match(r"^\s+folders\s*:\s*\[\s*\]\s*(#.*)?$", line):
+                indent = line[: len(line) - len(line.lstrip())]
+                updated_lines.append(f"{indent}folders:")
+                updated_lines.append(f"{indent}  - {json.dumps(folder_resolved)}")
+                inserted = True
+                i += 1
+                continue
+            if in_rag and not inserted and re.match(r"^\s+folders\s*:\s*(#.*)?$", line):
+                indent = line[: len(line) - len(line.lstrip())]
+                updated_lines.append(line)
+                i += 1
+                while i < len(lines) and (
+                    re.match(r"^\s+-\s+", lines[i]) or not lines[i].strip() or lines[i].lstrip().startswith("#")
+                ):
+                    if lines[i].strip() and not lines[i].lstrip().startswith("#") and not re.match(r"^\s+-\s+", lines[i]):
+                        break
+                    updated_lines.append(lines[i])
+                    i += 1
+                updated_lines.append(f"{indent}  - {json.dumps(folder_resolved)}")
+                inserted = True
+                continue
+            updated_lines.append(line)
+            i += 1
+        if in_rag and not inserted:
+            updated_lines.append("  folders:")
+            updated_lines.append(yaml_item)
+        new_text = "\n".join(updated_lines) + "\n"
+    else:
+        sep = "\n\n" if existing_text.strip() else ""
+        new_text = (
+            existing_text.rstrip()
+            + sep
+            + "rag:\n"
+            + "  enabled: true\n"
+            + "  folders:\n"
+            + f"{yaml_item}\n"
+        )
+
+    # Validate YAML before replacing
+    yaml.safe_load(new_text)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = config_path.with_name(f".{config_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(new_text, encoding="utf-8")
+    os.replace(tmp, config_path)
+    return True
+
+
+def _index_folder_cli(config_path: Path, folder_raw: str) -> tuple[bool, str]:
+    """Validate, persist, and immediately index a local folder for Second Brain RAG."""
+    raw_path = Path(folder_raw).expanduser()
+    if is_sensitive_document_path(raw_path):
+        return False, f"Refused for privacy: '{raw_path}' is a sensitive directory or file."
+    resolved = raw_path.resolve(strict=False)
+    if is_sensitive_document_path(resolved):
+        return False, f"Refused for privacy: '{resolved}' resolves to a sensitive path."
+    if not resolved.is_dir():
+        return False, f"Folder not found (or not a directory): {resolved}"
+
+    added = _add_rag_folder_to_config(config_path, resolved)
+    cfg = load_config(str(config_path))
+    folders = list(cfg.rag.folders)
+    if str(resolved) not in {str(Path(f).expanduser().resolve(strict=False)) for f in folders}:
+        folders.append(str(resolved))
+
+    idx = SecondBrainIndex(
+        db_path=cfg.rag.db_path,
+        max_file_mb=cfg.rag.max_file_mb,
+        max_chunks_per_file=cfg.rag.max_chunks_per_file,
+    )
+    stats = idx.index_folders(folders)
+    action_lbl = "Added & indexed" if added else "Re-indexed"
+    return (
+        True,
+        (
+            f"{action_lbl} Second Brain folder: {resolved}\n"
+            f"Summary: {stats.total_files} file(s), {stats.total_chunks} chunk(s) "
+            f"({stats.indexed_files} updated, {stats.skipped_unchanged} unchanged, "
+            f"{stats.pruned_files} pruned) in {stats.elapsed_ms:.1f} ms -> {idx.db_path}"
+        ),
+    )
 
 
 def _check_tasks_and_routines(cfg: PerlaConfig) -> dict[str, Any]:
@@ -441,10 +604,11 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
             }
         )
 
-        # 10. Custom KWS & Voiceprint, Smart Turn, Personal Memory, Tasks/Routines, MCP & Logging Auto-Cleanup
+        # 10. Custom KWS & Voiceprint, Smart Turn, Personal Memory, Second-Brain RAG, Tasks/Routines, MCP & Logging Auto-Cleanup
         checks.append(_check_kws_and_voiceprint(cfg))
         checks.append(_check_smart_turn(cfg, base_dir))
         checks.append(_check_personal_memory(cfg))
+        checks.append(_check_second_brain_rag(cfg))
         checks.append(_check_tasks_and_routines(cfg))
         checks.append(_check_mcp_servers())
         checks.append(_check_telegram_bridge(cfg))
@@ -647,10 +811,11 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
         }
     )
 
-    # 9. Custom KWS & Voiceprint, Smart Turn, Personal Memory, Everyday Tasks/Routines, MCP & Logging Auto-Cleanup
+    # 9. Custom KWS & Voiceprint, Smart Turn, Personal Memory, Second-Brain RAG, Everyday Tasks/Routines, MCP & Logging Auto-Cleanup
     checks.append(_check_kws_and_voiceprint(cfg))
     checks.append(_check_smart_turn(cfg, base_dir))
     checks.append(_check_personal_memory(cfg))
+    checks.append(_check_second_brain_rag(cfg))
     checks.append(_check_tasks_and_routines(cfg))
     checks.append(_check_mcp_servers())
     checks.append(_check_telegram_bridge(cfg))
@@ -713,9 +878,19 @@ def main() -> None:
         action="store_true",
         help="Delete the stored local owner voiceprint (~/.perla/voiceprint.npy)",
     )
+    parser.add_argument(
+        "--index-folder",
+        metavar="PATH",
+        default=None,
+        help="Add a local folder to rag.folders in config.yaml and incrementally index it for Second Brain RAG",
+    )
     args = parser.parse_args()
 
     cfg_path = Path(args.config)
+    if args.index_folder:
+        ok, msg = _index_folder_cli(cfg_path, args.index_folder)
+        print(msg)
+        sys.exit(0 if ok else 1)
     if args.enroll_voice:
         cfg = load_config(str(cfg_path))
         ok, msg = _enroll_voice_cli(cfg)

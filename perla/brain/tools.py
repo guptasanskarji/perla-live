@@ -44,6 +44,7 @@ class BrainToolRegistry:
         mcp_manager: Optional[MCPManager] = None,
         brain_config: Optional[BrainConfig] = None,
         vision_client: Optional[Any] = None,
+        rag_index: Optional[Any] = None,
         allowed_tools: Optional[frozenset[str] | set[str] | tuple[str, ...]] = None,
     ) -> None:
         self.memory = memory or PersonalMemoryManager()
@@ -51,6 +52,7 @@ class BrainToolRegistry:
         self.default_city = default_city
         self.brain_config: Optional[BrainConfig] = brain_config
         self.vision_client: Optional[Any] = vision_client
+        self.rag_index: Optional[Any] = rag_index
         self.allowed_tools: Optional[frozenset[str]] = (
             frozenset(allowed_tools) if allowed_tools is not None else None
         )
@@ -241,6 +243,32 @@ class BrainToolRegistry:
                     },
                 },
             },
+            {
+                "type": "function",
+                "function": {
+                    "name": "search_second_brain",
+                    "description": (
+                        "Search the user's locally indexed Second Brain folders (notes, Markdown, PDF, "
+                        "slides, Excel, CSV, code) using hybrid FTS5 + bilingual Hinglish/English semantic "
+                        "search. Returns concise snippets with exact file & section citations."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "Search query in English or Hinglish.",
+                            },
+                            "top_k": {
+                                "type": "integer",
+                                "description": "Maximum matching snippets to return (1-10).",
+                                "default": 5,
+                            },
+                        },
+                        "required": ["query"],
+                    },
+                },
+            },
         ]
         if self.mcp_manager is not None and self.allowed_tools is None:
             try:
@@ -418,6 +446,32 @@ class BrainToolRegistry:
             vclient = self.vision_client or VisionClient(config=self.brain_config)
             vres = vclient.analyze_image(img_bytes, question, mime_type=mime_type)
             return vres.text or vres.error or "No visual response returned."
+
+        if name == "search_second_brain":
+            from perla.rag import SecondBrainIndex, format_citations
+
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return "No search query provided."
+            try:
+                top_k = max(1, min(10, int(args.get("top_k") or 5)))
+            except (TypeError, ValueError):
+                top_k = 5
+            rag = self.rag_index if self.rag_index is not None else SecondBrainIndex()
+            stats = rag.get_stats()
+            if stats.get("file_count", 0) == 0:
+                return (
+                    "Second Brain index is empty. Add and index a local folder first via "
+                    "`perla-doctor --index-folder <path>` or `rag.folders` in config.yaml."
+                )
+            hits = rag.search(query, top_k=top_k)
+            if not hits:
+                return f"No Second Brain matches found for '{query}'."
+            lines = [f"Second Brain matches ({format_citations(hits, max_items=top_k)}):"]
+            for h in hits:
+                loc = f"{h.filename} ({h.heading})" if h.heading else h.filename
+                lines.append(f"- [{loc}] {h.snippet} [path: {h.file_path}]")
+            return "\n".join(lines)
 
         if name.startswith("mcp__") and self.mcp_manager is not None:
             return self.mcp_manager.call_openai_tool(name, args)

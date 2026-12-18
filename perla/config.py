@@ -230,6 +230,16 @@ class DashboardConfig:
 
 
 @dataclass
+class RagConfig:
+    enabled: bool = True
+    folders: list[str] = field(default_factory=list)
+    db_path: str = "~/.perla/second_brain.db"
+    poll_interval_seconds: float = 30.0
+    max_file_mb: float = 5.0
+    max_chunks_per_file: int = 40
+
+
+@dataclass
 class PerlaConfig:
     wake: WakeConfig = field(default_factory=WakeConfig)
     stt: STTConfig = field(default_factory=STTConfig)
@@ -247,6 +257,7 @@ class PerlaConfig:
     meetings: MeetingsConfig = field(default_factory=MeetingsConfig)
     bridge: BridgeConfig = field(default_factory=BridgeConfig)
     dashboard: DashboardConfig = field(default_factory=DashboardConfig)
+    rag: RagConfig = field(default_factory=RagConfig)
 
 
 def _build_section(cls: type[T], raw: Any) -> T:
@@ -321,5 +332,6 @@ def load_config(path: Optional[str | Path] = None) -> PerlaConfig:
         meetings=_build_section(MeetingsConfig, raw_data.get("meetings")),
         bridge=bridge_cfg,
         dashboard=_build_section(DashboardConfig, raw_data.get("dashboard")),
+        rag=_build_section(RagConfig, raw_data.get("rag")),
     )
     return _apply_env_overrides(cfg)

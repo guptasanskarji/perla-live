@@ -36,6 +36,7 @@ from perla.brain.providers import DEFAULT_SECRETS_PATH, load_secrets_env
 from perla.config import PerlaConfig, load_config
 from perla.mcp import DEFAULT_MCP_CONFIG_PATH, setup_mcp_config
 from perla.memory import PersonalMemoryManager, contains_sensitive_secret
+from perla.rag import DEFAULT_RAG_DB_PATH, SecondBrainIndex
 from perla.utils.latency import LatencyProfiler
 from perla.utils.logging_manager import SECRET_PATTERNS
 from perla.web.ui_html import render_dashboard_html
@@ -70,6 +71,7 @@ class DashboardPaths:
     voiceprint_path: Path
     routines_path: Path
     latency_path: Path
+    rag_db_path: Optional[Path] = None
 
     @classmethod
     def from_config(cls, config_path: Path, cfg: PerlaConfig) -> "DashboardPaths":
@@ -88,6 +90,9 @@ class DashboardPaths:
             else DEFAULT_VOICEPRINT_PATH,
             routines_path=perla_home / "routines.yaml",
             latency_path=Path.home() / ".cache" / "perla" / "latency.jsonl",
+            rag_db_path=Path(cfg.rag.db_path).expanduser()
+            if cfg.rag.db_path
+            else DEFAULT_RAG_DB_PATH,
         )
 
 
@@ -605,6 +610,82 @@ class DashboardServer:
             "raw_yaml": raw_yaml,
         }
 
+    def _get_rag_index(self) -> SecondBrainIndex:
+        db_path = (
+            self.paths.rag_db_path
+            if self.paths.rag_db_path is not None
+            else (Path(self.config.rag.db_path).expanduser() if self.config.rag.db_path else DEFAULT_RAG_DB_PATH)
+        )
+        return SecondBrainIndex(
+            db_path=db_path,
+            max_file_mb=self.config.rag.max_file_mb,
+            max_chunks_per_file=self.config.rag.max_chunks_per_file,
+        )
+
+    def _get_rag_status(self) -> dict[str, Any]:
+        idx = self._get_rag_index()
+        stats = idx.get_stats()
+        configured = [str(f) for f in self.config.rag.folders if str(f).strip()]
+        return {
+            "enabled": bool(self.config.rag.enabled),
+            "configured_folders": configured,
+            **stats,
+        }
+
+    def _search_rag(self, query: str, top_k: int = 5) -> tuple[int, dict[str, Any]]:
+        clean = (query or "").strip()
+        if not clean:
+            return HTTPStatus.BAD_REQUEST, {"error": "Search query cannot be empty."}
+        eff_k = max(1, min(15, int(top_k)))
+        idx = self._get_rag_index()
+        hits = idx.search(clean, top_k=eff_k)
+        return HTTPStatus.OK, {
+            "ok": True,
+            "query": clean,
+            "count": len(hits),
+            "hits": [
+                {
+                    "file_path": h.file_path,
+                    "filename": h.filename,
+                    "chunk_index": h.chunk_index,
+                    "heading": h.heading,
+                    "snippet": h.snippet,
+                    "score": h.score,
+                }
+                for h in hits
+            ],
+        }
+
+    def _reindex_rag(self) -> tuple[int, dict[str, Any]]:
+        if not self.config.rag.enabled:
+            return HTTPStatus.BAD_REQUEST, {"error": "Second Brain RAG is disabled in config.yaml."}
+        idx = self._get_rag_index()
+        folders = list(self.config.rag.folders)
+        if not folders:
+            return HTTPStatus.OK, {
+                "ok": True,
+                "message": "No folders configured in rag.folders yet. Run `perla-doctor --index-folder <path>`.",
+                "indexed_files": 0,
+                "skipped_unchanged": 0,
+                "pruned_files": 0,
+                "total_files": 0,
+                "total_chunks": 0,
+                "stats": idx.get_stats(),
+            }
+        with self._lock:
+            stats = idx.index_folders(folders)
+        return HTTPStatus.OK, {
+            "ok": True,
+            "message": f"Synced {stats.total_files} file(s), {stats.total_chunks} chunk(s).",
+            "indexed_files": stats.indexed_files,
+            "skipped_unchanged": stats.skipped_unchanged,
+            "pruned_files": stats.pruned_files,
+            "total_files": stats.total_files,
+            "total_chunks": stats.total_chunks,
+            "elapsed_ms": stats.elapsed_ms,
+            "stats": idx.get_stats(),
+        }
+
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         dash = self
 
@@ -729,6 +810,9 @@ class DashboardServer:
                 if route == "/api/routines":
                     self._send_json(HTTPStatus.OK, dash._get_routines())
                     return
+                if route == "/api/rag":
+                    self._send_json(HTTPStatus.OK, dash._get_rag_status())
+                    return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})
 
@@ -779,6 +863,18 @@ class DashboardServer:
                     return
                 if route == "/api/voiceprint/clear":
                     self._send_json(HTTPStatus.OK, dash._clear_voiceprint())
+                    return
+                if route == "/api/rag/search":
+                    try:
+                        top_k = int(body.get("top_k") or 5)
+                    except (TypeError, ValueError):
+                        top_k = 5
+                    status, data = dash._search_rag(str(body.get("query") or ""), top_k=top_k)
+                    self._send_json(status, data)
+                    return
+                if route == "/api/rag/reindex":
+                    status, data = dash._reindex_rag()
+                    self._send_json(status, data)
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})

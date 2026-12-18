@@ -263,3 +263,14 @@ dashboard:
   # Launch standalone via `perla-dashboard` or opt-in via `perla-live --dashboard`.
   enabled: false
   port: 7788
+
+rag:
+  # Local "Second Brain" Folder RAG (SQLite WAL + FTS5 + bilingual Hinglish↔English RRF).
+  # Add folders here or via `perla-doctor --index-folder ~/Documents/Notes`.
+  # Sensitive paths (.env, secrets, ~/.ssh, private keys, symlinks to secrets) are always excluded.
+  enabled: true
+  folders: []
+  db_path: "~/.perla/second_brain.db"
+  poll_interval_seconds: 30.0
+  max_file_mb: 5
+  max_chunks_per_file: 40

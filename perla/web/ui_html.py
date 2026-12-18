@@ -301,6 +301,23 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
   <!-- 1. Overview & Health -->
   <section id="panel-overview" class="panel active">
     <div class="grid" id="overview-metrics"></div>
+    <div class="card" style="margin-bottom:18px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
+        <div>
+          <h2 style="margin:0;">Second Brain (Local Folder RAG)</h2>
+          <div class="row-sub" id="rag-summary">Loading Second Brain index status…</div>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" onclick="reindexRag()">Re-index</button>
+          <button type="button" onclick="loadRag()">Refresh</button>
+        </div>
+      </div>
+      <div class="inline-form">
+        <input type="text" id="rag-search-input" placeholder="Offline search across your notes, PDFs, slides &amp; sheets (English or Hinglish)..." />
+        <button type="button" class="primary" onclick="searchRag()">Search</button>
+      </div>
+      <div class="list" id="rag-results"></div>
+    </div>
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
         <h2 style="margin:0;">Perla Doctor Readiness Checks</h2>
@@ -498,6 +515,48 @@ async function loadOverview() {
     document.getElementById('doctor-checks').innerHTML = (data.checks || []).map(c =>
       `<div class="row"><div class="row-left"><div class="row-title">${esc(c.name)}</div><div class="row-sub">${esc(c.detail)}</div></div><span class="badge ${c.ok ? 'ok' : 'warn'}">${c.ok ? 'OK' : 'WARN'}</span></div>`
     ).join('');
+    loadRag();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function loadRag() {
+  try {
+    const data = await api('/api/rag');
+    const folders = (data.configured_folders && data.configured_folders.length)
+      ? data.configured_folders
+      : (data.indexed_folders || []);
+    const el = document.getElementById('rag-summary');
+    if (!folders.length && !(data.file_count > 0)) {
+      el.textContent = '0 folders configured · Run perla-doctor --index-folder ~/Documents/Notes to index local files';
+    } else {
+      el.textContent = `${folders.length} folder(s) · ${data.file_count || 0} file(s) · ${data.chunk_count || 0} chunk(s) · ${data.db_size_mb || 0} MB`;
+    }
+  } catch (e) { toast(e.message, true); }
+}
+
+async function searchRag() {
+  const q = document.getElementById('rag-search-input').value.trim();
+  if (!q) return;
+  try {
+    const data = await api('/api/rag/search', { method: 'POST', body: JSON.stringify({ query: q, top_k: 5 }) });
+    const hits = data.hits || [];
+    const el = document.getElementById('rag-results');
+    if (!hits.length) {
+      el.innerHTML = '<div class="row-sub">No matching Second Brain snippets found.</div>';
+      return;
+    }
+    el.innerHTML = hits.map(h => {
+      const title = h.heading ? `${h.filename} · ${h.heading}` : h.filename;
+      return `<div class="row"><div class="row-left"><div class="row-title">${esc(title)}</div><div class="row-sub">${esc(h.snippet)}</div></div><span class="badge ok">${esc(h.score)}</span></div>`;
+    }).join('');
+  } catch (e) { toast(e.message, true); }
+}
+
+async function reindexRag() {
+  try {
+    const data = await api('/api/rag/reindex', { method: 'POST', body: '{}' });
+    toast(data.message || 'Second Brain re-indexed');
+    loadRag();
   } catch (e) { toast(e.message, true); }
 }
 
