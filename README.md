@@ -609,7 +609,7 @@ perla-doctor
 
 GitHub Actions automates cross-platform validation and tag-based releases:
 
-- **[`.github/workflows/ci.yml`](.github/workflows/ci.yml)** — Runs on every push and PR to `main` (and manually via `workflow_dispatch`):
+- **[`.github/workflows/ci.yml`](.github/workflows/ci.yml)** — Runs on **merged PRs to `main`** (plus manual `workflow_dispatch`):
   - **Lint & Test Matrix** (`ubuntu-latest`, `windows-latest`, `macos-15`, Python 3.12): `ruff check --ignore E501 perla tests` + `pytest -q -m "not live"`.
   - **macOS Swift Helpers** (`macos-15`): compiles `ui/PerlaHUD.swift`, `ui/PerlaAEC.swift`, and `ui/PerlaMeetingAudio.swift` with `swiftc` (and conditionally compiles `ui/PerlaSTT.swift` when a macOS 26+ `SpeechAnalyzer` SDK is available).
   - **Package Build** (`ubuntu-latest`): validates wheel/sdist packaging via `python -m build` and `twine check dist/*`.

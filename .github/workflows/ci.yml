@@ -1,12 +1,9 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - main
   pull_request:
-    branches:
-      - main
+    branches: [main]
+    types: [closed]
   workflow_dispatch:
 
 concurrency:
@@ -19,6 +16,7 @@ permissions:
 jobs:
   lint-and-test:
     name: Lint & Test (${{ matrix.os }}, py${{ matrix.python-version }})
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -29,6 +27,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.sha }}
 
       - name: Install Linux audio dependencies
         if: runner.os == 'Linux'
@@ -56,11 +56,14 @@ jobs:
 
   swift-helpers:
     name: Compile macOS Swift Helpers
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
     runs-on: macos-15
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.sha }}
 
       - name: Compile native macOS Swift helpers
         shell: bash
@@ -95,11 +98,14 @@ jobs:
 
   build-package:
     name: Build & Verify Package
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.sha }}
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
