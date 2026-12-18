@@ -283,6 +283,25 @@ class EdgeTTSEngine:
 
         fut: concurrent.futures.Future = asyncio.run_coroutine_threadsafe(_stream_mp3_to_ffmpeg(), loop)
 
+        def _terminate_proc_safe(wait_timeout: float = 0.5) -> None:
+            """Terminate ffmpeg FIRST so any blocked stdin.write() breaks with BrokenPipeError."""
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=wait_timeout)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+
         cancel_watcher: Optional[threading.Thread] = None
         if cancel_event is not None:
             def _watch_cancel() -> None:
@@ -291,12 +310,9 @@ class EdgeTTSEngine:
                         abort_flag.set()
                         if not fut.done():
                             fut.cancel()
+                        # Terminate ffmpeg BEFORE acquiring stdin_lock to prevent backpressure deadlock
+                        _terminate_proc_safe(wait_timeout=0.3)
                         _close_stdin_safe()
-                        if proc.poll() is None:
-                            try:
-                                proc.terminate()
-                            except OSError:
-                                pass
                         return
 
             cancel_watcher = threading.Thread(
@@ -355,20 +371,9 @@ class EdgeTTSEngine:
             abort_flag.set()
             if not fut.done():
                 fut.cancel()
+            # Terminate ffmpeg BEFORE acquiring stdin_lock so any blocked stdin writer breaks immediately
+            _terminate_proc_safe(wait_timeout=0.5)
             _close_stdin_safe()
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=0.5)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                    try:
-                        proc.wait(timeout=1.0)
-                    except Exception:
-                        pass
             for pipe in (proc.stdout, proc.stderr):
                 if pipe is not None:
                     try:

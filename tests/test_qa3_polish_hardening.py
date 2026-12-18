@@ -304,16 +304,19 @@ class TestQA3StandbyTelegramWindowsMemoryAndAudio:
             api_client=fake_api,  # type: ignore[arg-type]
         )
         try:
-            schema_names = {s["function"]["name"] for s in brain.tools.schemas()}
+            # Caller-owned brain.tools must NOT be mutated in place (NEW-P1-01)
+            assert brain.tools.allowed_tools is None
+            # TelegramBridge's isolated brain MUST strictly enforce REMOTE_SAFE_BRAIN_TOOLS
+            schema_names = {s["function"]["name"] for s in bridge.brain.tools.schemas()}
             assert schema_names.issubset(REMOTE_SAFE_BRAIN_TOOLS)
             assert "inspect_active_screen" not in schema_names
             assert "read_local_document" not in schema_names
             assert "read_clipboard" not in schema_names
 
-            # Even a direct forced call to blocked tools is refused!
-            blocked_out = brain.tools.execute("read_local_document", {"path": "/etc/hosts"})
+            # Even a direct forced call to blocked tools on bridge.brain is refused!
+            blocked_out = bridge.brain.tools.execute("read_local_document", {"path": "/etc/hosts"})
             assert "disabled in remote safety mode" in blocked_out
-            blocked_screen = brain.tools.execute("inspect_active_screen", {"question": "look"})
+            blocked_screen = bridge.brain.tools.execute("inspect_active_screen", {"question": "look"})
             assert "disabled in remote safety mode" in blocked_screen
         finally:
             bridge.stop()

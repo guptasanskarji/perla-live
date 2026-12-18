@@ -86,19 +86,26 @@ class SecondBrainWatcher:
     def _safe_existing_dirs(self) -> list[str]:
         out: list[str] = []
         for raw in self.folders:
-            p = Path(raw).expanduser()
-            if is_sensitive_document_path(p):
+            try:
+                p = Path(raw).expanduser()
+                if is_sensitive_document_path(p):
+                    continue
+                resolved = p.resolve(strict=False)
+                if is_sensitive_document_path(resolved):
+                    continue
+                if resolved.is_dir():
+                    out.append(str(resolved))
+            except OSError as exc:
+                logger.debug("Second Brain watcher skipped unreadable folder %s: %s", raw, exc)
                 continue
-            resolved = p.resolve(strict=False)
-            if is_sensitive_document_path(resolved):
-                continue
-            if resolved.is_dir():
-                out.append(str(resolved))
         return out
 
     def _sync_once(self) -> None:
         try:
-            self.last_stats = self.index.index_folders(self.folders)
+            self.last_stats = self.index.index_folders(
+                self.folders,
+                cancel_event=self._stop_event,
+            )
         except Exception as exc:
             logger.debug("Second Brain watcher sync failed: %s", exc)
             log_event("rag_watcher_error", level="WARNING", error=str(exc))

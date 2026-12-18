@@ -58,7 +58,7 @@ class BrainToolRegistry:
         )
         if mcp_manager is not None:
             self.mcp_manager: Optional[MCPManager] = mcp_manager
-        elif DEFAULT_MCP_CONFIG_PATH.is_file():
+        elif self.allowed_tools is None and DEFAULT_MCP_CONFIG_PATH.is_file():
             self.mcp_manager = MCPManager(DEFAULT_MCP_CONFIG_PATH)
         else:
             self.mcp_manager = None

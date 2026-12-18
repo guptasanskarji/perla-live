@@ -18,6 +18,7 @@ Security & Privacy:
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import logging
 import os
@@ -183,6 +184,11 @@ def _is_missing_fts5_error(exc: sqlite3.OperationalError) -> bool:
         or "no such table: rag_chunks_fts" in msg
         or ("fts5" in msg and "unavailable" in msg)
     )
+
+
+def _escape_like(term: str) -> str:
+    """Escape SQLite LIKE wildcard characters (\\, %, _) for use with ESCAPE '\\'."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _extract_keywords(query: str, max_keywords: int = 10) -> list[str]:
@@ -459,6 +465,7 @@ class SecondBrainIndex:
         *,
         max_file_mb: float = 5.0,
         max_chunks_per_file: int = 40,
+        max_files: int = 5000,
         chunk_size: int = 700,
         chunk_overlap: int = 100,
     ) -> None:
@@ -466,6 +473,7 @@ class SecondBrainIndex:
         self.max_file_mb = max(0.1, float(max_file_mb))
         self.max_file_bytes = int(self.max_file_mb * 1024 * 1024)
         self.max_chunks_per_file = max(1, int(max_chunks_per_file))
+        self.max_files = max(1, int(max_files))
         self.chunk_size = max(150, int(chunk_size))
         self.chunk_overlap = max(0, int(chunk_overlap))
         self._lock = threading.RLock()
@@ -584,14 +592,19 @@ class SecondBrainIndex:
     def _discover_candidate_files(
         self,
         folders: Sequence[str | Path],
+        *,
+        cancel_event: Optional[threading.Event] = None,
     ) -> tuple[list[Path], list[str], int]:
-        """Walk configured folders safely, skipping sensitive/junk/oversized/unsupported files."""
+        """Walk configured folders safely, skipping sensitive/junk/oversized/escaping/unsupported files."""
         candidates: list[Path] = []
         valid_folders: list[str] = []
         seen_resolved: set[str] = set()
         skipped_ignored = 0
+        cap_reached = False
 
         for raw_folder in folders:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             folder_str = str(raw_folder or "").strip()
             if not folder_str:
                 continue
@@ -608,10 +621,13 @@ class SecondBrainIndex:
                 skipped_ignored += 1
                 continue
             valid_folders.append(str(resolved_root))
-            if not resolved_root.is_dir():
+            if cap_reached or not resolved_root.is_dir():
                 continue
 
             for dirpath_str, dirnames, filenames in os.walk(str(resolved_root), followlinks=False):
+                if cancel_event is not None and cancel_event.is_set():
+                    dirnames[:] = []
+                    break
                 dirpath = Path(dirpath_str)
                 # Prune skipped/sensitive/symlink subdirectories in-place
                 kept_dirs: list[str] = []
@@ -624,6 +640,9 @@ class SecondBrainIndex:
                 dirnames[:] = kept_dirs
 
                 for fname in filenames:
+                    if cancel_event is not None and cancel_event.is_set():
+                        dirnames[:] = []
+                        break
                     if fname == ".DS_Store":
                         skipped_ignored += 1
                         continue
@@ -637,6 +656,18 @@ class SecondBrainIndex:
                     except OSError:
                         skipped_ignored += 1
                         continue
+                    # Enforce folder root containment for file symlinks (prevent escaping root!)
+                    if fpath.is_symlink():
+                        try:
+                            resolved_file.relative_to(resolved_root)
+                        except ValueError:
+                            logger.debug(
+                                "Second Brain skipped file symlink escaping folder root: %s -> %s",
+                                fpath,
+                                resolved_file,
+                            )
+                            skipped_ignored += 1
+                            continue
                     if is_sensitive_document_path(resolved_file):
                         skipped_ignored += 1
                         continue
@@ -649,17 +680,38 @@ class SecondBrainIndex:
                     key = str(resolved_file)
                     if key in seen_resolved:
                         continue
+                    if len(candidates) >= self.max_files:
+                        if not cap_reached:
+                            logger.warning(
+                                "Second Brain reached max_files safety cap (%d); skipping remaining files",
+                                self.max_files,
+                            )
+                            cap_reached = True
+                        skipped_ignored += 1
+                        dirnames[:] = []
+                        break
                     seen_resolved.add(key)
                     candidates.append(resolved_file)
 
+                if cap_reached:
+                    break
+
         return candidates, valid_folders, skipped_ignored
 
-    def index_folders(self, folders: Sequence[str | Path]) -> IndexStats:
-        """Incrementally index configured folders, re-index modified files, and prune deleted files."""
+    def index_folders(
+        self,
+        folders: Sequence[str | Path],
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> IndexStats:
+        """Incrementally index configured folders with non-blocking I/O and cooperative cancellation."""
         start_ts = time.perf_counter()
         stats = IndexStats()
 
-        candidates, valid_folders, skipped_ignored = self._discover_candidate_files(folders)
+        candidates, valid_folders, skipped_ignored = self._discover_candidate_files(
+            folders,
+            cancel_event=cancel_event,
+        )
         stats.skipped_ignored += skipped_ignored
 
         with self._lock:
@@ -673,48 +725,73 @@ class SecondBrainIndex:
                     for r in existing_rows
                 }
 
-                seen_paths: set[str] = set()
-                max_extract_chars = max(24000, self.max_chunks_per_file * self.chunk_size)
+        def _prune_single_path(target_path: str) -> None:
+            with self._lock:
+                with closing(self._connect()) as conn:
+                    self._delete_file_entries(conn, target_path)
+                    conn.commit()
 
-                for file_path in candidates:
-                    # Re-verify privacy guard right before reading
-                    if is_sensitive_document_path(file_path):
-                        stats.skipped_ignored += 1
-                        continue
-                    try:
-                        st = file_path.stat()
-                    except OSError:
-                        stats.errors += 1
-                        continue
+        seen_paths: set[str] = set()
+        max_extract_chars = max(24000, self.max_chunks_per_file * self.chunk_size)
+        cancelled = bool(cancel_event is not None and cancel_event.is_set())
 
-                    if st.st_size <= 0 or st.st_size > self.max_file_bytes:
-                        stats.skipped_ignored += 1
-                        continue
+        # All file I/O, parsing, chunking, and sparse vectorization run OUTSIDE self._lock & SQLite tx
+        for file_path in candidates:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            # Re-verify privacy guard right before reading
+            if is_sensitive_document_path(file_path):
+                stats.skipped_ignored += 1
+                continue
+            try:
+                st = file_path.stat()
+            except OSError:
+                stats.errors += 1
+                continue
 
-                    path_str = str(file_path)
-                    seen_paths.add(path_str)
+            path_str = str(file_path)
 
-                    prev = existing.get(path_str)
-                    if prev is not None and prev[0] == st.st_mtime_ns and prev[1] == st.st_size:
-                        stats.skipped_unchanged += 1
-                        continue
+            if st.st_size <= 0 or st.st_size > self.max_file_bytes:
+                if path_str in existing:
+                    _prune_single_path(path_str)
+                    existing.pop(path_str, None)
+                    stats.pruned_files += 1
+                stats.skipped_ignored += 1
+                continue
 
-                    doc = read_local_document(file_path, max_chars=max_extract_chars)
-                    if doc.error:
-                        logger.debug("Second Brain skipped %s: %s", file_path.name, doc.error)
-                        stats.errors += 1
-                        continue
+            prev = existing.get(path_str)
+            if prev is not None and prev[0] == st.st_mtime_ns and prev[1] == st.st_size:
+                seen_paths.add(path_str)
+                stats.skipped_unchanged += 1
+                continue
 
-                    extracted = (doc.text or "").strip()
-                    if not extracted:
-                        stats.skipped_ignored += 1
-                        continue
+            doc = read_local_document(file_path, max_chars=max_extract_chars)
+            if doc.error:
+                seen_paths.add(path_str)
+                logger.debug("Second Brain skipped %s: %s", file_path.name, doc.error)
+                stats.errors += 1
+                continue
 
-                    content_hash = hashlib.sha256(extracted.encode("utf-8", errors="replace")).hexdigest()[:16]
-                    now_iso = datetime.now(timezone.utc).isoformat()
+            extracted = (doc.text or "").strip()
+            if not extracted:
+                if path_str in existing:
+                    _prune_single_path(path_str)
+                    existing.pop(path_str, None)
+                    stats.pruned_files += 1
+                stats.skipped_ignored += 1
+                continue
 
-                    # If mtime changed (e.g. touch) but content hash is identical, update metadata only
-                    if prev is not None and prev[2] == content_hash:
+            content_hash = hashlib.sha256(extracted.encode("utf-8", errors="replace")).hexdigest()[:16]
+            now_iso = datetime.now(timezone.utc).isoformat()
+
+            # If mtime changed (e.g. touch) but content hash is identical, update metadata only
+            if prev is not None and prev[2] == content_hash:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+                with self._lock:
+                    with closing(self._connect()) as conn:
                         conn.execute(
                             """
                             UPDATE indexed_files
@@ -723,25 +800,45 @@ class SecondBrainIndex:
                             """,
                             (int(st.st_mtime_ns), int(st.st_size), now_iso, path_str),
                         )
-                        stats.skipped_unchanged += 1
-                        continue
+                        conn.commit()
+                seen_paths.add(path_str)
+                stats.skipped_unchanged += 1
+                continue
 
-                    chunks = chunk_document_text(
-                        extracted,
-                        chunk_size=self.chunk_size,
-                        overlap=self.chunk_overlap,
-                        max_chunks=self.max_chunks_per_file,
-                        file_ext=file_path.suffix.lower(),
-                    )
-                    if not chunks:
-                        stats.skipped_ignored += 1
-                        continue
+            chunks = chunk_document_text(
+                extracted,
+                chunk_size=self.chunk_size,
+                overlap=self.chunk_overlap,
+                max_chunks=self.max_chunks_per_file,
+                file_ext=file_path.suffix.lower(),
+            )
+            if not chunks:
+                if path_str in existing:
+                    _prune_single_path(path_str)
+                    existing.pop(path_str, None)
+                    stats.pruned_files += 1
+                stats.skipped_ignored += 1
+                continue
 
+            file_stem_words = re.sub(r"[_\-\.]+", " ", file_path.stem).strip()
+            prepared_chunks: list[tuple[int, str, str, str]] = []
+            for chunk_idx, (heading, chunk_text) in enumerate(chunks):
+                vec_source = f"{file_stem_words} {heading} {chunk_text}".strip()
+                vec = compute_bilingual_sparse_vector(vec_source)
+                prepared_chunks.append(
+                    (chunk_idx, heading, chunk_text, json.dumps(vec, separators=(",", ":")))
+                )
+
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+
+            # Short locked per-file SQLite transaction for upsert + commit
+            with self._lock:
+                with closing(self._connect()) as conn:
                     self._delete_file_entries(conn, path_str)
-                    file_stem_words = re.sub(r"[_\-\.]+", " ", file_path.stem).strip()
                     has_fts = self._has_fts5_table(conn)
-
-                    for chunk_idx, (heading, chunk_text) in enumerate(chunks):
+                    for chunk_idx, heading, chunk_text, vec_json in prepared_chunks:
                         cur = conn.execute(
                             """
                             INSERT INTO rag_chunks (file_path, chunk_index, heading, text)
@@ -764,11 +861,9 @@ class SecondBrainIndex:
                                     self._fts5_available = False
                                     has_fts = False
 
-                        vec_source = f"{file_stem_words} {heading} {chunk_text}".strip()
-                        vec = compute_bilingual_sparse_vector(vec_source)
                         conn.execute(
                             "INSERT OR REPLACE INTO rag_vectors (chunk_id, vec_json) VALUES (?, ?)",
-                            (chunk_id, json.dumps(vec, separators=(",", ":"))),
+                            (chunk_id, vec_json),
                         )
                         stats.chunks_written += 1
 
@@ -779,24 +874,32 @@ class SecondBrainIndex:
                         """,
                         (path_str, int(st.st_mtime_ns), int(st.st_size), content_hash, now_iso),
                     )
-                    stats.indexed_files += 1
+                    conn.commit()
+            seen_paths.add(path_str)
+            stats.indexed_files += 1
 
-                # Prune deleted files and files from removed folders
-                stale_paths = [p for p in existing if p not in seen_paths]
-                for stale in stale_paths:
-                    self._delete_file_entries(conn, stale)
-                    stats.pruned_files += 1
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
 
-                now_iso = datetime.now(timezone.utc).isoformat()
-                conn.execute(
-                    "INSERT OR REPLACE INTO rag_meta (key, value) VALUES (?, ?)",
-                    ("indexed_folders", json.dumps(valid_folders, ensure_ascii=False)),
-                )
-                conn.execute(
-                    "INSERT OR REPLACE INTO rag_meta (key, value) VALUES (?, ?)",
-                    ("last_indexed_at", now_iso),
-                )
-                conn.commit()
+        # Final short locked transaction for stale-path pruning (only if completed) + counts
+        with self._lock:
+            with closing(self._connect()) as conn:
+                if not cancelled:
+                    stale_paths = [p for p in existing if p not in seen_paths]
+                    for stale in stale_paths:
+                        self._delete_file_entries(conn, stale)
+                        stats.pruned_files += 1
+
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    conn.execute(
+                        "INSERT OR REPLACE INTO rag_meta (key, value) VALUES (?, ?)",
+                        ("indexed_folders", json.dumps(valid_folders, ensure_ascii=False)),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO rag_meta (key, value) VALUES (?, ?)",
+                        ("last_indexed_at", now_iso),
+                    )
+                    conn.commit()
 
                 row_f = conn.execute("SELECT COUNT(*) AS cnt FROM indexed_files").fetchone()
                 row_c = conn.execute("SELECT COUNT(*) AS cnt FROM rag_chunks").fetchone()
@@ -812,6 +915,7 @@ class SecondBrainIndex:
             pruned_files=stats.pruned_files,
             total_files=stats.total_files,
             total_chunks=stats.total_chunks,
+            cancelled=cancelled,
             elapsed_ms=stats.elapsed_ms,
         )
         return stats
@@ -851,12 +955,12 @@ class SecondBrainIndex:
         if not search_terms:
             return []
         clauses = " OR ".join(
-            "(LOWER(text) LIKE ? OR LOWER(heading) LIKE ? OR LOWER(file_path) LIKE ?)"
+            "(LOWER(text) LIKE ? ESCAPE '\\' OR LOWER(heading) LIKE ? ESCAPE '\\' OR LOWER(file_path) LIKE ? ESCAPE '\\')"
             for _ in search_terms
         )
         params: list[str] = []
         for term in search_terms:
-            like = f"%{term}%"
+            like = f"%{_escape_like(term)}%"
             params.extend([like, like, like])
         rows = conn.execute(
             f"SELECT id, file_path, heading, text FROM rag_chunks WHERE {clauses}",
@@ -885,12 +989,9 @@ class SecondBrainIndex:
         if not q_vec:
             return []
 
-        rows = conn.execute("SELECT chunk_id, vec_json FROM rag_vectors").fetchall()
-        if not rows:
-            return []
-
-        scored: list[tuple[float, int]] = []
-        for r in rows:
+        eff_limit = max(1, int(limit))
+        top_heap: list[tuple[float, int]] = []
+        for r in conn.execute("SELECT chunk_id, vec_json FROM rag_vectors"):
             try:
                 stored = json.loads(str(r["vec_json"]))
             except json.JSONDecodeError:
@@ -898,11 +999,17 @@ class SecondBrainIndex:
             if not isinstance(stored, dict):
                 continue
             sim = sparse_cosine(q_vec, stored)
-            if sim >= min_score:
-                scored.append((sim, int(r["chunk_id"])))
+            if sim < min_score:
+                continue
+            entry = (sim, -int(r["chunk_id"]))
+            if len(top_heap) < eff_limit:
+                heapq.heappush(top_heap, entry)
+            elif entry > top_heap[0]:
+                heapq.heapreplace(top_heap, entry)
 
-        scored.sort(key=lambda item: (item[0], -item[1]), reverse=True)
-        return [cid for _sim, cid in scored[: max(1, int(limit))]]
+        if not top_heap:
+            return []
+        return [-neg_cid for _sim, neg_cid in heapq.nlargest(eff_limit, top_heap)]
 
     def search(self, query: str, top_k: int = 5) -> list[RagHit]:
         """Hybrid search combining SQLite FTS5 BM25 + bilingual Hinglish↔English cosine via RRF."""
@@ -974,6 +1081,7 @@ class SecondBrainIndex:
                     "last_indexed_at": "",
                     "max_file_mb": self.max_file_mb,
                     "max_chunks_per_file": self.max_chunks_per_file,
+                    "max_files": self.max_files,
                 }
             try:
                 size_bytes = self.db_path.stat().st_size
@@ -1018,4 +1126,5 @@ class SecondBrainIndex:
                 "last_indexed_at": last_indexed_at,
                 "max_file_mb": self.max_file_mb,
                 "max_chunks_per_file": self.max_chunks_per_file,
+                "max_files": self.max_files,
             }

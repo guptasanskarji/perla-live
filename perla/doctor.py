@@ -191,6 +191,7 @@ def _check_second_brain_rag(cfg: PerlaConfig) -> dict[str, Any]:
         db_path=cfg.rag.db_path,
         max_file_mb=cfg.rag.max_file_mb,
         max_chunks_per_file=cfg.rag.max_chunks_per_file,
+        max_files=cfg.rag.max_files,
     )
     stats = idx.get_stats()
     configured_cnt = len(cfg.rag.folders)
@@ -224,7 +225,9 @@ def _add_rag_folder_to_config(config_path: Path, folder_path: Path) -> bool:
         parsed = {}
     rag_sec = parsed.get("rag")
     existing_folders = (
-        rag_sec.get("folders", []) if isinstance(rag_sec, dict) and isinstance(rag_sec.get("folders"), list) else []
+        list(rag_sec.get("folders", []))
+        if isinstance(rag_sec, dict) and isinstance(rag_sec.get("folders"), list)
+        else []
     )
     existing_resolved = {
         str(Path(str(f)).expanduser().resolve(strict=False)) for f in existing_folders if str(f).strip()
@@ -232,7 +235,7 @@ def _add_rag_folder_to_config(config_path: Path, folder_path: Path) -> bool:
     if folder_resolved in existing_resolved:
         return False
 
-    yaml_item = f'    - {json.dumps(folder_resolved)}'
+    yaml_item = f"    - {json.dumps(folder_resolved)}"
     lines = existing_text.splitlines()
     updated_lines: list[str] = []
 
@@ -242,6 +245,23 @@ def _add_rag_folder_to_config(config_path: Path, folder_path: Path) -> bool:
         i = 0
         while i < len(lines):
             line = lines[i]
+            m_empty_rag = re.match(r"^rag\s*:\s*(?:\{\s*\}|null|~)\s*(#.*)?$", line)
+            if m_empty_rag:
+                in_rag = True
+                comment = (m_empty_rag.group(1) or "").strip()
+                updated_lines.append(f"rag: {comment}" if comment else "rag:")
+                i += 1
+                continue
+            m_flow_rag = re.match(r"^rag\s*:\s*\{.+\}\s*(#.*)?$", line)
+            if m_flow_rag and isinstance(rag_sec, dict):
+                merged_rag = dict(rag_sec)
+                merged_rag["folders"] = [str(f) for f in existing_folders] + [folder_resolved]
+                dumped = yaml.safe_dump({"rag": merged_rag}, sort_keys=False).rstrip("\n")
+                updated_lines.extend(dumped.splitlines())
+                inserted = True
+                in_rag = False
+                i += 1
+                continue
             if re.match(r"^rag\s*:", line):
                 in_rag = True
                 updated_lines.append(line)
@@ -253,27 +273,67 @@ def _add_rag_folder_to_config(config_path: Path, folder_path: Path) -> bool:
                     updated_lines.append(yaml_item)
                     inserted = True
                 in_rag = False
-            if in_rag and not inserted and re.match(r"^\s+folders\s*:\s*\[\s*\]\s*(#.*)?$", line):
-                indent = line[: len(line) - len(line.lstrip())]
-                updated_lines.append(f"{indent}folders:")
-                updated_lines.append(f"{indent}  - {json.dumps(folder_resolved)}")
-                inserted = True
-                i += 1
-                continue
-            if in_rag and not inserted and re.match(r"^\s+folders\s*:\s*(#.*)?$", line):
-                indent = line[: len(line) - len(line.lstrip())]
-                updated_lines.append(line)
-                i += 1
-                while i < len(lines) and (
-                    re.match(r"^\s+-\s+", lines[i]) or not lines[i].strip() or lines[i].lstrip().startswith("#")
-                ):
-                    if lines[i].strip() and not lines[i].lstrip().startswith("#") and not re.match(r"^\s+-\s+", lines[i]):
-                        break
-                    updated_lines.append(lines[i])
+            if in_rag and not inserted:
+                # Inline list: folders: [] or folders: ["~/Notes"] or multi-line flow list
+                m_inline = re.match(r"^(\s+)folders\s*:\s*(\[.*)$", line)
+                if m_inline:
+                    indent = m_inline.group(1)
+                    rest = m_inline.group(2)
+                    # Consume continuation lines if multi-line flow list does not close on same line
+                    code_part = rest.split("#", 1)[0]
+                    while "]" not in code_part and (i + 1) < len(lines):
+                        i += 1
+                        code_part = lines[i].split("#", 1)[0]
+                    updated_lines.append(f"{indent}folders:")
+                    for prev_f in existing_folders:
+                        updated_lines.append(f"{indent}  - {json.dumps(str(prev_f))}")
+                    updated_lines.append(f"{indent}  - {json.dumps(folder_resolved)}")
+                    inserted = True
                     i += 1
-                updated_lines.append(f"{indent}  - {json.dumps(folder_resolved)}")
-                inserted = True
-                continue
+                    continue
+
+                # Explicit null folders: null / folders: ~
+                m_null = re.match(r"^(\s+)folders\s*:\s*(?:null|~)\s*(#.*)?$", line)
+                if m_null:
+                    indent = m_null.group(1)
+                    updated_lines.append(f"{indent}folders:")
+                    updated_lines.append(f"{indent}  - {json.dumps(folder_resolved)}")
+                    inserted = True
+                    i += 1
+                    continue
+
+                # Block sequence: folders:\n  - ... (same indent) or folders:\n    - ... (nested indent)
+                m_block = re.match(r"^(\s+)folders\s*:\s*(#.*)?$", line)
+                if m_block:
+                    indent = m_block.group(1)
+                    key_indent = len(indent)
+                    updated_lines.append(line)
+                    i += 1
+                    item_indent: str | None = None
+                    pending_trivia: list[str] = []
+                    while i < len(lines):
+                        cur = lines[i]
+                        stripped = cur.strip()
+                        if not stripped or stripped.startswith("#"):
+                            pending_trivia.append(cur)
+                            i += 1
+                            continue
+                        cur_indent = len(cur) - len(cur.lstrip())
+                        m_item = re.match(r"^(\s*)-\s+", cur)
+                        if m_item and cur_indent >= key_indent:
+                            updated_lines.extend(pending_trivia)
+                            pending_trivia.clear()
+                            if item_indent is None:
+                                item_indent = m_item.group(1)
+                            updated_lines.append(cur)
+                            i += 1
+                            continue
+                        break
+                    eff_indent = item_indent if item_indent is not None else f"{indent}  "
+                    updated_lines.append(f"{eff_indent}- {json.dumps(folder_resolved)}")
+                    updated_lines.extend(pending_trivia)
+                    inserted = True
+                    continue
             updated_lines.append(line)
             i += 1
         if in_rag and not inserted:
@@ -291,12 +351,35 @@ def _add_rag_folder_to_config(config_path: Path, folder_path: Path) -> bool:
             + f"{yaml_item}\n"
         )
 
-    # Validate YAML before replacing
-    yaml.safe_load(new_text)
+    # Strictly validate rendered YAML & folder count BEFORE atomic os.replace()
+    loaded = yaml.safe_load(new_text)
+    loaded_folders = (
+        loaded.get("rag", {}).get("folders")
+        if isinstance(loaded, dict) and isinstance(loaded.get("rag"), dict)
+        else None
+    )
+    if not isinstance(loaded_folders, list) or len(loaded_folders) != len(existing_folders) + 1:
+        raise ValueError(
+            f"Refused to save config.yaml: expected {len(existing_folders) + 1} rag.folders "
+            f"entries after update, got {loaded_folders!r}"
+        )
+    loaded_resolved = {
+        str(Path(str(f)).expanduser().resolve(strict=False)) for f in loaded_folders if str(f).strip()
+    }
+    if folder_resolved not in loaded_resolved:
+        raise ValueError(f"Refused to save config.yaml: {folder_resolved} missing from rag.folders")
+
     config_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = config_path.with_name(f".{config_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(new_text, encoding="utf-8")
-    os.replace(tmp, config_path)
+    try:
+        tmp.write_text(new_text, encoding="utf-8")
+        os.replace(tmp, config_path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return True
 
 
@@ -321,6 +404,7 @@ def _index_folder_cli(config_path: Path, folder_raw: str) -> tuple[bool, str]:
         db_path=cfg.rag.db_path,
         max_file_mb=cfg.rag.max_file_mb,
         max_chunks_per_file=cfg.rag.max_chunks_per_file,
+        max_files=cfg.rag.max_files,
     )
     stats = idx.index_folders(folders)
     action_lbl = "Added & indexed" if added else "Re-indexed"

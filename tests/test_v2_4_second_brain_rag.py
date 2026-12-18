@@ -491,4 +491,6 @@ class TestSecondBrainToolWatcherDashboardAndVoice:
         assert spoken2 and "career_resume.md" in spoken2[-1]
 
         assert app2._handle_quick_command("second brain index karo") is True
-        assert "1 files" in spoken2[-1]
+        if app2._rag_sync_thread is not None:
+            app2._rag_sync_thread.join(timeout=5.0)
+        assert any("1 files" in m for m in spoken2)

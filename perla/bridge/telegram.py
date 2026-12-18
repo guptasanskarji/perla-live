@@ -41,6 +41,7 @@ from perla.actions.calendar_sync import (
 from perla.actions.commands import fetch_weather, search_local_files
 from perla.brain import StandaloneBrain
 from perla.brain.providers import DEFAULT_SECRETS_PATH, resolve_api_key
+from perla.brain.tools import BrainToolRegistry
 from perla.config import PerlaConfig, load_config
 from perla.memory import PersonalMemoryManager
 from perla.utils.logging_manager import init_logging, log_event, redact_secrets, shutdown_logging
@@ -408,6 +409,91 @@ class TelegramHTTPClient:
             raise TelegramAPIError(redact_secrets(f"Telegram sendVoice failed: {exc}")) from exc
 
 
+class _RemoteSafeToolRegistryProxy:
+    """Non-mutating tool registry wrapper enforcing REMOTE_SAFE_BRAIN_TOOLS for Telegram."""
+
+    def __init__(
+        self,
+        inner: Any,
+        allowed_tools: frozenset[str] = REMOTE_SAFE_BRAIN_TOOLS,
+    ) -> None:
+        self._inner = inner
+        base_allowed = getattr(inner, "allowed_tools", None)
+        self.allowed_tools: frozenset[str] = (
+            frozenset(allowed_tools) & frozenset(base_allowed)
+            if base_allowed is not None
+            else frozenset(allowed_tools)
+        )
+
+    def schemas(self) -> list[dict[str, Any]]:
+        raw = self._inner.schemas() if hasattr(self._inner, "schemas") else []
+        return [
+            schema
+            for schema in raw
+            if str((schema.get("function") or {}).get("name") or "") in self.allowed_tools
+        ]
+
+    def execute(self, name: str, arguments: Any = None) -> str:
+        tool_name = (name or "").strip()
+        if tool_name not in self.allowed_tools:
+            log_event("brain_tool_blocked", level="WARNING", tool=tool_name)
+            return f"Tool '{tool_name}' is disabled in remote safety mode."
+        return self._inner.execute(tool_name, arguments)
+
+    def close(self) -> None:
+        if hasattr(self._inner, "close"):
+            self._inner.close()
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._inner, item)
+
+
+class _RemoteSafeBrainProxy:
+    """Non-mutating brain proxy that isolates Telegram tool access without altering caller brain."""
+
+    def __init__(self, inner_brain: Any) -> None:
+        self._inner = inner_brain
+        self.tools = _RemoteSafeToolRegistryProxy(inner_brain.tools, REMOTE_SAFE_BRAIN_TOOLS)
+        if isinstance(inner_brain, StandaloneBrain):
+            self._isolated: Optional[StandaloneBrain] = StandaloneBrain(
+                config=inner_brain.config,
+                client=inner_brain.client,
+                tools=self.tools,  # type: ignore[arg-type]
+                session=inner_brain.session,
+                memory=inner_brain.memory,
+                notes_timers=inner_brain.notes_timers,
+                memory_enabled=inner_brain.memory_enabled,
+                max_memory_items=inner_brain.max_memory_items,
+                max_memory_chars=inner_brain.max_memory_chars,
+                environ=inner_brain._environ,
+                ollama_probe=inner_brain._ollama_probe,
+            )
+        else:
+            self._isolated = None
+
+    def respond(self, user_text: str, **kwargs: Any) -> Any:
+        if self._isolated is not None:
+            return self._isolated.respond(user_text, **kwargs)
+        return self._inner.respond(user_text, **kwargs)
+
+    def close(self) -> None:
+        if hasattr(self._inner, "close"):
+            self._inner.close()
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._inner, item)
+
+
+def _isolate_remote_brain(brain: Optional[Any]) -> Optional[Any]:
+    """Return a remote-safe brain without mutating caller-owned brain/tools in place."""
+    if brain is None or not hasattr(brain, "tools"):
+        return brain
+    existing_allowed = getattr(brain.tools, "allowed_tools", None)
+    if existing_allowed is not None and frozenset(existing_allowed).issubset(REMOTE_SAFE_BRAIN_TOOLS):
+        return brain
+    return _RemoteSafeBrainProxy(brain)
+
+
 class TelegramBridge:
     """Single-user zero-port Telegram phone bridge routing text & voice notes to Perla."""
 
@@ -441,9 +527,7 @@ class TelegramBridge:
         )
         self.memory = memory or PersonalMemoryManager()
         self.notes_timers = notes_timers or NotesAndTimersManager()
-        self.brain = brain
-        if self.brain is not None and hasattr(self.brain, "tools"):
-            self.brain.tools.allowed_tools = REMOTE_SAFE_BRAIN_TOOLS
+        self.brain = _isolate_remote_brain(brain)
         self.transcriber = transcriber
         self.voice_replies = bool(voice_replies)
         self.edge_voice = edge_voice
@@ -750,12 +834,26 @@ def build_bridge_from_config(
     """Create a configured `TelegramBridge` wired to Perla's Brain, Memory, and Todos."""
     mem = memory or PersonalMemoryManager()
     nt = notes_timers or NotesAndTimersManager()
-    br = brain or StandaloneBrain(
-        config=config.brain,
-        memory=mem,
-        notes_timers=nt,
-        default_city=config.weather.default_city,
-    )
+    if brain is None:
+        safe_tools = BrainToolRegistry(
+            memory=mem,
+            notes_timers=nt,
+            default_city=config.weather.default_city,
+            brain_config=config.brain,
+            allowed_tools=REMOTE_SAFE_BRAIN_TOOLS,
+        )
+        br: StandaloneBrain = StandaloneBrain(
+            config=config.brain,
+            tools=safe_tools,
+            memory=mem,
+            notes_timers=nt,
+            default_city=config.weather.default_city,
+            memory_enabled=config.memory.enabled and config.memory.auto_inject,
+            max_memory_items=config.memory.max_context_items,
+            max_memory_chars=config.memory.max_context_chars,
+        )
+    else:
+        br = brain
     tg_cfg = config.bridge.telegram
     eff_transcriber = transcriber if transcriber is not None else _build_lazy_stt_transcriber(config)
     return TelegramBridge(

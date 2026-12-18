@@ -664,7 +664,7 @@ async function loadMcp() {
          </div>
          <div style="display:flex;align-items:center;gap:8px;">
            <span class="badge ${s.disabled ? 'off' : 'ok'}">${s.disabled ? 'Disabled' : 'Enabled'}</span>
-           <button type="button" onclick="toggleMcp('${esc(s.name)}')">${s.disabled ? 'Enable' : 'Disable'}</button>
+           <button type="button" data-name="${esc(s.name)}" data-disabled="${s.disabled ? 'true' : 'false'}" onclick="toggleMcp(this.dataset.name)">${s.disabled ? 'Enable' : 'Disable'}</button>
          </div>
        </div>`
     ).join('') : '<div class="row-sub">No MCP servers configured yet. Click a starter preset above.</div>';
@@ -694,7 +694,7 @@ async function loadMeetings() {
     document.getElementById('meetings-list').innerHTML = files.length ? files.map(m =>
       `<div class="row">
          <div class="row-left"><div class="row-title">${esc(m.name)}</div><div class="row-sub">${esc(m.size_bytes)} bytes</div></div>
-         <button type="button" onclick="openMeeting('${esc(m.name)}')">Open</button>
+         <button type="button" data-name="${esc(m.name)}" onclick="openMeeting(this.dataset.name)">Open</button>
        </div>`
     ).join('') : '<div class="row-sub">No meeting transcripts saved yet.</div>';
   } catch (e) { toast(e.message, true); }
@@ -720,8 +720,8 @@ async function loadSecrets() {
          </div>
          <div style="display:flex;gap:8px;flex:2;min-width:260px;">
            <input type="password" id="sec-${esc(s.key)}" placeholder="Enter new value (write-only)..." autocomplete="off" />
-           <button type="button" class="primary" onclick="saveSecret('${esc(s.key)}')">Save</button>
-           <button type="button" class="danger" onclick="clearSecret('${esc(s.key)}')">Clear</button>
+           <button type="button" class="primary" data-key="${esc(s.key)}" onclick="saveSecret(this.dataset.key)">Save</button>
+           <button type="button" class="danger" data-key="${esc(s.key)}" onclick="clearSecret(this.dataset.key)">Clear</button>
          </div>
        </div>`
     ).join('');

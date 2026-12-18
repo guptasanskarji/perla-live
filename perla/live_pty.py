@@ -99,6 +99,7 @@ from perla.utils.logging_manager import LogMaintainer, init_logging, log_event, 
 from perla.utils.modes import VoiceModeManager, parse_mode_command
 from perla.utils.notes_timers import NotesAndTimersManager
 from perla.utils.screen import build_screen_prompt, capture_screen, is_screen_request
+from perla.utils.subprocess_utils import reap_popen_async, win_no_window_kwargs
 from perla.vision import (
     VisionClient,
     build_document_prompt,
@@ -524,17 +525,13 @@ def _adjust_system_volume(action: str) -> None:
             return
         ps_cmd = f"$w = New-Object -ComObject WScript.Shell; {snippet}"
         try:
-            popen_kwargs: dict[str, Any] = {
-                "stdout": subprocess.DEVNULL,
-                "stderr": subprocess.DEVNULL,
-            }
-            create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            if create_no_window:
-                popen_kwargs["creationflags"] = create_no_window
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
-                **popen_kwargs,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **win_no_window_kwargs(),
             )
+            reap_popen_async(proc, timeout=5.0)
         except Exception as exc:
             logger.debug("Windows volume adjustment failed (%s): %s", action, exc)
 
@@ -665,6 +662,7 @@ class PerlaLivePTY:
             db_path=config.rag.db_path,
             max_file_mb=config.rag.max_file_mb,
             max_chunks_per_file=config.rag.max_chunks_per_file,
+            max_files=config.rag.max_files,
         )
         self.rag_watcher: Optional[SecondBrainWatcher] = (
             SecondBrainWatcher(
@@ -675,6 +673,8 @@ class PerlaLivePTY:
             if (config.rag.enabled and config.rag.folders)
             else None
         )
+        self._rag_sync_lock = threading.Lock()
+        self._rag_sync_thread: Optional[threading.Thread] = None
         self.routines = RoutineManager()
         self.profiler = LatencyProfiler()
         self.log_maintainer: Optional[LogMaintainer] = (
@@ -728,7 +728,7 @@ class PerlaLivePTY:
                 config,
                 memory=self.memory,
                 notes_timers=self.notes_timers,
-                brain=self.brain,
+                brain=None,
                 transcriber=self._transcribe_meeting_chunk,
             )
             if config.bridge.telegram.enabled
@@ -962,12 +962,61 @@ class PerlaLivePTY:
         if new_cfg.conversation.vad_enabled and not self.vad.is_loaded:
             self.vad.load()
 
+        # Live Second-Brain RAG config reload (index settings & watcher lifecycle)
+        old_rag = self.config.rag
+        new_rag = new_cfg.rag
+        old_rag_index_sig = (
+            str(Path(old_rag.db_path).expanduser()),
+            float(old_rag.max_file_mb),
+            int(old_rag.max_chunks_per_file),
+            int(old_rag.max_files),
+        )
+        new_rag_index_sig = (
+            str(Path(new_rag.db_path).expanduser()),
+            float(new_rag.max_file_mb),
+            int(new_rag.max_chunks_per_file),
+            int(new_rag.max_files),
+        )
+        old_rag_watch_sig = (
+            bool(old_rag.enabled),
+            tuple(str(f).strip() for f in old_rag.folders if str(f).strip()),
+            float(old_rag.poll_interval_seconds),
+        )
+        new_rag_watch_sig = (
+            bool(new_rag.enabled),
+            tuple(str(f).strip() for f in new_rag.folders if str(f).strip()),
+            float(new_rag.poll_interval_seconds),
+        )
+
         with self._config_lock:
             self.config = new_cfg
         self.commands.default_city = new_cfg.weather.default_city
+        if new_rag_index_sig != old_rag_index_sig:
+            self.rag_index = SecondBrainIndex(
+                db_path=new_rag.db_path,
+                max_file_mb=new_rag.max_file_mb,
+                max_chunks_per_file=new_rag.max_chunks_per_file,
+                max_files=new_rag.max_files,
+            )
         if self.brain is not None:
             self.brain.config = new_cfg.brain
             self.brain.tools.default_city = new_cfg.weather.default_city
+            self.brain.tools.rag_index = self.rag_index
+        if new_rag_watch_sig != old_rag_watch_sig or new_rag_index_sig != old_rag_index_sig:
+            if self.rag_watcher is not None:
+                try:
+                    self.rag_watcher.stop(timeout=2.0)
+                except Exception:
+                    pass
+                self.rag_watcher = None
+            if new_rag.enabled and new_rag.folders:
+                self.rag_watcher = SecondBrainWatcher(
+                    self.rag_index,
+                    folders=new_rag.folders,
+                    poll_interval_seconds=new_rag.poll_interval_seconds,
+                )
+                if not self._stop_event.is_set():
+                    self.rag_watcher.start()
         self.vision.config = new_cfg.brain
 
         self._config_mtime_ns = self._stat_config_mtime()
@@ -2271,22 +2320,48 @@ class PerlaLivePTY:
                     self._enqueue_speech(msg, record_latency=False)
                 return True
 
-            self._hud("processing", "Perla · Indexing Second Brain...", "Syncing local folders")
-            stats = self.rag_index.index_folders(self.config.rag.folders)
-            msg = (
-                f"Second Brain sync complete: {stats.total_files} files aur {stats.total_chunks} "
-                f"chunks indexed hain ({stats.indexed_files} updated, {stats.pruned_files} pruned)."
-            )
-            self._hud("action", "Perla · Second Brain", msg)
-            if not self._muted_event.is_set():
-                self._enqueue_speech(msg, record_latency=False)
+            with self._rag_sync_lock:
+                if self._rag_sync_thread is not None and self._rag_sync_thread.is_alive():
+                    busy_msg = "Second Brain indexing pehle se background mein chal rahi hai."
+                    self._hud("processing", "Perla · Second Brain", busy_msg)
+                    if not self._muted_event.is_set():
+                        self._enqueue_speech(busy_msg, record_latency=False)
+                    return True
+
+                folders = list(self.config.rag.folders)
+                rag_idx = self.rag_index
+
+                def _bg_rag_sync() -> None:
+                    try:
+                        stats = rag_idx.index_folders(folders, cancel_event=self._stop_event)
+                        if self._stop_event.is_set():
+                            return
+                        done_msg = (
+                            f"Second Brain sync complete: {stats.total_files} files aur {stats.total_chunks} "
+                            f"chunks indexed hain ({stats.indexed_files} updated, {stats.pruned_files} pruned)."
+                        )
+                        self._hud("action", "Perla · Second Brain", done_msg)
+                        if not self._muted_event.is_set():
+                            self._enqueue_speech(done_msg, record_latency=False)
+                    except Exception as exc:
+                        logger.warning("Background Second Brain sync failed: %s", exc)
+                        log_event("rag_manual_sync_error", level="WARNING", error=str(exc))
+                    finally:
+                        with self._rag_sync_lock:
+                            if self._rag_sync_thread is threading.current_thread():
+                                self._rag_sync_thread = None
+
+                self._hud("processing", "Perla · Indexing Second Brain...", "Syncing local folders")
+                t = threading.Thread(target=_bg_rag_sync, name="perla-rag-sync", daemon=True)
+                self._rag_sync_thread = t
+                t.start()
             return True
 
         # action == "search"
         stats = self.rag_index.get_stats()
         if stats.get("file_count", 0) == 0:
             if self.config.rag.folders:
-                self.rag_index.index_folders(self.config.rag.folders)
+                self.rag_index.index_folders(self.config.rag.folders, cancel_event=self._stop_event)
                 stats = self.rag_index.get_stats()
             if stats.get("file_count", 0) == 0:
                 msg = (
@@ -3163,6 +3238,10 @@ class PerlaLivePTY:
         self.proactive.stop()
         if self.rag_watcher is not None:
             self.rag_watcher.stop(timeout=2.0)
+        with self._rag_sync_lock:
+            rag_sync_t = self._rag_sync_thread
+        if rag_sync_t is not None and rag_sync_t.is_alive():
+            rag_sync_t.join(timeout=1.5)
         if self.telegram_bridge is not None:
             self.telegram_bridge.stop()
         if self.dashboard is not None:

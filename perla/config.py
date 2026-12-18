@@ -237,6 +237,7 @@ class RagConfig:
     poll_interval_seconds: float = 30.0
     max_file_mb: float = 5.0
     max_chunks_per_file: int = 40
+    max_files: int = 5000
 
 
 @dataclass

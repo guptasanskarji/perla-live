@@ -610,6 +610,17 @@ class DashboardServer:
             "raw_yaml": raw_yaml,
         }
 
+    def _reload_rag_config(self) -> None:
+        """Reload `rag` config live from config.yaml so newly added folders work without restart."""
+        cfg_path = self.paths.config_path if self.paths.config_path is not None else self.config_path
+        if cfg_path is None or not cfg_path.is_file():
+            return
+        try:
+            fresh = load_config(str(cfg_path))
+            self.config.rag = fresh.rag
+        except Exception as exc:
+            logger.debug("Dashboard live RAG config reload skipped: %s", exc)
+
     def _get_rag_index(self) -> SecondBrainIndex:
         db_path = (
             self.paths.rag_db_path
@@ -620,9 +631,11 @@ class DashboardServer:
             db_path=db_path,
             max_file_mb=self.config.rag.max_file_mb,
             max_chunks_per_file=self.config.rag.max_chunks_per_file,
+            max_files=self.config.rag.max_files,
         )
 
     def _get_rag_status(self) -> dict[str, Any]:
+        self._reload_rag_config()
         idx = self._get_rag_index()
         stats = idx.get_stats()
         configured = [str(f) for f in self.config.rag.folders if str(f).strip()]
@@ -633,6 +646,7 @@ class DashboardServer:
         }
 
     def _search_rag(self, query: str, top_k: int = 5) -> tuple[int, dict[str, Any]]:
+        self._reload_rag_config()
         clean = (query or "").strip()
         if not clean:
             return HTTPStatus.BAD_REQUEST, {"error": "Search query cannot be empty."}
@@ -657,6 +671,7 @@ class DashboardServer:
         }
 
     def _reindex_rag(self) -> tuple[int, dict[str, Any]]:
+        self._reload_rag_config()
         if not self.config.rag.enabled:
             return HTTPStatus.BAD_REQUEST, {"error": "Second Brain RAG is disabled in config.yaml."}
         idx = self._get_rag_index()
