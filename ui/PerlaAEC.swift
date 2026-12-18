@@ -90,6 +90,7 @@ final class CaptureContext {
     let renderBuf: UnsafeMutablePointer<Int16>
     let ring: LockFreePCMRingBuffer
     var stopFlag: Int32 = 0
+    var callbackCount: Int32 = 0
 
     init(_ u: AudioUnit) {
         self.unit = u
@@ -301,6 +302,7 @@ var inCb = AURenderCallbackStruct(
         )
         let status = AudioUnitRender(c.unit, ioActionFlags, inTimeStamp, 1, inNumberFrames, &abl)
         if status == noErr {
+            OSAtomicIncrement32(&c.callbackCount)
             c.ring.push(from: c.renderBuf, count: frames)
         }
         return status
@@ -367,6 +369,37 @@ guard st == noErr else {
     exit(11)
 }
 
+// Watch CoreAudio default input/output route changes (AirPods, Bluetooth, HDMI, dock)
+// so perla-aec exits immediately and AudioCapture restarts cleanly on the new route.
+let systemObject = AudioObjectID(kAudioObjectSystemObject)
+var defaultInAddr = AudioObjectPropertyAddress(
+    mSelector: kAudioHardwarePropertyDefaultInputDevice,
+    mScope: kAudioObjectPropertyScopeGlobal,
+    mElement: kAudioObjectPropertyElementMain
+)
+var defaultOutAddr = AudioObjectPropertyAddress(
+    mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+    mScope: kAudioObjectPropertyScopeGlobal,
+    mElement: kAudioObjectPropertyElementMain
+)
+let routeQueue = DispatchQueue(label: "perla.aec.route")
+let routeListener: AudioObjectPropertyListenerBlock = { _, _ in
+    fputs("CoreAudio default device changed; exiting for restart\n", stderr)
+    OSAtomicCompareAndSwap32Barrier(0, 1, &ctx.stopFlag)
+}
+let inListenerStatus = AudioObjectAddPropertyListenerBlock(
+    systemObject,
+    &defaultInAddr,
+    routeQueue,
+    routeListener
+)
+let outListenerStatus = AudioObjectAddPropertyListenerBlock(
+    systemObject,
+    &defaultOutAddr,
+    routeQueue,
+    routeListener
+)
+
 // Watch stdin EOF in background so closing stdin from Python shuts down cleanly
 if maxDuration == nil {
     DispatchQueue.global(qos: .utility).async {
@@ -377,14 +410,35 @@ if maxDuration == nil {
 }
 
 let startTime = Date()
-while ctx.stopFlag == 0 {
-    if let dur = maxDuration, Date().timeIntervalSince(startTime) >= dur {
+var lastSeenCallbacks: Int32 = OSAtomicAdd32Barrier(0, &ctx.callbackCount)
+var lastCallbackAdvanceTime = startTime
+var exitCode: Int32 = 0
+while OSAtomicAdd32Barrier(0, &ctx.stopFlag) == 0 {
+    let now = Date()
+    if let dur = maxDuration, now.timeIntervalSince(startTime) >= dur {
+        OSAtomicCompareAndSwap32Barrier(0, 1, &ctx.stopFlag)
+        break
+    }
+    let curCallbacks = OSAtomicAdd32Barrier(0, &ctx.callbackCount)
+    if curCallbacks != lastSeenCallbacks {
+        lastSeenCallbacks = curCallbacks
+        lastCallbackAdvanceTime = now
+    } else if maxDuration == nil && now.timeIntervalSince(lastCallbackAdvanceTime) >= 3.0 {
+        fputs("CoreAudio input stalled; exiting for restart\n", stderr)
+        exitCode = 12
         OSAtomicCompareAndSwap32Barrier(0, 1, &ctx.stopFlag)
         break
     }
     usleep(20_000)
 }
 
+if inListenerStatus == noErr {
+    _ = AudioObjectRemovePropertyListenerBlock(systemObject, &defaultInAddr, routeQueue, routeListener)
+}
+if outListenerStatus == noErr {
+    _ = AudioObjectRemovePropertyListenerBlock(systemObject, &defaultOutAddr, routeQueue, routeListener)
+}
+routeQueue.sync {}
 AudioOutputUnitStop(au)
 AudioUnitUninitialize(au)
 AudioComponentInstanceDispose(au)
@@ -392,4 +446,4 @@ _ = writerDone.wait(timeout: .now() + 0.5)
 sigIntSrc.cancel()
 sigTermSrc.cancel()
 Unmanaged<CaptureContext>.fromOpaque(ctxPtr).release()
-exit(0)
+exit(exitCode)

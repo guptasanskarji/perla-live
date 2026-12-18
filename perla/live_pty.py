@@ -2837,6 +2837,9 @@ class PerlaLivePTY:
                 stream_session.feed(init_chunk, sample_rate=sr)
 
         completed_speech = False
+        wall_start = time.monotonic()
+        last_chunk_ts = wall_start
+        restart_attempted = False
         try:
             while (
                 not self._stop_event.is_set()
@@ -2845,8 +2848,43 @@ class PerlaLivePTY:
             ):
                 chunk = self.capture.read_chunk()
                 if chunk is None:
+                    now = time.monotonic()
+                    no_chunk_sec = now - last_chunk_ts
+                    wall_elapsed = now - wall_start
+                    capture_stalled = (
+                        hasattr(self.capture, "is_stalled")
+                        and self.capture.is_stalled(max_silence_seconds=2.0)
+                    )
+                    if capture_stalled or no_chunk_sec >= 2.0:
+                        if (
+                            not restart_attempted
+                            and not self._muted_event.is_set()
+                            and not self._stop_event.is_set()
+                        ):
+                            restart_attempted = True
+                            self._restart_capture_safely(reason="record_stalled")
+                            last_chunk_ts = time.monotonic()
+                            no_chunk_sec = 0.0
+                    if not speech_started and wall_elapsed >= (wait_timeout + 1.0):
+                        logger.warning(
+                            "Capture starved in _record_utterance before speech onset (wall=%.2fs, no_chunk=%.2fs)",
+                            wall_elapsed,
+                            no_chunk_sec,
+                        )
+                        return None
+                    if speech_started and (no_chunk_sec >= 3.0 or wall_elapsed >= (max_sec + 3.0)):
+                        logger.warning(
+                            "Capture starved mid-utterance in _record_utterance (wall=%.2fs, no_chunk=%.2fs); finishing with %d chunks",
+                            wall_elapsed,
+                            no_chunk_sec,
+                            len(recorded),
+                        )
+                        break
                     time.sleep(0.01)
                     continue
+
+                last_chunk_ts = time.monotonic()
+                restart_attempted = False
 
                 # Stream real-time mic amplitude to HUD waveform bars (~16 Hz throttled)
                 f32_lvl = chunk.astype(np.float32) / 32768.0
@@ -3004,6 +3042,8 @@ class PerlaLivePTY:
         self.vad.reset()
         inactive_since: Optional[float] = None
         stale_limit = max(0.0, float(stale_timeout))
+        last_barge_chunk_ts = time.monotonic()
+        barge_restart_attempted = False
 
         while (
             self._is_speaking.is_set()
@@ -3039,8 +3079,25 @@ class PerlaLivePTY:
 
             chunk = self.capture.read_chunk()
             if chunk is None:
+                if (
+                    not barge_restart_attempted
+                    and not self._muted_event.is_set()
+                    and not self._stop_event.is_set()
+                    and hasattr(self.capture, "is_stalled")
+                    and self.capture.is_stalled(max_silence_seconds=3.0)
+                ):
+                    barge_restart_attempted = True
+                    logger.warning(
+                        "Capture stalled during barge-in monitor (no_chunk=%.2fs); restarting capture",
+                        time.monotonic() - last_barge_chunk_ts,
+                    )
+                    self._restart_capture_safely(reason="barge_in_stalled")
+                    last_barge_chunk_ts = time.monotonic()
                 time.sleep(0.01)
                 continue
+
+            last_barge_chunk_ts = time.monotonic()
+            barge_restart_attempted = False
 
             # Do NOT evaluate barge-in before real TTS audio starts playing (prevents phantom tts_rms=0.0 triggers)
             if self._barge_in_armed.is_set() and self._tts_audio_started_ts > 0.0:
@@ -3376,6 +3433,9 @@ class PerlaLivePTY:
                 wake_pre_roll.clear()
                 speech_elapsed = len(recorded) * chunk_sec
                 silence_elapsed = 0.0
+                wake_wall_start = time.monotonic()
+                last_nxt_ts = wake_wall_start
+                wake_starved = False
                 while (
                     not self._stop_event.is_set()
                     and not self._muted_event.is_set()
@@ -3385,8 +3445,18 @@ class PerlaLivePTY:
                 ):
                     nxt = self.capture.read_chunk()
                     if nxt is None:
+                        now_w = time.monotonic()
+                        if (now_w - last_nxt_ts) >= 2.5 or (now_w - wake_wall_start) >= 14.0:
+                            logger.warning(
+                                "Capture starved in standby wake recording (no_chunk=%.2fs, wall=%.2fs); returning to standby",
+                                now_w - last_nxt_ts,
+                                now_w - wake_wall_start,
+                            )
+                            wake_starved = True
+                            break
                         time.sleep(0.01)
                         continue
+                    last_nxt_ts = time.monotonic()
                     recorded.append(nxt)
                     speech_elapsed += chunk_sec
                     if self._is_speech_chunk(
@@ -3402,6 +3472,16 @@ class PerlaLivePTY:
                             break
 
                 self.vad.reset()
+                if wake_starved:
+                    if (
+                        not self._muted_event.is_set()
+                        and not self._stop_event.is_set()
+                        and hasattr(self.capture, "is_stalled")
+                        and self.capture.is_stalled(max_silence_seconds=2.0)
+                    ):
+                        if self._restart_capture_safely(reason="wake_record_stalled"):
+                            last_capture_restart_ts = time.monotonic()
+                    continue
                 if (
                     self._stop_event.is_set()
                     or self._muted_event.is_set()

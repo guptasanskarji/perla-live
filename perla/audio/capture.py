@@ -69,6 +69,7 @@ class AudioCapture:
         self._aec_proc: Optional[subprocess.Popen[bytes]] = None
         self._aec_thread: Optional[threading.Thread] = None
         self._stop_aec = threading.Event()
+        self._aec_exited = threading.Event()
         self._using_hardware_aec: bool = False
         self._started: bool = False
         self._start_ts: float = 0.0
@@ -91,6 +92,8 @@ class AudioCapture:
             except Exception:
                 return False
         if proc is not None:
+            if self._aec_exited.is_set():
+                return False
             return proc.poll() is None and thread is not None and thread.is_alive()
         return False
 
@@ -99,6 +102,8 @@ class AudioCapture:
         with self._lifecycle_lock:
             if not self._started:
                 return False
+            if self._aec_exited.is_set():
+                return True
             running = self.is_running
             start_ts = self._start_ts
         if not running:
@@ -233,6 +238,16 @@ class AudioCapture:
                     self._enqueue_chunk(chunk)
         except Exception as exc:
             logger.debug("Hardware AEC reader exited: %s", exc)
+        finally:
+            if not self._stop_aec.is_set():
+                rc = proc.poll()
+                if rc is None:
+                    try:
+                        rc = proc.wait(timeout=0.2)
+                    except Exception:
+                        rc = proc.poll()
+                self._aec_exited.set()
+                logger.warning("perla-aec exited unexpectedly (rc=%s)", rc)
 
     def _start_hardware_aec(self) -> bool:
         """Start native macOS VoiceProcessingIO AEC subprocess. Returns True on success."""
@@ -261,6 +276,7 @@ class AudioCapture:
                 return False
 
             self._stop_aec.clear()
+            self._aec_exited.clear()
             self._aec_proc = proc
             self._hw_sample_rate = self.sample_rate
             self._using_hardware_aec = True
@@ -287,6 +303,7 @@ class AudioCapture:
                 self.stop()
 
             self.drain()
+            self._aec_exited.clear()
             with self._queue_lock:
                 self._last_chunk_ts = 0.0
             self._start_ts = time.monotonic()
@@ -425,6 +442,7 @@ class AudioCapture:
                 except Exception:
                     pass
             self.drain()
+            self._aec_exited.clear()
             with self._queue_lock:
                 self._last_chunk_ts = 0.0
 
