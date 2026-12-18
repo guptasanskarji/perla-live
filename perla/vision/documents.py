@@ -19,6 +19,9 @@ from perla.utils.context import read_clipboard
 logger = logging.getLogger(__name__)
 
 MAX_DOC_CHARS = 12000
+MAX_DOC_FILE_BYTES = 10 * 1024 * 1024  # 10 MB file size cap
+MAX_ZIP_ENTRY_BYTES = 10 * 1024 * 1024  # 10 MB per zip entry uncompressed cap
+MAX_ZIP_TOTAL_BYTES = 25 * 1024 * 1024  # 25 MB total uncompressed archive cap
 
 _DOC_TRIGGER_PATTERNS: tuple[str, ...] = (
     r"\b(?:is|yeh|ye)\s+(?:pdf|slide|slides|ppt|pptx|deck|sheet|spreadsheet|excel|xlsx|csv|document|doc|file)\s+(?:ko|ke|ka|ki)\s+(?:summarize|summarise|explain|samjhao|samjha\s+do|padho|read\s+karo|total\s+batao|batao|key\s+points|summary|analyze|analyse)\b",
@@ -61,9 +64,27 @@ _SUPPORTED_DOC_EXTENSIONS: frozenset[str] = frozenset(
 )
 
 _SENSITIVE_FILE_NAMES: frozenset[str] = frozenset(
-    {".env", "secrets.env", "id_rsa", "id_ed25519", "credentials.json", ".npmrc", ".netrc"}
+    {
+        ".env",
+        "secrets.env",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "credentials.json",
+        "credentials",
+        ".npmrc",
+        ".netrc",
+        ".git-credentials",
+        "passwd",
+        "shadow",
+    }
 )
 _SENSITIVE_FILE_EXTS: frozenset[str] = frozenset({".pem", ".key", ".p12", ".pfx", ".kdbx"})
+_SENSITIVE_DIR_NAMES: frozenset[str] = frozenset({".ssh", ".aws", ".gnupg", ".kube"})
+_SENSITIVE_SYSTEM_PATHS: frozenset[str] = frozenset(
+    {"/etc/passwd", "/etc/shadow", "/private/etc/passwd", "/private/etc/shadow"}
+)
 
 _CELL_COL_RE = re.compile(r"^([A-Za-z]+)")
 _SLIDE_NUM_RE = re.compile(r"slide(\d+)\.xml$", re.IGNORECASE)
@@ -90,14 +111,90 @@ def is_document_request(text: str) -> bool:
     return _DOC_TRIGGER_RE.search(cleaned) is not None
 
 
-def is_sensitive_document_path(path: Path) -> bool:
-    """Refuse reading obvious secret/key files such as .env, secrets.env, or private keys."""
-    name = path.name.lower()
-    if name in _SENSITIVE_FILE_NAMES or name.startswith(".env."):
+def _is_single_path_sensitive(p: Path) -> bool:
+    name = p.name.lower()
+    if name in _SENSITIVE_FILE_NAMES or name.startswith(".env.") or name.startswith("secrets."):
         return True
-    if path.suffix.lower() in _SENSITIVE_FILE_EXTS:
+    if p.suffix.lower() in _SENSITIVE_FILE_EXTS:
+        return True
+
+    parts_low = [part.lower() for part in p.parts]
+    if any(d in parts_low for d in _SENSITIVE_DIR_NAMES):
+        return True
+    # Block ~/.perla/secrets*
+    for idx, part in enumerate(parts_low[:-1]):
+        if part == ".perla" and parts_low[idx + 1].startswith("secrets"):
+            return True
+
+    posix_str = p.as_posix().lower()
+    if posix_str in _SENSITIVE_SYSTEM_PATHS:
+        return True
+
+    try:
+        home_resolved = Path.home().resolve(strict=False)
+        for rel_dir in (".ssh", ".aws", ".gnupg", ".kube"):
+            sens_dir = home_resolved / rel_dir
+            try:
+                p.relative_to(sens_dir)
+                return True
+            except ValueError:
+                pass
+        perla_dir = home_resolved / ".perla"
+        try:
+            rel_perla = p.relative_to(perla_dir)
+            if rel_perla.parts and rel_perla.parts[0].lower().startswith("secrets"):
+                return True
+        except ValueError:
+            pass
+    except Exception:
+        pass
+
+    return False
+
+
+def is_sensitive_document_path(path: Path) -> bool:
+    """Refuse reading secret/key/system files and sensitive directories (resolving symlinks first)."""
+    expanded = Path(path).expanduser()
+    if _is_single_path_sensitive(expanded):
+        return True
+    try:
+        resolved = expanded.resolve(strict=False)
+    except OSError:
+        return True
+    if _is_single_path_sensitive(resolved):
         return True
     return False
+
+
+def _validate_zip_safety(zf: zipfile.ZipFile) -> None:
+    """Guard against zip bombs by enforcing per-entry and total uncompressed size caps."""
+    total_uncompressed = 0
+    for info in zf.infolist():
+        if info.file_size > MAX_ZIP_ENTRY_BYTES:
+            raise ValueError(
+                f"Archive entry '{info.filename}' exceeds {MAX_ZIP_ENTRY_BYTES // (1024 * 1024)} MB uncompressed limit."
+            )
+        total_uncompressed += max(0, int(info.file_size))
+        if total_uncompressed > MAX_ZIP_TOTAL_BYTES:
+            raise ValueError(
+                f"Archive uncompressed size exceeds {MAX_ZIP_TOTAL_BYTES // (1024 * 1024)} MB safety limit."
+            )
+
+
+def _safe_zip_read(zf: zipfile.ZipFile, entry_name: str, max_bytes: int = MAX_ZIP_ENTRY_BYTES) -> bytes:
+    """Read a zip entry with strict byte limit even if the zip header lies about file_size."""
+    info = zf.getinfo(entry_name)
+    if info.file_size > max_bytes:
+        raise ValueError(
+            f"Archive entry '{entry_name}' exceeds {max_bytes // (1024 * 1024)} MB safety limit."
+        )
+    with zf.open(info, "r") as fp:
+        data = fp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(
+            f"Archive entry '{entry_name}' exceeded {max_bytes // (1024 * 1024)} MB while decompressing."
+        )
+    return data
 
 
 def _parse_float(raw: str) -> Optional[float]:
@@ -214,10 +311,11 @@ def _col_letters_to_index(letters: str) -> int:
 def _read_xlsx_stdlib(path: Path, max_chars: int = MAX_DOC_CHARS) -> DocumentSummary:
     """Pure-stdlib `.xlsx` reader using `zipfile` + `xml.etree.ElementTree`."""
     with zipfile.ZipFile(path, "r") as zf:
+        _validate_zip_safety(zf)
         names = set(zf.namelist())
         shared_strings: list[str] = []
         if "xl/sharedStrings.xml" in names:
-            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            ss_root = ET.fromstring(_safe_zip_read(zf, "xl/sharedStrings.xml"))
             for si in ss_root.iter():
                 if si.tag.endswith("}si") or si.tag == "si":
                     parts = [t.text or "" for t in si.iter() if t.tag.endswith("}t") or t.tag == "t"]
@@ -234,7 +332,7 @@ def _read_xlsx_stdlib(path: Path, max_chars: int = MAX_DOC_CHARS) -> DocumentSum
                 error="No worksheet found inside .xlsx archive.",
             )
 
-        sheet_root = ET.fromstring(zf.read(sheet_candidates[0]))
+        sheet_root = ET.fromstring(_safe_zip_read(zf, sheet_candidates[0]))
         parsed_rows: list[list[str]] = []
         for row_el in sheet_root.iter():
             if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
@@ -299,6 +397,8 @@ def _read_xlsx_stdlib(path: Path, max_chars: int = MAX_DOC_CHARS) -> DocumentSum
 
 
 def _read_xlsx(path: Path, max_chars: int = MAX_DOC_CHARS) -> DocumentSummary:
+    with zipfile.ZipFile(path, "r") as zf:
+        _validate_zip_safety(zf)
     try:
         import openpyxl  # type: ignore[import-not-found]
 
@@ -341,6 +441,7 @@ def _read_pptx_stdlib(path: Path, max_chars: int = MAX_DOC_CHARS) -> DocumentSum
     """Pure-stdlib `.pptx` slide-by-slide text extractor using `zipfile` + `xml.etree.ElementTree`."""
     slides_out: list[str] = []
     with zipfile.ZipFile(path, "r") as zf:
+        _validate_zip_safety(zf)
         slide_entries: list[tuple[int, str]] = []
         for name in zf.namelist():
             if name.startswith("ppt/slides/slide") and name.endswith(".xml"):
@@ -350,7 +451,7 @@ def _read_pptx_stdlib(path: Path, max_chars: int = MAX_DOC_CHARS) -> DocumentSum
         slide_entries.sort(key=lambda pair: pair[0])
 
         for slide_num, entry_name in slide_entries:
-            root = ET.fromstring(zf.read(entry_name))
+            root = ET.fromstring(_safe_zip_read(zf, entry_name))
             runs = [
                 (el.text or "").strip()
                 for el in root.iter()
@@ -374,6 +475,8 @@ def _read_pptx_stdlib(path: Path, max_chars: int = MAX_DOC_CHARS) -> DocumentSum
 
 
 def _read_pptx(path: Path, max_chars: int = MAX_DOC_CHARS) -> DocumentSummary:
+    with zipfile.ZipFile(path, "r") as zf:
+        _validate_zip_safety(zf)
     try:
         from pptx import Presentation  # type: ignore[import-not-found]
 
@@ -531,7 +634,14 @@ def _read_plain_text(path: Path, max_chars: int = MAX_DOC_CHARS) -> DocumentSumm
 
 def read_local_document(path: str | Path, max_chars: int = MAX_DOC_CHARS) -> DocumentSummary:
     """Read a local CSV, TSV, XLSX, PPTX, PDF, or text/code file cleanly with zero heavy dependencies."""
-    target = Path(path).expanduser()
+    raw_target = Path(path).expanduser()
+    if is_sensitive_document_path(raw_target):
+        return DocumentSummary(
+            path=str(raw_target),
+            file_name=raw_target.name,
+            error="Privacy ke liye main .env, secrets, private keys ya sensitive system files read nahi karti.",
+        )
+    target = raw_target.resolve(strict=False)
     if not target.is_file():
         return DocumentSummary(
             path=str(target),
@@ -542,7 +652,24 @@ def read_local_document(path: str | Path, max_chars: int = MAX_DOC_CHARS) -> Doc
         return DocumentSummary(
             path=str(target),
             file_name=target.name,
-            error="Privacy ke liye main .env, secrets.env ya private key files read nahi karti.",
+            error="Privacy ke liye main .env, secrets, private keys ya sensitive system files read nahi karti.",
+        )
+    try:
+        file_size = target.stat().st_size
+    except OSError as exc:
+        return DocumentSummary(
+            path=str(target),
+            file_name=target.name,
+            error=f"Could not inspect {target.name}: {exc}",
+        )
+    if file_size > MAX_DOC_FILE_BYTES:
+        return DocumentSummary(
+            path=str(target),
+            file_name=target.name,
+            error=(
+                f"File '{target.name}' is too large ({file_size // (1024 * 1024)} MB > "
+                f"{MAX_DOC_FILE_BYTES // (1024 * 1024)} MB safety limit)."
+            ),
         )
 
     ext = target.suffix.lower()
@@ -592,9 +719,15 @@ def _parse_file_path_from_text(raw: str) -> Optional[Path]:
         return None
     if text.startswith("file://"):
         import urllib.parse
+        import urllib.request
 
         parsed = urllib.parse.urlparse(text)
-        text = urllib.parse.unquote(parsed.path or "")
+        netloc = (parsed.netloc or "").strip()
+        if netloc and netloc.lower() != "localhost" and sys.platform == "win32":
+            # UNC file://server/share/path
+            text = f"//{netloc}{urllib.parse.unquote(parsed.path or '')}"
+        else:
+            text = urllib.request.url2pathname(parsed.path or "")
     candidate = Path(text).expanduser()
     if candidate.is_file() and (
         candidate.suffix.lower() in _SUPPORTED_DOC_EXTENSIONS or candidate.stat().st_size <= 512 * 1024

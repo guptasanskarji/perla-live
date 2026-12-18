@@ -724,7 +724,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--config",
-        default=str(Path(__file__).resolve().parent.parent / "config.yaml"),
+        default=str(Path(__file__).resolve().parent.parent.parent / "config.yaml"),
         help="Path to config.yaml",
     )
     args = parser.parse_args()

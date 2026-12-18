@@ -6,6 +6,7 @@ Reads the user's private Google Calendar iCal URL strictly from environment vari
 
 from __future__ import annotations
 
+import calendar
 import logging
 import re
 import threading
@@ -135,14 +136,83 @@ def _parse_ics_line(line: str) -> tuple[str, dict[str, str], str]:
     return prop_name, params, value.strip()
 
 
+_ICS_WEEKDAY_MAP: dict[str, int] = {
+    "MO": 0,
+    "TU": 1,
+    "WE": 2,
+    "TH": 3,
+    "FR": 4,
+    "SA": 5,
+    "SU": 6,
+}
+_BYDAY_TOKEN_RE = re.compile(r"^([+-]?\d+)?(MO|TU|WE|TH|FR|SA|SU)$", re.IGNORECASE)
+
+
+def _resolve_event_tz(params: dict[str, str], default_tz: tzinfo) -> tzinfo:
+    tzid = (params.get("TZID") or "").strip().strip('"')
+    if tzid:
+        try:
+            return ZoneInfo(tzid)
+        except (ZoneInfoNotFoundError, KeyError, ValueError):
+            pass
+    return default_tz
+
+
+def _add_months(dt: datetime, months: int, src_tz: tzinfo) -> datetime:
+    total = (dt.year * 12 + (dt.month - 1)) + months
+    year, month_idx = divmod(total, 12)
+    month = month_idx + 1
+    max_day = calendar.monthrange(year, month)[1]
+    day = min(dt.day, max_day)
+    return datetime(year, month, day, dt.hour, dt.minute, dt.second, dt.microsecond, tzinfo=src_tz)
+
+
+def _nth_weekday_of_month(year: int, month: int, weekday: int, ordinal: int) -> Optional[int]:
+    days_in_month = calendar.monthrange(year, month)[1]
+    matching = [d for d in range(1, days_in_month + 1) if datetime(year, month, d).weekday() == weekday]
+    if not matching:
+        return None
+    if ordinal > 0:
+        return matching[ordinal - 1] if ordinal <= len(matching) else None
+    if ordinal < 0:
+        idx = len(matching) + ordinal
+        return matching[idx] if 0 <= idx < len(matching) else None
+    return None
+
+
+def _parse_exdates(
+    exdate_entries: list[tuple[dict[str, str], str]],
+    local_tz: tzinfo,
+) -> tuple[set[int], set[tuple[int, int, int]]]:
+    """Parse EXDATE lines into (excluded_epoch_seconds, excluded_all_day_ymd)."""
+    excluded_epochs: set[int] = set()
+    excluded_dates: set[tuple[int, int, int]] = set()
+    for params, raw_val in exdate_entries:
+        for item in raw_val.split(","):
+            tok = item.strip()
+            if not tok:
+                continue
+            dt, is_all_day = _parse_ics_datetime(tok, params, local_tz)
+            if dt is None:
+                continue
+            if is_all_day:
+                excluded_dates.add((dt.year, dt.month, dt.day))
+            else:
+                excluded_epochs.add(int(dt.timestamp()))
+    return excluded_epochs, excluded_dates
+
+
 def _expand_simple_rrule(
     ev: CalendarEvent,
     rrule: str,
     window_start: Optional[datetime],
     window_end: Optional[datetime],
     local_tz: tzinfo,
+    *,
+    src_tz: Optional[tzinfo] = None,
+    exdates: Optional[tuple[set[int], set[tuple[int, int, int]]]] = None,
 ) -> list[CalendarEvent]:
-    """Expand basic DAILY/WEEKLY recurring events within a target time window."""
+    """Expand DAILY/WEEKLY/MONTHLY/YEARLY recurring events with BYDAY, EXDATE, and DST-safe ZoneInfo."""
     if not rrule or window_start is None or window_end is None:
         return [ev]
 
@@ -153,7 +223,7 @@ def _expand_simple_rrule(
             rules[k.strip().upper()] = v.strip().upper()
 
     freq = rules.get("FREQ")
-    if freq not in ("DAILY", "WEEKLY"):
+    if freq not in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY"):
         return [ev]
 
     try:
@@ -172,41 +242,140 @@ def _expand_simple_rrule(
     if "UNTIL" in rules:
         until_dt, _ = _parse_ics_datetime(rules["UNTIL"], {}, local_tz)
 
-    step = timedelta(days=interval if freq == "DAILY" else 7 * interval)
+    byday_specs: list[tuple[Optional[int], int]] = []
+    if "BYDAY" in rules:
+        for tok in rules["BYDAY"].split(","):
+            m = _BYDAY_TOKEN_RE.match(tok.strip())
+            if m:
+                ord_str, wd_str = m.group(1), m.group(2).upper()
+                byday_specs.append((int(ord_str) if ord_str else None, _ICS_WEEKDAY_MAP[wd_str]))
+
+    eff_tz = src_tz or ev.start.tzinfo or local_tz
+    base_src = ev.start.astimezone(eff_tz)
     duration = (ev.end - ev.start) if ev.end is not None else None
+    excluded_epochs, excluded_dates = exdates if exdates is not None else (set(), set())
+
+    def _is_excluded(dt_local: datetime) -> bool:
+        if ev.all_day and (dt_local.year, dt_local.month, dt_local.day) in excluded_dates:
+            return True
+        if int(dt_local.timestamp()) in excluded_epochs:
+            return True
+        if (dt_local.year, dt_local.month, dt_local.day) in excluded_dates:
+            return True
+        return False
+
+    def _wall_dt(year: int, month: int, day: int) -> datetime:
+        return datetime(
+            year,
+            month,
+            day,
+            base_src.hour,
+            base_src.minute,
+            base_src.second,
+            base_src.microsecond,
+            tzinfo=eff_tz,
+        )
+
+    def _iter_occurrences():
+        if freq == "DAILY":
+            byday_set = {wd for _, wd in byday_specs} if byday_specs else None
+            start_day = base_src.date()
+            idx = 0
+            if count_limit is None and base_src < window_start - timedelta(days=interval * 2):
+                delta_days = (window_start.astimezone(eff_tz).date() - start_day).days
+                idx = max(0, (delta_days // interval) - 1)
+            for _ in range(1500):
+                d = start_day + timedelta(days=idx * interval)
+                idx += 1
+                cand = _wall_dt(d.year, d.month, d.day)
+                if byday_set is not None and cand.weekday() not in byday_set:
+                    continue
+                yield cand
+        elif freq == "WEEKLY":
+            weekdays = sorted({wd for _, wd in byday_specs}) if byday_specs else [base_src.weekday()]
+            week_monday = base_src.date() - timedelta(days=base_src.weekday())
+            week_idx = 0
+            if count_limit is None and base_src < window_start - timedelta(days=14 * interval):
+                delta_weeks = (window_start.astimezone(eff_tz).date() - week_monday).days // 7
+                week_idx = max(0, (delta_weeks // interval) - 1)
+            for _ in range(600):
+                cur_monday = week_monday + timedelta(days=week_idx * 7 * interval)
+                week_idx += 1
+                for wd in weekdays:
+                    d = cur_monday + timedelta(days=wd)
+                    cand = _wall_dt(d.year, d.month, d.day)
+                    if cand < base_src:
+                        continue
+                    yield cand
+        elif freq == "MONTHLY":
+            step_idx = 0
+            if count_limit is None and base_src < window_start - timedelta(days=62 * interval):
+                w_src = window_start.astimezone(eff_tz)
+                months_diff = (w_src.year - base_src.year) * 12 + (w_src.month - base_src.month)
+                step_idx = max(0, (months_diff // interval) - 1)
+            for _ in range(400):
+                anchor = _add_months(base_src, step_idx * interval, eff_tz)
+                step_idx += 1
+                if byday_specs:
+                    days_set: set[int] = set()
+                    days_in_m = calendar.monthrange(anchor.year, anchor.month)[1]
+                    for ordinal, wd in byday_specs:
+                        if ordinal is not None:
+                            day_num = _nth_weekday_of_month(anchor.year, anchor.month, wd, ordinal)
+                            if day_num is not None:
+                                days_set.add(day_num)
+                        else:
+                            for d_num in range(1, days_in_m + 1):
+                                if datetime(anchor.year, anchor.month, d_num).weekday() == wd:
+                                    days_set.add(d_num)
+                    for d_num in sorted(days_set):
+                        cand = _wall_dt(anchor.year, anchor.month, d_num)
+                        if cand < base_src:
+                            continue
+                        yield cand
+                else:
+                    if anchor < base_src:
+                        continue
+                    yield anchor
+        elif freq == "YEARLY":
+            step_idx = 0
+            if count_limit is None and base_src < window_start - timedelta(days=400 * interval):
+                w_src = window_start.astimezone(eff_tz)
+                years_diff = w_src.year - base_src.year
+                step_idx = max(0, (years_diff // interval) - 1)
+            for _ in range(200):
+                cand = _add_months(base_src, step_idx * 12 * interval, eff_tz)
+                step_idx += 1
+                if cand < base_src:
+                    continue
+                yield cand
 
     out: list[CalendarEvent] = []
-    cur = ev.start
     occ = 0
-    # Fast-forward near window_start for long-running recurring events
-    if cur < window_start - step and count_limit is None:
-        delta_days = (window_start - cur).days
-        step_days = max(1, step.days)
-        jumps = max(0, (delta_days // step_days) - 1)
-        cur = cur + step * jumps
-
-    for _ in range(400):
-        if cur > window_end:
+    for cand_src in _iter_occurrences():
+        cand_local = cand_src.astimezone(local_tz)
+        if cand_local > window_end:
             break
-        if until_dt is not None and cur > until_dt:
+        if until_dt is not None and cand_local > until_dt:
             break
         if count_limit is not None and occ >= count_limit:
             break
         occ += 1
-        if cur >= window_start - timedelta(days=1):
+        if _is_excluded(cand_local):
+            continue
+        if cand_local >= window_start - timedelta(days=1):
             out.append(
                 CalendarEvent(
-                    uid=f"{ev.uid}@{cur.strftime('%Y%m%dT%H%M')}",
+                    uid=f"{ev.uid}@{cand_local.strftime('%Y%m%dT%H%M')}",
                     summary=ev.summary,
-                    start=cur,
-                    end=(cur + duration) if duration is not None else None,
+                    start=cand_local,
+                    end=(cand_local + duration) if duration is not None else None,
                     all_day=ev.all_day,
                     location=ev.location,
                     source=ev.source,
                 )
             )
-        cur = cur + step
-    return out or [ev]
+    return out
 
 
 def parse_ics_events(
@@ -224,7 +393,9 @@ def parse_ics_events(
 
     events: list[CalendarEvent] = []
     in_event = False
+    alarm_depth = 0
     fields: dict[str, tuple[dict[str, str], str]] = {}
+    exdate_entries: list[tuple[dict[str, str], str]] = []
 
     for raw_line in unfolded.splitlines():
         line = raw_line.strip()
@@ -233,7 +404,15 @@ def parse_ics_events(
         upper = line.upper()
         if upper == "BEGIN:VEVENT":
             in_event = True
+            alarm_depth = 0
             fields = {}
+            exdate_entries = []
+            continue
+        if in_event and upper == "BEGIN:VALARM":
+            alarm_depth += 1
+            continue
+        if in_event and upper == "END:VALARM":
+            alarm_depth = max(0, alarm_depth - 1)
             continue
         if upper == "END:VEVENT":
             if in_event:
@@ -260,17 +439,31 @@ def parse_ics_events(
                             )
                             rrule_val = fields.get("RRULE", ({}, ""))[1]
                             if rrule_val and window_start is not None and window_end is not None:
+                                src_tz = _resolve_event_tz(dtstart_entry[0], tz)
+                                ex_parsed = _parse_exdates(exdate_entries, tz)
                                 events.extend(
-                                    _expand_simple_rrule(ev, rrule_val, window_start, window_end, tz)
+                                    _expand_simple_rrule(
+                                        ev,
+                                        rrule_val,
+                                        window_start,
+                                        window_end,
+                                        tz,
+                                        src_tz=src_tz,
+                                        exdates=ex_parsed,
+                                    )
                                 )
                             else:
                                 events.append(ev)
             in_event = False
+            alarm_depth = 0
             fields = {}
+            exdate_entries = []
             continue
-        if in_event:
+        if in_event and alarm_depth == 0:
             prop, params, val = _parse_ics_line(line)
-            if prop:
+            if prop == "EXDATE":
+                exdate_entries.append((params, val))
+            elif prop:
                 fields[prop] = (params, val)
 
     events.sort(key=lambda e: (e.start, e.summary.lower()))

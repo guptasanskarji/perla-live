@@ -899,9 +899,35 @@ class PerlaLivePTY:
         self.stt.initial_prompt = new_cfg.stt.initial_prompt
         if hasattr(self.stt, "idle_unload_seconds"):
             self.stt.idle_unload_seconds = max(0.0, float(new_cfg.stt.idle_unload_seconds))
+        old_kws_sig = (
+            self.config.wake.kws_engine,
+            self.config.wake.kws_model_path,
+            self.config.wake.sherpa_kws_model_dir,
+            self.config.wake.keywords_file,
+            self.config.wake.kws_threshold,
+        )
+        new_kws_sig = (
+            new_cfg.wake.kws_engine,
+            new_cfg.wake.kws_model_path,
+            new_cfg.wake.sherpa_kws_model_dir,
+            new_cfg.wake.keywords_file,
+            new_cfg.wake.kws_threshold,
+        )
         self.kws.threshold = float(new_cfg.wake.kws_threshold)
         self.kws.cooldown_seconds = max(0.0, float(new_cfg.wake.kws_cooldown_seconds))
         self.kws.kws_engine = (new_cfg.wake.kws_engine or "auto").strip().lower()
+        if hasattr(self.kws, "keywords_file"):
+            self.kws.keywords_file = new_cfg.wake.keywords_file or None
+        if hasattr(self.kws, "sherpa_model_dir"):
+            self.kws.sherpa_model_dir = new_cfg.wake.sherpa_kws_model_dir or None
+        if new_kws_sig != old_kws_sig:
+            if self.kws.kws_engine not in ("off", "none", "disabled"):
+                try:
+                    self.kws.load()
+                except Exception as exc:
+                    logger.warning("Hot KWS reload failed (%s)", exc)
+            else:
+                self.kws.reset()
         self.voiceprint.enabled = bool(new_cfg.wake.voiceprint_enabled)
         self.voiceprint.threshold = float(new_cfg.wake.voiceprint_threshold)
         self.smart_turn.enabled = bool(new_cfg.stt.smart_turn_enabled)
@@ -1964,10 +1990,17 @@ class PerlaLivePTY:
                     if size < pos:
                         pos = 0
                     if size > pos:
-                        with open(transcript, "r", encoding="utf-8") as f:
+                        with open(transcript, "rb") as f:
                             f.seek(pos)
-                            for line in f:
-                                line = line.strip()
+                            while True:
+                                raw_line = f.readline()
+                                if not raw_line:
+                                    break
+                                if not raw_line.endswith(b"\n"):
+                                    # Partial write in progress — leave `pos` before this line for next poll
+                                    break
+                                pos = f.tell()
+                                line = raw_line.decode("utf-8", errors="replace").strip()
                                 if not line:
                                     continue
                                 try:
@@ -1978,7 +2011,6 @@ class PerlaLivePTY:
                                     content = (entry.get("content") or "").strip()
                                     if content and not self._muted_event.is_set():
                                         self._enqueue_speech(content, record_latency=True)
-                            pos = f.tell()
                 except OSError:
                     pass
             time.sleep(0.25)
@@ -3077,10 +3109,40 @@ class PerlaLivePTY:
 
         try:
             if not self.headless and sys.stdin.isatty():
+                prompt_shown = False
                 while not self._stop_event.is_set():
-                    try:
-                        line = input("You> ")
-                    except EOFError:
+                    if not prompt_shown:
+                        with self._stdout_lock:
+                            sys.stdout.write("You> ")
+                            sys.stdout.flush()
+                        prompt_shown = True
+                    if sys.platform != "win32":
+                        try:
+                            ready, _, _ = select.select([sys.stdin], [], [], 0.2)
+                        except (OSError, ValueError):
+                            break
+                        if not ready:
+                            continue
+                        line = sys.stdin.readline()
+                        if line == "":
+                            break
+                    else:
+                        try:
+                            import msvcrt as _msvcrt
+
+                            if not _msvcrt.kbhit():
+                                self._stop_event.wait(timeout=0.1)
+                                continue
+                        except Exception:
+                            pass
+                        try:
+                            line = sys.stdin.readline()
+                            if line == "":
+                                break
+                        except EOFError:
+                            break
+                    prompt_shown = False
+                    if self._stop_event.is_set():
                         break
                     cleaned = (line or "").strip()
                     if not cleaned:
@@ -3176,7 +3238,7 @@ class PerlaLivePTY:
                 except ImportError:
                     msvcrt_mod = None
 
-            while proc.isalive():
+            while proc.isalive() and not self._stop_event.is_set():
                 if msvcrt_mod is not None and msvcrt_mod.kbhit():
                     ch = msvcrt_mod.getwch()
                     if ch in ("\x00", "\xe0"):
@@ -3269,7 +3331,7 @@ class PerlaLivePTY:
             if is_tty:
                 tty.setraw(stdin_fd)
 
-            while True:
+            while not self._stop_event.is_set():
                 watch_fds = [master_fd]
                 if is_tty:
                     watch_fds.append(stdin_fd)
@@ -3299,14 +3361,35 @@ class PerlaLivePTY:
         finally:
             if old_termios is not None:
                 termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_termios)
+            quit_requested = self._stop_event.is_set()
             self._stop_event.set()
             try:
                 os.close(master_fd)
             except OSError:
                 pass
+            if quit_requested:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    pass
             try:
-                _, status = os.waitpid(pid, 0)
-                exit_code = os.waitstatus_to_exitcode(status)
+                deadline = time.monotonic() + 1.5
+                while True:
+                    waited_pid, status = os.waitpid(pid, os.WNOHANG)
+                    if waited_pid == pid:
+                        exit_code = os.waitstatus_to_exitcode(status)
+                        break
+                    if time.monotonic() >= deadline:
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                        _, status = os.waitpid(pid, 0)
+                        exit_code = os.waitstatus_to_exitcode(status)
+                        break
+                    time.sleep(0.02)
             except ChildProcessError:
                 pass
             self._cleanup_runtime()

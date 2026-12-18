@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import ctypes
 import html as html_lib
+import ipaddress
 import json
 import logging
 import re
+import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -107,7 +110,101 @@ _BROWSER_APPS = {
     "Safari",
     "Arc",
     "Microsoft Edge",
+    "Firefox",
+    "Mozilla Firefox",
+    "Firefox Developer Edition",
+    "Zen Browser",
+    "Opera",
+    "Vivaldi",
 }
+_STDLIB_URLOPEN = urllib.request.urlopen
+
+
+def is_browser_app(app_name: str) -> bool:
+    """Return True if `app_name` identifies a web browser (macOS app name or Windows title)."""
+    clean = (app_name or "").strip()
+    if not clean:
+        return False
+    if clean in _BROWSER_APPS:
+        return True
+    low = clean.lower()
+    return any(
+        tok in low
+        for tok in (
+            "google chrome",
+            "microsoft edge",
+            "microsoft\u200b edge",
+            "brave browser",
+            " - brave",
+            " — brave",
+            "mozilla firefox",
+            "firefox",
+            "safari",
+            " - arc",
+            " — arc",
+            "zen browser",
+            "vivaldi",
+            "opera",
+        )
+    )
+
+
+def _is_disallowed_ip(addr_str: str) -> bool:
+    """Return True if an IP literal is loopback, private, link-local, multicast, reserved, or unspecified."""
+    cleaned = (addr_str or "").strip().strip("[]")
+    if "%" in cleaned:
+        cleaned = cleaned.split("%", 1)[0]
+    if not cleaned:
+        return False
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        # Catch integer/octal/short IPv4 forms like 2130706433 or 0177.0.0.1
+        try:
+            packed = socket.inet_aton(cleaned)
+            ip = ipaddress.IPv4Address(packed)
+        except OSError:
+            return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
+def _host_resolves_to_disallowed_ip(host: str) -> bool:
+    """Resolve DNS for `host` and return True if ANY returned IP is private/loopback/link-local/reserved."""
+    if not host:
+        return True
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr and _is_disallowed_ip(str(sockaddr[0])):
+            return True
+    return False
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate every HTTP redirect target against SSRF & sensitive URL rules BEFORE following it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if is_sensitive_url(resolved, resolve_dns=True):
+            raise urllib.error.URLError(
+                f"Blocked redirect to sensitive or private network URL: {resolved}"
+            )
+        parsed = urllib.parse.urlparse(resolved)
+        if parsed.scheme.lower() not in ("http", "https"):
+            raise urllib.error.URLError(f"Blocked redirect to non-HTTP scheme: {parsed.scheme}")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
 @dataclass
@@ -122,19 +219,32 @@ class ActiveContext:
     privacy_note: str = ""
 
 
-def is_sensitive_url(url: str) -> bool:
-    """Return True if URL points to a banking, password-manager, auth, checkout, or local host."""
+def is_sensitive_url(url: str, *, resolve_dns: bool = False) -> bool:
+    """Return True if URL points to a banking, password-manager, auth, checkout, or private/local host."""
     raw = (url or "").strip()
     if not raw:
         return False
-    candidate = raw if "://" in raw else f"https://{raw}"
+    has_scheme = "://" in raw
+    candidate = raw if has_scheme else f"https://{raw}"
     try:
         parsed = urllib.parse.urlparse(candidate)
     except Exception:
         return True
 
-    host = (parsed.hostname or "").lower()
+    if has_scheme and parsed.scheme.lower() not in ("http", "https"):
+        return True
+
+    host = (parsed.hostname or "").lower().rstrip(".")
     path = (parsed.path or "").lower()
+
+    if not host:
+        return True
+
+    if host.endswith((".local", ".internal", ".localhost")):
+        return True
+
+    if _is_disallowed_ip(host):
+        return True
 
     if any(tok in host for tok in _SENSITIVE_HOST_SUBSTRINGS):
         return True
@@ -144,6 +254,9 @@ def is_sensitive_url(url: str) -> bool:
         return True
 
     if any(tok in path for tok in _SENSITIVE_PATH_TOKENS):
+        return True
+
+    if resolve_dns and _host_resolves_to_disallowed_ip(host):
         return True
 
     return False
@@ -361,9 +474,9 @@ def extract_readable_text_from_html(html: str, max_chars: int = 2800) -> str:
 
 
 def fetch_webpage_text(url: str, timeout: float = 3.0, max_chars: int = 2800) -> str:
-    """Fetch readable webpage text via stdlib urllib (512 KB cap); refuses sensitive URLs."""
+    """Fetch readable webpage text via stdlib urllib (512 KB cap); refuses sensitive/private URLs & redirects."""
     raw = (url or "").strip()
-    if not raw or is_sensitive_url(raw):
+    if not raw or is_sensitive_url(raw, resolve_dns=True):
         return ""
     try:
         parsed = urllib.parse.urlparse(raw)
@@ -380,9 +493,14 @@ def fetch_webpage_text(url: str, timeout: float = 3.0, max_chars: int = 2800) ->
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if urllib.request.urlopen is _STDLIB_URLOPEN:
+            opener = urllib.request.build_opener(_SafeRedirectHandler())
+            cm = opener.open(req, timeout=timeout)
+        else:
+            cm = urllib.request.urlopen(req, timeout=timeout)
+        with cm as resp:
             final_url = resp.geturl() if hasattr(resp, "geturl") else raw
-            if final_url and is_sensitive_url(final_url):
+            if final_url and is_sensitive_url(final_url, resolve_dns=True):
                 return ""
             charset = "utf-8"
             headers = getattr(resp, "headers", None)
@@ -471,6 +589,22 @@ def get_frontmost_app() -> str:
         return _get_windows_foreground_title()
     return _run_osascript(
         'tell application "System Events" to get name of first application process whose frontmost is true'
+    )
+
+
+def get_frontmost_window_title() -> str:
+    """Return the actual frontmost window title on macOS or Windows (for Firefox, Terminal, Mail, etc.)."""
+    if sys.platform == "win32":
+        return _get_windows_foreground_title()
+    if sys.platform != "darwin":
+        return ""
+    return _run_osascript(
+        'tell application "System Events"\n'
+        "  set frontProc to first application process whose frontmost is true\n"
+        "  if (count of windows of frontProc) > 0 then\n"
+        "    return name of front window of frontProc\n"
+        "  end if\n"
+        "end tell"
     )
 
 
@@ -588,10 +722,15 @@ def _get_windows_browser_url(timeout: float = 1.5) -> str:
     return ""
 
 
-def get_active_browser_tab(frontmost_app: str = "") -> tuple[str, str, str]:
+def get_active_browser_tab(
+    frontmost_app: str = "",
+    *,
+    only_if_frontmost: bool = False,
+) -> tuple[str, str, str]:
     """
     Return (browser_name, tab_title, tab_url).
-    Prefers `frontmost_app` if it is a browser; otherwise checks running browsers in priority order.
+    Prefers `frontmost_app` if it is a browser; when `only_if_frontmost=True`, ONLY inspects
+    the frontmost app if it is actually a browser (preventing background-browser cross-contamination).
     """
     if sys.platform == "win32":
         win_title = (frontmost_app or _get_windows_foreground_title()).strip()
@@ -612,6 +751,17 @@ def get_active_browser_tab(frontmost_app: str = "") -> tuple[str, str, str]:
                     tab_url = _get_windows_browser_url(timeout=1.5)
                     return browser_name, page_title or win_title, tab_url
         return "", "", ""
+
+    if only_if_frontmost:
+        if not is_browser_app(frontmost_app):
+            return "", "", ""
+        if frontmost_app in ("Firefox", "Mozilla Firefox", "Firefox Developer Edition", "Zen Browser", "Opera", "Vivaldi"):
+            win_title = get_frontmost_window_title()
+            return frontmost_app, win_title, ""
+        title, url = _read_browser_tab(frontmost_app)
+        if not title:
+            title = get_frontmost_window_title()
+        return frontmost_app, title, url
 
     candidates: list[str] = []
     if frontmost_app in _BROWSER_APPS:

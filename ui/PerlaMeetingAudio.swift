@@ -28,12 +28,31 @@ final class MeetingAudioDelegate: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let asbd = asbdPtr.pointee
         var blockBuffer: CMBlockBuffer?
-        var audioBufferList = AudioBufferList()
+        var neededSize: Int = 0
+        let sizeStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &neededSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: 0,
+            blockBufferOut: nil
+        )
+        guard sizeStatus == noErr, neededSize >= MemoryLayout<AudioBufferList>.size else { return }
+
+        let rawABL = UnsafeMutableRawPointer.allocate(
+            byteCount: neededSize,
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { rawABL.deallocate() }
+        let ablPtr = rawABL.bindMemory(to: AudioBufferList.self, capacity: 1)
+
         let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
             sampleBuffer,
             bufferListSizeNeededOut: nil,
-            bufferListOut: &audioBufferList,
-            bufferListSize: MemoryLayout<AudioBufferList>.size,
+            bufferListOut: ablPtr,
+            bufferListSize: neededSize,
             blockBufferAllocator: nil,
             blockBufferMemoryAllocator: nil,
             flags: 0,
@@ -41,41 +60,77 @@ final class MeetingAudioDelegate: NSObject, SCStreamOutput, SCStreamDelegate {
         )
         guard status == noErr else { return }
 
-        let buf = audioBufferList.mBuffers
-        guard let rawData = buf.mData, buf.mDataByteSize > 0 else { return }
+        let bufferList = UnsafeMutableAudioBufferListPointer(ablPtr)
+        guard !bufferList.isEmpty else { return }
 
         let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
         let channels = max(1, Int(asbd.mChannelsPerFrame))
         let srcRate = max(8000.0, asbd.mSampleRate)
 
         var monoFloat: [Float] = []
-        if isFloat {
-            let count = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
-            let ptr = rawData.bindMemory(to: Float.self, capacity: count)
-            if (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0 || channels == 1 {
-                monoFloat = Array(UnsafeBufferPointer(start: ptr, count: count))
+        if isNonInterleaved && bufferList.count > 1 {
+            // Mix all non-interleaved channel buffers cleanly to mono
+            let firstBuf = bufferList[0]
+            guard firstBuf.mData != nil, firstBuf.mDataByteSize > 0 else { return }
+            let sampleSize = isFloat ? MemoryLayout<Float>.size : MemoryLayout<Int16>.size
+            let frames = Int(firstBuf.mDataByteSize) / sampleSize
+            guard frames > 0 else { return }
+            monoFloat = [Float](repeating: 0, count: frames)
+            var activeBuffers = 0
+            for buf in bufferList {
+                guard let data = buf.mData, buf.mDataByteSize > 0 else { continue }
+                let count = min(frames, Int(buf.mDataByteSize) / sampleSize)
+                if isFloat {
+                    let ptr = data.bindMemory(to: Float.self, capacity: count)
+                    for i in 0..<count {
+                        monoFloat[i] += ptr[i]
+                    }
+                } else {
+                    let ptr = data.bindMemory(to: Int16.self, capacity: count)
+                    for i in 0..<count {
+                        monoFloat[i] += Float(ptr[i]) / 32768.0
+                    }
+                }
+                activeBuffers += 1
+            }
+            if activeBuffers > 1 {
+                let scale = 1.0 / Float(activeBuffers)
+                for i in 0..<frames {
+                    monoFloat[i] *= scale
+                }
+            }
+        } else {
+            let buf = bufferList[0]
+            guard let rawData = buf.mData, buf.mDataByteSize > 0 else { return }
+            if isFloat {
+                let count = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
+                let ptr = rawData.bindMemory(to: Float.self, capacity: count)
+                if isNonInterleaved || channels == 1 {
+                    monoFloat = Array(UnsafeBufferPointer(start: ptr, count: count))
+                } else {
+                    let frames = count / channels
+                    monoFloat.reserveCapacity(frames)
+                    for i in 0..<frames {
+                        var sum: Float = 0
+                        for ch in 0..<channels {
+                            sum += ptr[i * channels + ch]
+                        }
+                        monoFloat.append(sum / Float(channels))
+                    }
+                }
             } else {
+                let count = Int(buf.mDataByteSize) / MemoryLayout<Int16>.size
+                let ptr = rawData.bindMemory(to: Int16.self, capacity: count)
                 let frames = count / channels
                 monoFloat.reserveCapacity(frames)
                 for i in 0..<frames {
                     var sum: Float = 0
                     for ch in 0..<channels {
-                        sum += ptr[i * channels + ch]
+                        sum += Float(ptr[i * channels + ch]) / 32768.0
                     }
                     monoFloat.append(sum / Float(channels))
                 }
-            }
-        } else {
-            let count = Int(buf.mDataByteSize) / MemoryLayout<Int16>.size
-            let ptr = rawData.bindMemory(to: Int16.self, capacity: count)
-            let frames = count / channels
-            monoFloat.reserveCapacity(frames)
-            for i in 0..<frames {
-                var sum: Float = 0
-                for ch in 0..<channels {
-                    sum += Float(ptr[i * channels + ch]) / 32768.0
-                }
-                monoFloat.append(sum / Float(channels))
             }
         }
 

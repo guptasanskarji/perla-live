@@ -11,7 +11,9 @@ returns `False` so Perla gracefully falls back to `openWakeWord` or Silero VAD +
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -23,6 +25,7 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 DEFAULT_KEYWORDS_PATH = Path.home() / ".perla" / "keywords.txt"
+DEFAULT_KWS_CACHE_DIR = Path.home() / ".cache" / "perla"
 
 STARTER_KEYWORDS_TEMPLATE = """# Perla Zero-Training Custom Keywords (sherpa-onnx KWS)
 # One keyword per line. Optional `| action` overrides the inferred action (wake, sleep, stop).
@@ -140,6 +143,45 @@ def parse_keywords_file(path: str | Path) -> list[KeywordRule]:
             )
         )
     return rules
+
+
+def write_sanitized_keywords_file(
+    source_path: str | Path,
+    *,
+    cache_dir: Optional[Path] = None,
+) -> Path:
+    """
+    Write a sanitized runtime copy of `keywords.txt` stripping `#` comment lines and `| action`
+    suffixes so `sherpa_onnx.KeywordSpotter` only receives valid keyword/token entries.
+    """
+    src = Path(source_path).expanduser()
+    sanitized_lines: list[str] = []
+    if src.is_file():
+        for raw in src.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "|" in line:
+                left, right = line.rsplit("|", 1)
+                if right.strip().lower() in ("wake", "sleep", "stop"):
+                    line = left.strip()
+            if line:
+                sanitized_lines.append(line)
+
+    target_dir = Path(cache_dir).expanduser() if cache_dir is not None else DEFAULT_KWS_CACHE_DIR
+    digest = hashlib.sha1(str(src.resolve(strict=False)).encode("utf-8")).hexdigest()[:12]
+    out_path = target_dir / f"sherpa_keywords_{digest}.txt"
+    content = ("\n".join(sanitized_lines) + "\n") if sanitized_lines else ""
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        tmp = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, out_path)
+        return out_path
+    except OSError:
+        fallback = src.parent / ".sherpa_keywords_runtime.txt"
+        fallback.write_text(content, encoding="utf-8")
+        return fallback
 
 
 def _to_float32_mono(chunk: np.ndarray) -> np.ndarray:
@@ -293,12 +335,13 @@ class SherpaKWSDetector:
         self._stream = None
         self._resolved_model_dir = None
 
-        # Always ensure starter keywords.txt exists when explicitly loading Sherpa KWS
+        # Always ensure starter keywords.txt exists and write a sanitized runtime copy for sherpa-onnx
         try:
             kw_path = ensure_keywords_file(self.keywords_file)
             self._resolved_keywords_path = kw_path
             self._rules = parse_keywords_file(kw_path)
             self._action_lookup = self._build_action_lookup(self._rules)
+            runtime_kw_path = write_sanitized_keywords_file(kw_path)
         except OSError as exc:
             self._status_detail = f"sherpa-onnx KWS keywords file error ({exc})"
             logger.warning("%s", self._status_detail)
@@ -328,7 +371,7 @@ class SherpaKWSDetector:
                     encoder=str(model_files["encoder"]),
                     decoder=str(model_files["decoder"]),
                     joiner=str(model_files["joiner"]),
-                    keywords_file=str(kw_path),
+                    keywords_file=str(runtime_kw_path),
                     keywords_score=self.score_boost,
                     keywords_threshold=self.threshold,
                     num_threads=self.num_threads,
@@ -342,7 +385,7 @@ class SherpaKWSDetector:
                     encoder=str(model_files["encoder"]),
                     decoder=str(model_files["decoder"]),
                     joiner=str(model_files["joiner"]),
-                    keywords_file=str(kw_path),
+                    keywords_file=str(runtime_kw_path),
                     keywords_score=self.score_boost,
                     keywords_threshold=self.threshold,
                     num_threads=self.num_threads,

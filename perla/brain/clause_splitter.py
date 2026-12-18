@@ -39,12 +39,14 @@ class ClauseSplitter:
         self._buffer: str = ""
         self._in_code_block: bool = False
         self._code_cue_emitted_for_block: bool = False
+        self._code_fence_carry: str = ""
         self._first_emitted: bool = False
 
     def reset(self) -> None:
         self._buffer = ""
         self._in_code_block = False
         self._code_cue_emitted_for_block = False
+        self._code_fence_carry = ""
         self._first_emitted = False
 
     @staticmethod
@@ -87,14 +89,21 @@ class ClauseSplitter:
                 self._code_cue_emitted_for_block = False
                 remaining = remaining[idx + 3 :]
             else:
+                if self._code_fence_carry:
+                    remaining = self._code_fence_carry + remaining
+                    self._code_fence_carry = ""
                 idx = remaining.find("```")
                 if idx == -1:
-                    # Still inside fenced code block; drop code tokens from spoken output
+                    # Carry up to 2 trailing backticks so a split closing ``` never gets lost
+                    trailing = len(remaining) - len(remaining.rstrip("`"))
+                    if trailing > 0:
+                        self._code_fence_carry = "`" * min(2, trailing)
                     break
                 if not self._code_cue_emitted_for_block and self.code_block_cue:
                     self._emit_ready(out, self.code_block_cue)
                     self._code_cue_emitted_for_block = True
                 self._in_code_block = False
+                self._code_fence_carry = ""
                 remaining = remaining[idx + 3 :]
 
         return "".join(kept_parts)
@@ -200,6 +209,7 @@ class ClauseSplitter:
             self._emit_ready(out, self.code_block_cue)
             self._code_cue_emitted_for_block = True
         self._in_code_block = False
+        self._code_fence_carry = ""
 
         if self._buffer.strip():
             # Split very long trailing text cleanly if needed

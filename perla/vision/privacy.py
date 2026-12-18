@@ -5,7 +5,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from perla.utils.context import get_active_browser_tab, get_frontmost_app, is_sensitive_url
+from perla.utils.context import (
+    get_active_browser_tab,
+    get_frontmost_app,
+    get_frontmost_window_title,
+    is_browser_app,
+    is_sensitive_url,
+)
 
 _PASSWORD_MANAGER_TOKENS: tuple[str, ...] = (
     "1password",
@@ -31,6 +37,7 @@ _SENSITIVE_TITLE_PATTERNS: tuple[str, ...] = (
     r"\bincognito\b",
     r"\binprivate\b",
     r"\bprivate\s+browsing\b",
+    r"\bprivate\s+window\b",
     r"\bnet\s*banking\b",
     r"\bonline\s+banking\b",
     r"\binternet\s+banking\b",
@@ -126,17 +133,26 @@ def check_vision_privacy(
 
 
 def check_active_screen_privacy() -> tuple[VisionPrivacyDecision, dict[str, str]]:
-    """Inspect frontmost app + browser tab metadata and run Vision Privacy Guard before capture."""
+    """Inspect frontmost app + frontmost window title (+ browser tab ONLY if frontmost is a browser)."""
     app_name = get_frontmost_app() or ""
-    browser, tab_title, tab_url = get_active_browser_tab(frontmost_app=app_name)
-    window_title = tab_title or app_name
+    front_title = get_frontmost_window_title() or ""
+    browser = ""
+    tab_title = ""
+    tab_url = ""
+    if is_browser_app(app_name):
+        browser, tab_title, tab_url = get_active_browser_tab(
+            frontmost_app=app_name,
+            only_if_frontmost=True,
+        )
+    window_title = tab_title or front_title or app_name
+    effective_app = browser or app_name
     decision = check_vision_privacy(
-        app_name=browser or app_name,
+        app_name=effective_app,
         window_title=window_title,
         tab_url=tab_url,
     )
     meta = {
-        "app_name": browser or app_name,
+        "app_name": effective_app,
         "window_title": window_title,
         "tab_url": tab_url,
     }

@@ -37,6 +37,7 @@ from perla.config import PerlaConfig, load_config
 from perla.mcp import DEFAULT_MCP_CONFIG_PATH, setup_mcp_config
 from perla.memory import PersonalMemoryManager, contains_sensitive_secret
 from perla.utils.latency import LatencyProfiler
+from perla.utils.logging_manager import SECRET_PATTERNS
 from perla.web.ui_html import render_dashboard_html
 
 logger = logging.getLogger(__name__)
@@ -114,12 +115,7 @@ def _is_localhost_origin(origin_header: Optional[str]) -> bool:
 
 
 _EXTRA_SECRET_RE = re.compile(
-    r"(?:"
-    r"\bgsk_[A-Za-z0-9_-]{12,}"
-    r"|\bnvapi-[A-Za-z0-9_-]{12,}"
-    r"|\bAIza[A-Za-z0-9_-]{20,}"
-    r"|\b[A-Z0-9_]*(?:API_KEY|BOT_TOKEN|SECRET_KEY|ACCESS_TOKEN)\s*=\s*\S+"
-    r")",
+    r"\b[A-Z0-9_]*(?:API_KEY|BOT_TOKEN|SECRET_KEY|ACCESS_TOKEN)\s*=\s*\S+",
     re.IGNORECASE,
 )
 
@@ -127,10 +123,18 @@ _EXTRA_SECRET_RE = re.compile(
 def _has_secret_in_document(content: str) -> bool:
     if not content:
         return False
-    if contains_sensitive_secret(content) or _EXTRA_SECRET_RE.search(content):
+    if (
+        contains_sensitive_secret(content)
+        or any(pat.search(content) for pat in SECRET_PATTERNS)
+        or _EXTRA_SECRET_RE.search(content)
+    ):
         return True
     for line in content.splitlines():
-        if line.strip() and (contains_sensitive_secret(line) or _EXTRA_SECRET_RE.search(line)):
+        if line.strip() and (
+            contains_sensitive_secret(line)
+            or any(pat.search(line) for pat in SECRET_PATTERNS)
+            or _EXTRA_SECRET_RE.search(line)
+        ):
             return True
     return False
 

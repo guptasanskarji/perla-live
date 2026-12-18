@@ -207,7 +207,10 @@ def summarize_meeting_transcript(
                     'and "action_items" (list of concise actionable todo strings).\n\n'
                     f"Transcript:\n{joined}"
                 )
-                res = brain.respond(prompt, auto_persona=False)
+                try:
+                    res = brain.respond(prompt, auto_persona=False, save_to_session=False)
+                except TypeError:
+                    res = brain.respond(prompt, auto_persona=False)
                 parsed = _parse_llm_summary_json(getattr(res, "text", ""))
                 if parsed is not None:
                     return (parsed[0], parsed[1], parsed[2], "brain")
@@ -287,6 +290,17 @@ class _SystemAudioCapture:
                     )
                     self._reader_thread.start()
                     return self.mode
+                # Helper exited immediately — reap and close pipes cleanly
+                try:
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+                for pipe in (proc.stdin, proc.stdout):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
             except Exception as exc:
                 logger.debug("ScreenCaptureKit helper failed, falling back to mic: %s", exc)
 
@@ -405,19 +419,27 @@ class _SystemAudioCapture:
     def _proc_reader_loop(self, proc: subprocess.Popen[bytes]) -> None:
         assert proc.stdout is not None
         frame_bytes = 3200  # 100ms at 16 kHz int16
+        carry = bytearray()
         try:
             while not self._stop_event.is_set():
                 data = proc.stdout.read(frame_bytes)
                 if not data:
                     break
-                even = len(data) - (len(data) % 2)
+                carry.extend(data)
+                even = len(carry) - (len(carry) % 2)
                 if even <= 0:
                     continue
-                samples = np.frombuffer(data[:even], dtype=np.int16).astype(np.float32) / 32768.0
+                samples = np.frombuffer(bytes(carry[:even]), dtype=np.int16).astype(np.float32) / 32768.0
+                del carry[:even]
                 with self._lock:
                     self._buf.append(samples)
         except Exception:
             pass
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
 
     def drain_audio(self) -> np.ndarray:
         with self._lock:
@@ -444,6 +466,15 @@ class _SystemAudioCapture:
                 try:
                     proc.kill()
                 except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
                     pass
         pa_stream = self._pa_stream
         self._pa_stream = None

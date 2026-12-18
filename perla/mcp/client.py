@@ -64,17 +64,17 @@ def make_openai_tool_name(server_name: str, tool_name: str) -> str:
     return f"mcp__{_sanitize_ident(server_name)}__{_sanitize_ident(tool_name)}"
 
 
-def _expand_env_map(
-    raw_env: dict[str, str],
+def _build_var_lookup(
     *,
     secrets_path: Optional[Path] = None,
-) -> dict[str, str]:
-    """Build subprocess environment merging os.environ and `${VAR}` substitutions from secrets.env."""
-    env = dict(os.environ)
+    extra_env: Optional[dict[str, str]] = None,
+):
     secrets_cache: Optional[dict[str, str]] = None
 
     def _lookup(var_name: str) -> str:
         nonlocal secrets_cache
+        if extra_env and extra_env.get(var_name):
+            return str(extra_env[var_name])
         val = os.environ.get(var_name)
         if val:
             return val
@@ -82,14 +82,37 @@ def _expand_env_map(
             secrets_cache = load_secrets_env(secrets_path or DEFAULT_SECRETS_PATH)
         return secrets_cache.get(var_name, "")
 
+    return _lookup
+
+
+def _expand_env_map(
+    raw_env: dict[str, str],
+    *,
+    secrets_path: Optional[Path] = None,
+) -> dict[str, str]:
+    """Build subprocess environment merging os.environ and `${VAR}` substitutions from secrets.env."""
+    env = dict(os.environ)
+    lookup = _build_var_lookup(secrets_path=secrets_path)
+
     for k, v in (raw_env or {}).items():
         key = str(k).strip()
         if not key:
             continue
         val_str = str(v)
-        expanded = _ENV_VAR_REF_RE.sub(lambda m: _lookup(m.group(1)), val_str)
+        expanded = _ENV_VAR_REF_RE.sub(lambda m: lookup(m.group(1)), val_str)
         env[key] = expanded
     return env
+
+
+def _expand_args(
+    args: tuple[str, ...] | list[str],
+    *,
+    secrets_path: Optional[Path] = None,
+    env: Optional[dict[str, str]] = None,
+) -> list[str]:
+    """Expand `${VAR}` references in MCP server args using env + secrets.env."""
+    lookup = _build_var_lookup(secrets_path=secrets_path, extra_env=env)
+    return [_ENV_VAR_REF_RE.sub(lambda m: lookup(m.group(1)), str(a)) for a in args]
 
 
 def load_mcp_server_configs(
@@ -185,7 +208,9 @@ class MCPStdioClient:
 
         eff_timeout = float(timeout if timeout is not None else self.config.timeout_seconds)
         env = _expand_env_map(self.config.env, secrets_path=self.secrets_path)
-        cmd = [self.config.command, *self.config.args]
+        expanded_cmd = _expand_args([self.config.command], secrets_path=self.secrets_path, env=env)[0]
+        expanded_args = _expand_args(self.config.args, secrets_path=self.secrets_path, env=env)
+        cmd = [expanded_cmd, *expanded_args]
 
         try:
             self._proc = subprocess.Popen(
@@ -250,20 +275,27 @@ class MCPStdioClient:
                 text = line.decode("utf-8", errors="replace").strip()
                 if not text:
                     continue
-                # Support optional LSP Content-Length header framing gracefully
+                # Support optional LSP Content-Length header framing gracefully (loop for short reads)
                 if text.lower().startswith("content-length:"):
                     try:
                         length = int(text.split(":", 1)[1].strip())
                     except ValueError:
                         continue
+                    if length <= 0:
+                        continue
                     while True:
                         hdr = stream.readline()
                         if not hdr or hdr in (b"\r\n", b"\n"):
                             break
-                    payload = stream.read(length)
-                    if not payload:
+                    buf = bytearray()
+                    while len(buf) < length:
+                        chunk = stream.read(length - len(buf))
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                    if len(buf) < length:
                         break
-                    text = payload.decode("utf-8", errors="replace").strip()
+                    text = bytes(buf).decode("utf-8", errors="replace").strip()
 
                 try:
                     msg = json.loads(text)
@@ -273,8 +305,14 @@ class MCPStdioClient:
                     continue
                 msg_id = msg.get("id")
                 if msg_id is not None:
+                    waiter = None
                     with self._pending_lock:
-                        waiter = self._pending.pop(int(msg_id), None)
+                        if isinstance(msg_id, int) and not isinstance(msg_id, bool):
+                            waiter = self._pending.pop(msg_id, None)
+                        elif isinstance(msg_id, str):
+                            waiter = self._pending.pop(msg_id, None)  # type: ignore[arg-type]
+                            if waiter is None and msg_id.isdigit():
+                                waiter = self._pending.pop(int(msg_id), None)
                     if waiter is not None:
                         waiter.put(msg)
         except Exception:

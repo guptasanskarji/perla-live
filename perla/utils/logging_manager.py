@@ -40,12 +40,33 @@ _TEMP_CAPTURE_PATTERNS: tuple[str, ...] = (
     "perla_tts_*.wav",
 )
 
+# Canonical secret token patterns shared across logging_manager, memory/store, and web/dashboard
+SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bgsk_[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\bnvapi-[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\bAIza[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\bghp_[A-Za-z0-9]{12,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{12,}\b"),
+    re.compile(r"\bxox[bp]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"(?:bot)?(?<!\d)\d{8,12}:[A-Za-z0-9_-]{30,}"),
+    re.compile(
+        r"\b(?:api[_-]?key|password|passwd|secret[_-]?key|access[_-]?token|telegram[_-]?bot[_-]?token|google[_-]?calendar[_-]?ics[_-]?url)\s*[:=]\s*['\"]?[^\s'\",;}{]+['\"]?",
+        re.IGNORECASE,
+    ),
+)
+
 # Secret redaction rules (ordered from specific token prefixes to generic key=value pairs)
 _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bgsk_[A-Za-z0-9_-]{8,}\b"), "gsk_[REDACTED]"),
     (re.compile(r"\bnvapi-[A-Za-z0-9_-]{8,}\b"), "nvapi-[REDACTED]"),
     (re.compile(r"\bAIza[A-Za-z0-9_-]{8,}\b"), "AIza[REDACTED]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"), "sk-[REDACTED]"),
+    (re.compile(r"\bghp_[A-Za-z0-9]{12,}\b"), "ghp_[REDACTED]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{12,}\b"), "github_pat_[REDACTED]"),
+    (re.compile(r"\bxox([bp])-[A-Za-z0-9-]{10,}\b"), r"xox\1-[REDACTED]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AKIA[REDACTED]"),
     (re.compile(r"(?:bot)?(?<!\d)\d{8,12}:[A-Za-z0-9_-]{30,}"), "[REDACTED_BOT_TOKEN]"),
     (re.compile(r"(private-)[A-Za-z0-9_-]{8,}", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE), r"\1 [REDACTED]"),
@@ -64,6 +85,35 @@ _ACTIVE_LOG_DIR: Path = DEFAULT_LOG_DIR
 _LOGGING_ENABLED: bool = True
 _QUEUE_LISTENER: Optional[QueueListener] = None
 _LOG_QUEUE: Optional[queue.Queue[Any]] = None
+_ACTIVE_FILE_HANDLER: Optional[RotatingFileHandler] = None
+
+
+def _get_active_file_handler(path: Path) -> Optional[RotatingFileHandler]:
+    """Return the active RotatingFileHandler if it currently owns `path`, else None."""
+    with _STATE_LOCK:
+        handler = _ACTIVE_FILE_HANDLER
+    if handler is None:
+        return None
+    try:
+        if Path(handler.baseFilename).resolve(strict=False) == path.resolve(strict=False):
+            return handler
+    except OSError:
+        pass
+    return None
+
+
+def _rollover_active_handler(handler: RotatingFileHandler) -> bool:
+    """Safely roll over the active RotatingFileHandler under its lock without orphaning its FD."""
+    try:
+        handler.acquire()
+        try:
+            handler.flush()
+            handler.doRollover()
+            return True
+        finally:
+            handler.release()
+    except Exception:
+        return False
 
 
 def redact_secrets(text: str) -> str:
@@ -255,11 +305,12 @@ def flush_logging(timeout: float = 2.0) -> None:
 
 def shutdown_logging(timeout: float = 2.0) -> None:
     """Flush and stop the async QueueListener and async JSONL event writer cleanly."""
-    global _QUEUE_LISTENER, _LOG_QUEUE
+    global _QUEUE_LISTENER, _LOG_QUEUE, _ACTIVE_FILE_HANDLER
     with _STATE_LOCK:
         listener = _QUEUE_LISTENER
         _QUEUE_LISTENER = None
         _LOG_QUEUE = None
+        _ACTIVE_FILE_HANDLER = None
 
     root = logging.getLogger()
     for existing in list(root.handlers):
@@ -300,7 +351,7 @@ def init_logging(
     Uses a bounded `QueueHandler` (`put_nowait`) + background `QueueListener` + background
     `_AsyncEventWriter` so voice/STT/LLM/TTS threads never wait on disk I/O.
     """
-    global _ACTIVE_LOG_DIR, _LOGGING_ENABLED, _QUEUE_LISTENER, _LOG_QUEUE
+    global _ACTIVE_LOG_DIR, _LOGGING_ENABLED, _QUEUE_LISTENER, _LOG_QUEUE, _ACTIVE_FILE_HANDLER
 
     enabled = True if cfg is None else bool(getattr(cfg, "enabled", True))
     _LOGGING_ENABLED = enabled
@@ -358,6 +409,7 @@ def init_logging(
     with _STATE_LOCK:
         _LOG_QUEUE = log_q
         _QUEUE_LISTENER = listener
+        _ACTIVE_FILE_HANDLER = file_handler
 
     root = logging.getLogger()
     root.addHandler(q_handler)
@@ -515,7 +567,7 @@ class LogMaintainer:
                 "trimmed_files": 0,
             }
 
-            # 1. Delete expired files in log_dir
+            # 1. Delete expired files in log_dir (NEVER unlink the actively open perla.log!)
             if self.log_dir.is_dir():
                 for entry in list(self.log_dir.iterdir()):
                     if not entry.is_file():
@@ -525,6 +577,10 @@ class LogMaintainer:
                     except OSError:
                         continue
                     if st.st_mtime < cutoff:
+                        active_handler = _get_active_file_handler(entry)
+                        if active_handler is not None:
+                            _rollover_active_handler(active_handler)
+                            continue
                         try:
                             entry.unlink()
                             stats["deleted_expired"] += 1
@@ -609,15 +665,30 @@ class LogMaintainer:
                                         total_bytes -= max(0, sz - new_sz)
                                         stats["trimmed_files"] += 1
                             else:
-                                try:
-                                    keep_bytes = max(1024, max_total_bytes // 2)
-                                    data = fp.read_bytes()
-                                    if len(data) > keep_bytes:
-                                        fp.write_bytes(data[-keep_bytes:])
-                                        total_bytes -= len(data) - keep_bytes
+                                active_handler = _get_active_file_handler(fp)
+                                if active_handler is not None:
+                                    # Roll over under handler lock instead of writing/truncating open FD
+                                    if _rollover_active_handler(active_handler):
+                                        rotated = fp.with_name(f"{fp.name}.1")
+                                        try:
+                                            if rotated.is_file():
+                                                rot_sz = rotated.stat().st_size
+                                                rotated.unlink()
+                                                total_bytes -= rot_sz
+                                                stats["deleted_size_cap"] += 1
+                                        except OSError:
+                                            pass
                                         stats["trimmed_files"] += 1
-                                except OSError:
-                                    pass
+                                else:
+                                    try:
+                                        keep_bytes = max(1024, max_total_bytes // 2)
+                                        data = fp.read_bytes()
+                                        if len(data) > keep_bytes:
+                                            fp.write_bytes(data[-keep_bytes:])
+                                            total_bytes -= len(data) - keep_bytes
+                                            stats["trimmed_files"] += 1
+                                    except OSError:
+                                        pass
 
             return stats
 

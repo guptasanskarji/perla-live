@@ -227,13 +227,30 @@ class RoutineManager:
                     set_mode(mode_val, False)
                     executed_steps.append(f"mode:{mode_val}")
             elif kind == "timer":
-                secs = step.get("seconds")
-                if secs is None and step.get("minutes") is not None:
-                    secs = float(step["minutes"]) * 60.0
+                secs: Optional[float] = None
+                raw_secs = step.get("seconds")
+                raw_mins = step.get("minutes")
+                try:
+                    if raw_secs is not None:
+                        secs = float(raw_secs)
+                    elif raw_mins is not None:
+                        secs = float(raw_mins) * 60.0
+                except (TypeError, ValueError):
+                    logger.warning("Ignoring invalid non-numeric timer value in routine '%s': %r", spec.name, step)
+                    secs = None
                 label = str(step.get("label") or "").strip()
-                if secs is not None and float(secs) > 0 and set_timer is not None:
-                    set_timer(float(secs), label)
-                    executed_steps.append(f"timer:{int(float(secs))}s")
+                if secs is not None and secs > 0 and set_timer is not None:
+                    set_timer(secs, label)
+                    executed_steps.append(f"timer:{int(secs)}s")
+            elif kind == "wait":
+                raw_wait = step.get("seconds", step.get("value"))
+                try:
+                    wait_s = max(0.0, min(10.0, float(raw_wait)))
+                except (TypeError, ValueError):
+                    logger.warning("Ignoring invalid non-numeric wait value in routine '%s': %r", spec.name, step)
+                    wait_s = 0.0
+                if wait_s > 0:
+                    executed_steps.append(f"wait:{wait_s:g}s")
             elif kind == "command":
                 cmd_val = str(step.get("value") or "").strip()
                 if cmd_val and run_command is not None:

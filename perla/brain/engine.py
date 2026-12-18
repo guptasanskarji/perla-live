@@ -148,6 +148,7 @@ class StandaloneBrain:
         app_name: str = "",
         auto_persona: bool = True,
         provider_override: Optional[str] = None,
+        save_to_session: bool = True,
     ) -> BrainTurnResult:
         """Stream a complete turn (with optional local tool calls and auto-failover)."""
         t0 = time.monotonic()
@@ -200,11 +201,19 @@ class StandaloneBrain:
                     on_done(cancelled_res)
                 return cancelled_res
 
-            messages = self.session.build_messages(system_prompt, clean_user)
+            messages = (
+                self.session.build_messages(system_prompt, clean_user)
+                if save_to_session
+                else [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": clean_user},
+                ]
+            )
             emitted_clauses: list[str] = []
             tools_used: list[str] = []
             final_text_parts: list[str] = []
             first_ttft: Optional[float] = None
+            last_round_had_tools = False
 
             try:
                 for _round in range(max_rounds):
@@ -262,6 +271,7 @@ class StandaloneBrain:
                             on_clause(clause)
 
                     if stream_res.tool_calls:
+                        last_round_had_tools = True
                         assistant_msg: dict[str, Any] = {
                             "role": "assistant",
                             "content": stream_res.content or "",
@@ -287,11 +297,50 @@ class StandaloneBrain:
                         continue
 
                     # Final assistant reply complete
+                    last_round_had_tools = False
                     break
+
+                # If max_tool_rounds exhausted while still requesting tools and no spoken reply was
+                # produced yet, run one final synthesis pass with tools=None so Perla always answers.
+                if (
+                    last_round_had_tools
+                    and not "".join(final_text_parts).strip()
+                    and not (cancel_event is not None and cancel_event.is_set())
+                ):
+                    synth_splitter = ClauseSplitter()
+
+                    def _handle_synth_token(tok: str) -> None:
+                        if cancel_event is not None and cancel_event.is_set():
+                            return
+                        if on_token is not None:
+                            on_token(tok)
+                        for clause in synth_splitter.feed(tok):
+                            emitted_clauses.append(clause)
+                            if on_clause is not None:
+                                on_clause(clause)
+
+                    synth_res = self.client.stream_chat(
+                        provider,
+                        messages,
+                        tools=None,
+                        temperature=self.config.temperature,
+                        max_tokens=self.config.max_tokens,
+                        timeout=self.config.timeout_seconds,
+                        on_token=_handle_synth_token,
+                        cancel_event=cancel_event,
+                    )
+                    if first_ttft is None and synth_res.ttft_ms is not None:
+                        first_ttft = synth_res.ttft_ms
+                    if synth_res.content:
+                        final_text_parts.append(synth_res.content)
+                    for clause in synth_splitter.flush():
+                        emitted_clauses.append(clause)
+                        if on_clause is not None:
+                            on_clause(clause)
 
                 full_text = "".join(final_text_parts).strip()
                 cancelled_now = bool(cancel_event is not None and cancel_event.is_set())
-                if full_text and not cancelled_now:
+                if save_to_session and full_text and not cancelled_now:
                     self.session.append_turn(clean_user, full_text)
 
                 result = BrainTurnResult(

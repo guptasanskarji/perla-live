@@ -157,10 +157,17 @@ class ClaudeTranscriptWatcher:
                 continue
 
             try:
-                with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                with open(fp, "rb") as f:
                     f.seek(pos)
-                    for raw_line in f:
-                        line = raw_line.strip()
+                    while True:
+                        raw_line = f.readline()
+                        if not raw_line:
+                            break
+                        if not raw_line.endswith(b"\n"):
+                            # Partial write in progress — leave offset before this line for next poll
+                            break
+                        pos = f.tell()
+                        line = raw_line.decode("utf-8", errors="replace").strip()
                         if not line:
                             continue
                         try:
@@ -170,7 +177,7 @@ class ClaudeTranscriptWatcher:
                         dedupe_id, text = extract_claude_assistant_text(entry)
                         if text and dedupe_id and self._remember_seen(dedupe_id):
                             results.append(text)
-                    self._offsets[fp] = f.tell()
+                    self._offsets[fp] = pos
             except OSError as exc:
                 logger.debug("Claude JSONL read error (%s): %s", fp, exc)
 

@@ -24,6 +24,7 @@ from perla.memory.semantic import (
     compute_bilingual_sparse_vector,
     reciprocal_rank_fusion,
 )
+from perla.utils.logging_manager import SECRET_PATTERNS
 
 logger = logging.getLogger(__name__)
 
@@ -42,13 +43,11 @@ _USER_PROFILE_TEMPLATE = (
 )
 
 _SENSITIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    *SECRET_PATTERNS,
     re.compile(r"\b(?:password|passwd|passcode)\b", re.IGNORECASE),
     re.compile(r"\botp\b", re.IGNORECASE),
     re.compile(r"\b(?:api|secret|private)[\s_-]*key\b", re.IGNORECASE),
     re.compile(r"\baccess[\s_-]*token\b", re.IGNORECASE),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
-    re.compile(r"\bghp_", re.IGNORECASE),
-    re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b"),
     re.compile(r"\b(?:credit|debit)[\s_-]*card\b", re.IGNORECASE),
     re.compile(r"\bcvv\b", re.IGNORECASE),
     re.compile(r"\bpin\s+is\b", re.IGNORECASE),
