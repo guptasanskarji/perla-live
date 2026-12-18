@@ -1,0 +1,867 @@
+"""Zero-dependency localhost-only Visual Control Center (`http://127.0.0.1:7788`).
+
+Security invariants:
+- Strictly binds to `127.0.0.1` only (never `0.0.0.0` or external interfaces).
+- Validates `Host` and `Origin` headers against localhost/127.0.0.1 on every request.
+- Requires a per-process `X-Perla-CSRF` header token on all mutating (`POST`/`PUT`/`DELETE`) requests.
+- `~/.perla/secrets.env` is strictly write-only (`0600`): GET returns only `Configured` / `Not set`
+  metadata and NEVER leaks raw secret values over HTTP.
+- Memory edits (`USER.md` / `MEMORY.md`) are strictly guarded by `contains_sensitive_secret()`.
+- Meeting transcript reads enforce strict path-traversal rejection.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import threading
+import time
+import urllib.parse
+import webbrowser
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from perla.actions.routines import RoutineManager
+from perla.audio.voiceprint import DEFAULT_VOICEPRINT_PATH, OwnerVoiceprintVerifier
+from perla.brain.providers import DEFAULT_SECRETS_PATH, load_secrets_env
+from perla.config import PerlaConfig, load_config
+from perla.mcp import DEFAULT_MCP_CONFIG_PATH, setup_mcp_config
+from perla.memory import PersonalMemoryManager, contains_sensitive_secret
+from perla.utils.latency import LatencyProfiler
+from perla.web.ui_html import render_dashboard_html
+
+logger = logging.getLogger(__name__)
+
+LOOPBACK_HOST = "127.0.0.1"
+DEFAULT_DASHBOARD_PORT = 7788
+
+ALLOWED_SECRET_KEYS: tuple[str, ...] = (
+    "GROQ_API_KEY",
+    "GEMINI_API_KEY",
+    "NVIDIA_API_KEY",
+    "GOOGLE_CALENDAR_ICS_URL",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_ALLOWED_CHAT_ID",
+)
+
+_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+
+
+@dataclass
+class DashboardPaths:
+    """Filesystem locations served by `DashboardServer` (overridable for tests)."""
+
+    config_path: Path
+    memory_dir: Path
+    tasks_state_path: Path
+    mcp_config_path: Path
+    meetings_dir: Path
+    secrets_path: Path
+    voiceprint_path: Path
+    routines_path: Path
+    latency_path: Path
+
+    @classmethod
+    def from_config(cls, config_path: Path, cfg: PerlaConfig) -> "DashboardPaths":
+        perla_home = Path.home() / ".perla"
+        return cls(
+            config_path=config_path,
+            memory_dir=perla_home / "memory",
+            tasks_state_path=perla_home / "tasks_state.json",
+            mcp_config_path=DEFAULT_MCP_CONFIG_PATH,
+            meetings_dir=Path(cfg.meetings.dir).expanduser(),
+            secrets_path=Path(cfg.brain.secrets_file).expanduser()
+            if cfg.brain.secrets_file
+            else DEFAULT_SECRETS_PATH,
+            voiceprint_path=Path(cfg.wake.voiceprint_path).expanduser()
+            if cfg.wake.voiceprint_path
+            else DEFAULT_VOICEPRINT_PATH,
+            routines_path=perla_home / "routines.yaml",
+            latency_path=Path.home() / ".cache" / "perla" / "latency.jsonl",
+        )
+
+
+def _is_localhost_host_header(host_header: Optional[str]) -> bool:
+    if not host_header:
+        return True
+    raw = host_header.strip().lower()
+    if not raw:
+        return True
+    if raw.startswith("[::1]"):
+        rest = raw[5:]
+        return rest == "" or (rest.startswith(":") and rest[1:].isdigit())
+    host_only = raw.split(":", 1)[0]
+    return host_only in _LOCAL_HOSTS
+
+
+def _is_localhost_origin(origin_header: Optional[str]) -> bool:
+    if not origin_header:
+        return True
+    parsed = urllib.parse.urlparse(origin_header.strip())
+    if parsed.scheme not in ("http", "https"):
+        return False
+    hostname = (parsed.hostname or "").lower()
+    return hostname in _LOCAL_HOSTS
+
+
+_EXTRA_SECRET_RE = re.compile(
+    r"(?:"
+    r"\bgsk_[A-Za-z0-9_-]{12,}"
+    r"|\bnvapi-[A-Za-z0-9_-]{12,}"
+    r"|\bAIza[A-Za-z0-9_-]{20,}"
+    r"|\b[A-Z0-9_]*(?:API_KEY|BOT_TOKEN|SECRET_KEY|ACCESS_TOKEN)\s*=\s*\S+"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _has_secret_in_document(content: str) -> bool:
+    if not content:
+        return False
+    if contains_sensitive_secret(content) or _EXTRA_SECRET_RE.search(content):
+        return True
+    for line in content.splitlines():
+        if line.strip() and (contains_sensitive_secret(line) or _EXTRA_SECRET_RE.search(line)):
+            return True
+    return False
+
+
+def _chmod_private(path: Path) -> None:
+    if os.name == "posix":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def _update_secrets_env_file(
+    path: Path,
+    key: str,
+    value: Optional[str],
+) -> None:
+    """Atomically set or clear a whitelisted key in `secrets.env` with `0600` permissions."""
+    if key not in ALLOWED_SECRET_KEYS:
+        raise ValueError(f"Unsupported secret key: {key}")
+
+    existing_lines: list[str] = []
+    if path.is_file():
+        existing_lines = path.read_text(encoding="utf-8").splitlines()
+
+    new_lines: list[str] = []
+    replaced = False
+    clean_val = None if value is None else value.replace("\r", "").replace("\n", "").strip()
+
+    for line in existing_lines:
+        stripped = line.strip()
+        check = stripped[7:].strip() if stripped.startswith("export ") else stripped
+        if check.startswith(f"{key}="):
+            if clean_val is not None:
+                new_lines.append(f"{key}={clean_val}")
+                replaced = True
+            # If clearing (clean_val is None), drop the existing line
+            continue
+        new_lines.append(line)
+
+    if clean_val is not None and not replaced:
+        new_lines.append(f"{key}={clean_val}")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    content = ("\n".join(new_lines) + "\n") if new_lines else ""
+    tmp.write_text(content, encoding="utf-8")
+    _chmod_private(tmp)
+    os.replace(tmp, path)
+    _chmod_private(path)
+
+
+def _read_tasks_state(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {"version": 1, "timers": [], "todos": []}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data.setdefault("version", 1)
+            if not isinstance(data.get("timers"), list):
+                data["timers"] = []
+            if not isinstance(data.get("todos"), list):
+                data["todos"] = []
+            return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {"version": 1, "timers": [], "todos": []}
+
+
+def _write_tasks_state(path: Path, state: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class _PerlaHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class DashboardServer:
+    """Pure-stdlib localhost Control Center server for Perla (`127.0.0.1` only)."""
+
+    def __init__(
+        self,
+        *,
+        config_path: Optional[str | Path] = None,
+        config: Optional[PerlaConfig] = None,
+        port: int = DEFAULT_DASHBOARD_PORT,
+        paths: Optional[DashboardPaths] = None,
+        doctor_fn: Optional[Callable[[Path, bool], dict[str, Any]]] = None,
+        heartbeat_interval_s: float = 5.0,
+    ) -> None:
+        self.config_path = (
+            Path(config_path)
+            if config_path is not None
+            else (Path(__file__).resolve().parent.parent.parent / "config.yaml")
+        )
+        self.config = config if config is not None else load_config(str(self.config_path))
+        self.paths = paths if paths is not None else DashboardPaths.from_config(self.config_path, self.config)
+        self._requested_port = int(port)
+        self._doctor_fn = doctor_fn
+        self._heartbeat_interval_s = max(0.2, float(heartbeat_interval_s))
+        self.csrf_token: str = secrets.token_urlsafe(32)
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._httpd: Optional[_PerlaHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def host(self) -> str:
+        return LOOPBACK_HOST
+
+    @property
+    def port(self) -> int:
+        if self._httpd is not None:
+            return int(self._httpd.server_address[1])
+        return self._requested_port
+
+    @property
+    def url(self) -> str:
+        return f"http://{LOOPBACK_HOST}:{self.port}"
+
+    @property
+    def is_running(self) -> bool:
+        return self._httpd is not None and not self._stop_event.is_set()
+
+    def _run_doctor_checks(self) -> list[dict[str, Any]]:
+        if self._doctor_fn is not None:
+            report = self._doctor_fn(self.paths.config_path, False)
+            return list(report.get("checks", []))
+        from perla.doctor import run_doctor
+
+        report = run_doctor(self.paths.config_path, check_screen=False)
+        return list(report.get("checks", []))
+
+    def _build_heartbeat_payload(self) -> dict[str, Any]:
+        tasks = _read_tasks_state(self.paths.tasks_state_path)
+        pending_todos = sum(1 for t in tasks.get("todos", []) if isinstance(t, dict) and not t.get("done"))
+        profiler = LatencyProfiler(log_path=self.paths.latency_path)
+        lat = profiler.summarize(limit=30)
+        vp = OwnerVoiceprintVerifier(
+            voiceprint_path=self.paths.voiceprint_path,
+            enabled=self.config.wake.voiceprint_enabled,
+            threshold=self.config.wake.voiceprint_threshold,
+            sherpa_model_path=self.config.wake.voiceprint_model_path,
+        )
+        return {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "backend": self.config.gateway.active_backend,
+            "stt_engine": self.config.stt.engine,
+            "tts_engine": self.config.tts.engine,
+            "pending_todos": pending_todos,
+            "latency_turns": int(lat.get("count", 0)),
+            "voiceprint_active": vp.status_summary()["active"],
+        }
+
+    def _get_overview(self) -> dict[str, Any]:
+        profiler = LatencyProfiler(log_path=self.paths.latency_path)
+        latency = profiler.summarize(limit=30)
+        checks = self._run_doctor_checks()
+        return {
+            "active_backend": self.config.gateway.active_backend,
+            "stt_engine": self.config.stt.engine,
+            "tts_engine": self.config.tts.engine,
+            "latency": latency,
+            "checks": checks,
+            "url": self.url,
+        }
+
+    def _get_memory(self, query: str = "") -> dict[str, Any]:
+        mem = PersonalMemoryManager(memory_dir=self.paths.memory_dir)
+        user_md = mem.user_path.read_text(encoding="utf-8") if mem.user_path.is_file() else ""
+        memory_md = mem.memory_path.read_text(encoding="utf-8") if mem.memory_path.is_file() else ""
+        entries = mem.search_facts(query, limit=25) if query.strip() else mem.list_facts(limit=50)
+        return {
+            "user_md": user_md,
+            "memory_md": memory_md,
+            "fact_count": mem.count_facts(),
+            "facts": [
+                {"id": e.id, "fact": e.fact, "created_at": e.created_at}
+                for e in entries
+            ],
+        }
+
+    def _save_memory_doc(self, kind: str, content: str) -> tuple[int, dict[str, Any]]:
+        if _has_secret_in_document(content):
+            return (
+                HTTPStatus.BAD_REQUEST,
+                {"error": "Refused: sensitive secret/API key/token detected. Store secrets in ~/.perla/secrets.env instead."},
+            )
+        mem = PersonalMemoryManager(memory_dir=self.paths.memory_dir)
+        target = mem.user_path if kind == "user" else mem.memory_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        return HTTPStatus.OK, {"ok": True, "path": str(target)}
+
+    def _remember_fact(self, fact: str) -> tuple[int, dict[str, Any]]:
+        clean = (fact or "").strip()
+        if not clean:
+            return HTTPStatus.BAD_REQUEST, {"error": "Fact cannot be empty."}
+        if contains_sensitive_secret(clean):
+            return (
+                HTTPStatus.BAD_REQUEST,
+                {"error": "Refused: sensitive secret/API key detected in memory fact."},
+            )
+        mem = PersonalMemoryManager(memory_dir=self.paths.memory_dir)
+        res = mem.remember(clean)
+        return HTTPStatus.OK, {"ok": True, "message": res.message}
+
+    def _get_tasks(self) -> dict[str, Any]:
+        with self._lock:
+            state = _read_tasks_state(self.paths.tasks_state_path)
+        now = time.time()
+        timers_out: list[dict[str, Any]] = []
+        for tm in state.get("timers", []):
+            if not isinstance(tm, dict):
+                continue
+            fire_at = float(tm.get("fire_at_epoch") or 0.0)
+            iso = (
+                datetime.fromtimestamp(fire_at, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                if fire_at > 0
+                else ""
+            )
+            timers_out.append(
+                {
+                    "id": tm.get("id"),
+                    "label": str(tm.get("label") or "Reminder"),
+                    "fire_at_epoch": fire_at,
+                    "fire_at_iso": iso,
+                    "upcoming": fire_at > now,
+                }
+            )
+        todos_out = [
+            {
+                "id": int(td.get("id", idx + 1)),
+                "text": str(td.get("text") or ""),
+                "done": bool(td.get("done", False)),
+                "created_at": str(td.get("created_at") or ""),
+            }
+            for idx, td in enumerate(state.get("todos", []))
+            if isinstance(td, dict) and str(td.get("text") or "").strip()
+        ]
+        return {"todos": todos_out, "timers": timers_out}
+
+    def _add_todo(self, text: str) -> tuple[int, dict[str, Any]]:
+        clean = (text or "").strip()
+        if not clean:
+            return HTTPStatus.BAD_REQUEST, {"error": "Todo text cannot be empty."}
+        with self._lock:
+            state = _read_tasks_state(self.paths.tasks_state_path)
+            todos = state.setdefault("todos", [])
+            next_id = max((int(t.get("id", 0)) for t in todos if isinstance(t, dict)), default=0) + 1
+            item = {
+                "id": next_id,
+                "text": clean,
+                "done": False,
+                "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+            }
+            todos.append(item)
+            _write_tasks_state(self.paths.tasks_state_path, state)
+        return HTTPStatus.CREATED, {"ok": True, "todo": item}
+
+    def _toggle_todo(self, todo_id: int) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            state = _read_tasks_state(self.paths.tasks_state_path)
+            for td in state.get("todos", []):
+                if isinstance(td, dict) and int(td.get("id", -1)) == todo_id:
+                    td["done"] = not bool(td.get("done", False))
+                    _write_tasks_state(self.paths.tasks_state_path, state)
+                    return HTTPStatus.OK, {"ok": True, "todo": td}
+        return HTTPStatus.NOT_FOUND, {"error": f"Todo #{todo_id} not found."}
+
+    def _delete_todo(self, todo_id: int) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            state = _read_tasks_state(self.paths.tasks_state_path)
+            todos = state.get("todos", [])
+            kept = [t for t in todos if not (isinstance(t, dict) and int(t.get("id", -1)) == todo_id)]
+            if len(kept) == len(todos):
+                return HTTPStatus.NOT_FOUND, {"error": f"Todo #{todo_id} not found."}
+            state["todos"] = kept
+            _write_tasks_state(self.paths.tasks_state_path, state)
+        return HTTPStatus.OK, {"ok": True, "deleted_id": todo_id}
+
+    def _get_mcp(self) -> dict[str, Any]:
+        servers_out: list[dict[str, Any]] = []
+        if self.paths.mcp_config_path.is_file():
+            try:
+                raw = json.loads(self.paths.mcp_config_path.read_text(encoding="utf-8"))
+                mcp_map = raw.get("mcpServers") if isinstance(raw, dict) else {}
+                if isinstance(mcp_map, dict):
+                    for name, spec in mcp_map.items():
+                        if not isinstance(spec, dict):
+                            continue
+                        servers_out.append(
+                            {
+                                "name": str(name),
+                                "command": str(spec.get("command") or ""),
+                                "args": list(spec.get("args") or []),
+                                "disabled": bool(spec.get("disabled", False)),
+                                "write_lock": True,
+                            }
+                        )
+            except (OSError, json.JSONDecodeError):
+                pass
+        return {
+            "path": str(self.paths.mcp_config_path),
+            "servers": servers_out,
+            "presets": ["google", "mac"],
+        }
+
+    def _toggle_mcp(self, name: str) -> tuple[int, dict[str, Any]]:
+        target_name = (name or "").strip()
+        if not target_name:
+            return HTTPStatus.BAD_REQUEST, {"error": "Server name is required."}
+        with self._lock:
+            if not self.paths.mcp_config_path.is_file():
+                return HTTPStatus.NOT_FOUND, {"error": "mcp_servers.json not found."}
+            try:
+                raw = json.loads(self.paths.mcp_config_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                return HTTPStatus.BAD_REQUEST, {"error": f"Invalid mcp_servers.json: {exc}"}
+            servers = raw.get("mcpServers") if isinstance(raw, dict) else None
+            if not isinstance(servers, dict) or target_name not in servers:
+                return HTTPStatus.NOT_FOUND, {"error": f"MCP server '{target_name}' not found."}
+            entry = servers[target_name]
+            new_disabled = not bool(entry.get("disabled", False))
+            entry["disabled"] = new_disabled
+            tmp = self.paths.mcp_config_path.with_name(
+                f".{self.paths.mcp_config_path.name}.{os.getpid()}.tmp"
+            )
+            tmp.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self.paths.mcp_config_path)
+        return HTTPStatus.OK, {"ok": True, "name": target_name, "disabled": new_disabled}
+
+    def _apply_mcp_preset(self, preset: str) -> tuple[int, dict[str, Any]]:
+        clean = (preset or "").strip().lower()
+        if not clean:
+            return HTTPStatus.BAD_REQUEST, {"error": "Preset name is required."}
+        with self._lock:
+            ok, target, msg = setup_mcp_config([clean], config_path=self.paths.mcp_config_path)
+        if not ok:
+            return HTTPStatus.BAD_REQUEST, {"error": msg}
+        return HTTPStatus.OK, {"ok": True, "message": msg, "path": str(target)}
+
+    def _list_meetings(self) -> dict[str, Any]:
+        mdir = self.paths.meetings_dir
+        items: list[dict[str, Any]] = []
+        if mdir.is_dir():
+            for f in sorted(mdir.iterdir(), key=lambda p: p.stat().st_mtime if p.is_file() else 0.0, reverse=True):
+                if f.is_file() and f.suffix.lower() == ".md":
+                    st = f.stat()
+                    items.append(
+                        {
+                            "name": f.name,
+                            "size_bytes": st.st_size,
+                            "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+                        }
+                    )
+        return {"dir": str(mdir), "meetings": items}
+
+    def _read_meeting(self, raw_name: str) -> tuple[int, dict[str, Any]]:
+        decoded = urllib.parse.unquote(raw_name or "")
+        # Strict path-traversal validation before touching the filesystem
+        if (
+            not decoded
+            or "\x00" in decoded
+            or "/" in decoded
+            or "\\" in decoded
+            or ".." in decoded
+            or not decoded.lower().endswith(".md")
+        ):
+            return HTTPStatus.FORBIDDEN, {"error": "Invalid meeting filename (path traversal rejected)."}
+
+        mdir = self.paths.meetings_dir.resolve()
+        candidate = (mdir / decoded).resolve()
+        if candidate.parent != mdir:
+            return HTTPStatus.FORBIDDEN, {"error": "Path traversal rejected."}
+        if not candidate.is_file():
+            return HTTPStatus.NOT_FOUND, {"error": "Meeting transcript not found."}
+        content = candidate.read_text(encoding="utf-8", errors="replace")
+        return HTTPStatus.OK, {"name": candidate.name, "content": content}
+
+    def _get_secrets_status(self) -> dict[str, Any]:
+        """Return write-only masked status (NEVER returns any raw secret value!)."""
+        file_map = load_secrets_env(self.paths.secrets_path)
+        items: list[dict[str, Any]] = []
+        for key in ALLOWED_SECRET_KEYS:
+            in_file = bool(file_map.get(key))
+            in_env = bool(os.environ.get(key))
+            source = "secrets.env" if in_file else ("env" if in_env else "unset")
+            items.append(
+                {
+                    "key": key,
+                    "configured": bool(in_file or in_env),
+                    "source": source,
+                }
+            )
+        return {"path": str(self.paths.secrets_path), "secrets": items}
+
+    def _update_secret(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        key = str(payload.get("key") or "").strip()
+        action = str(payload.get("action") or "set").strip().lower()
+        if key not in ALLOWED_SECRET_KEYS:
+            return HTTPStatus.BAD_REQUEST, {"error": f"Key '{key}' is not in the allowed secrets whitelist."}
+        with self._lock:
+            if action == "clear":
+                _update_secrets_env_file(self.paths.secrets_path, key, None)
+                return HTTPStatus.OK, {"ok": True, "key": key, "configured": False}
+            value = str(payload.get("value") or "").strip()
+            if not value:
+                return HTTPStatus.BAD_REQUEST, {"error": "Secret value cannot be empty."}
+            _update_secrets_env_file(self.paths.secrets_path, key, value)
+        return HTTPStatus.OK, {"ok": True, "key": key, "configured": True}
+
+    def _get_voiceprint(self) -> dict[str, Any]:
+        vp = OwnerVoiceprintVerifier(
+            voiceprint_path=self.paths.voiceprint_path,
+            enabled=self.config.wake.voiceprint_enabled,
+            threshold=self.config.wake.voiceprint_threshold,
+            sherpa_model_path=self.config.wake.voiceprint_model_path,
+        )
+        return vp.status_summary()
+
+    def _clear_voiceprint(self) -> dict[str, Any]:
+        vp = OwnerVoiceprintVerifier(
+            voiceprint_path=self.paths.voiceprint_path,
+            enabled=self.config.wake.voiceprint_enabled,
+            threshold=self.config.wake.voiceprint_threshold,
+            sherpa_model_path=self.config.wake.voiceprint_model_path,
+        )
+        removed = vp.clear_voiceprint()
+        return {"ok": True, "removed": removed}
+
+    def _get_routines(self) -> dict[str, Any]:
+        rm = RoutineManager(routines_path=self.paths.routines_path)
+        routines = [
+            {
+                "name": r.name,
+                "triggers": list(r.triggers),
+                "custom": bool(r.custom),
+            }
+            for r in rm.list_routines()
+        ]
+        raw_yaml = (
+            self.paths.routines_path.read_text(encoding="utf-8")
+            if self.paths.routines_path.is_file()
+            else ""
+        )
+        return {
+            "path": str(self.paths.routines_path),
+            "routines": routines,
+            "raw_yaml": raw_yaml,
+        }
+
+    def _make_handler(self) -> type[BaseHTTPRequestHandler]:
+        dash = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                logger.debug("Dashboard HTTP: " + fmt, *args)
+
+            def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(int(status))
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _send_html(self, html_body: str) -> None:
+                body = html_body.encode("utf-8")
+                self.send_response(int(HTTPStatus.OK))
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _check_localhost_and_csrf(self, *, require_csrf: bool) -> bool:
+                if not _is_localhost_host_header(self.headers.get("Host")):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Non-localhost Host rejected."})
+                    return False
+                if require_csrf:
+                    if not _is_localhost_origin(self.headers.get("Origin")):
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin request rejected."})
+                        return False
+                    provided = (self.headers.get("X-Perla-CSRF") or "").strip()
+                    if not provided or not hmac.compare_digest(provided, dash.csrf_token):
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "Missing or invalid CSRF token."})
+                        return False
+                return True
+
+            def _read_json_body(self) -> Optional[dict[str, Any]]:
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length."})
+                    return None
+                if length > 2 * 1024 * 1024:
+                    self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Payload too large."})
+                    return None
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body."})
+                    return None
+                if not isinstance(parsed, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Expected JSON object."})
+                    return None
+                return parsed
+
+            def _handle_sse(self) -> None:
+                self.send_response(int(HTTPStatus.OK))
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    while not dash._stop_event.is_set():
+                        payload = json.dumps(dash._build_heartbeat_payload(), ensure_ascii=False)
+                        frame = f"event: heartbeat\ndata: {payload}\n\n".encode("utf-8")
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+                        if dash._stop_event.wait(timeout=dash._heartbeat_interval_s):
+                            break
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+
+            def do_GET(self) -> None:  # noqa: N802
+                if not self._check_localhost_and_csrf(require_csrf=False):
+                    return
+                parsed = urllib.parse.urlparse(self.path)
+                route = parsed.path
+                qs = urllib.parse.parse_qs(parsed.query)
+
+                if route in ("/", "/index.html"):
+                    self._send_html(render_dashboard_html(csrf_token=dash.csrf_token, port=dash.port))
+                    return
+                if route == "/api/overview":
+                    self._send_json(HTTPStatus.OK, dash._get_overview())
+                    return
+                if route == "/api/events":
+                    self._handle_sse()
+                    return
+                if route == "/api/memory":
+                    q = (qs.get("q") or [""])[0]
+                    self._send_json(HTTPStatus.OK, dash._get_memory(query=q))
+                    return
+                if route == "/api/tasks":
+                    self._send_json(HTTPStatus.OK, dash._get_tasks())
+                    return
+                if route == "/api/mcp":
+                    self._send_json(HTTPStatus.OK, dash._get_mcp())
+                    return
+                if route == "/api/meetings":
+                    self._send_json(HTTPStatus.OK, dash._list_meetings())
+                    return
+                if route.startswith("/api/meetings/"):
+                    raw_name = route[len("/api/meetings/") :]
+                    status, data = dash._read_meeting(raw_name)
+                    self._send_json(status, data)
+                    return
+                if route == "/api/secrets":
+                    self._send_json(HTTPStatus.OK, dash._get_secrets_status())
+                    return
+                if route == "/api/voiceprint":
+                    self._send_json(HTTPStatus.OK, dash._get_voiceprint())
+                    return
+                if route == "/api/routines":
+                    self._send_json(HTTPStatus.OK, dash._get_routines())
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                if not self._check_localhost_and_csrf(require_csrf=True):
+                    return
+                parsed = urllib.parse.urlparse(self.path)
+                route = parsed.path
+                body = self._read_json_body()
+                if body is None:
+                    return
+
+                if route == "/api/memory/user":
+                    status, data = dash._save_memory_doc("user", str(body.get("content") or ""))
+                    self._send_json(status, data)
+                    return
+                if route == "/api/memory/memory":
+                    status, data = dash._save_memory_doc("memory", str(body.get("content") or ""))
+                    self._send_json(status, data)
+                    return
+                if route == "/api/memory/remember":
+                    status, data = dash._remember_fact(str(body.get("fact") or ""))
+                    self._send_json(status, data)
+                    return
+                if route == "/api/tasks/todos":
+                    status, data = dash._add_todo(str(body.get("text") or ""))
+                    self._send_json(status, data)
+                    return
+                if route.startswith("/api/tasks/todos/") and route.endswith("/toggle"):
+                    mid = route[len("/api/tasks/todos/") : -len("/toggle")]
+                    if mid.isdigit():
+                        status, data = dash._toggle_todo(int(mid))
+                        self._send_json(status, data)
+                        return
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid todo ID."})
+                    return
+                if route == "/api/mcp/toggle":
+                    status, data = dash._toggle_mcp(str(body.get("name") or ""))
+                    self._send_json(status, data)
+                    return
+                if route == "/api/mcp/preset":
+                    status, data = dash._apply_mcp_preset(str(body.get("preset") or ""))
+                    self._send_json(status, data)
+                    return
+                if route == "/api/secrets":
+                    status, data = dash._update_secret(body)
+                    self._send_json(status, data)
+                    return
+                if route == "/api/voiceprint/clear":
+                    self._send_json(HTTPStatus.OK, dash._clear_voiceprint())
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})
+
+            def do_DELETE(self) -> None:  # noqa: N802
+                if not self._check_localhost_and_csrf(require_csrf=True):
+                    return
+                parsed = urllib.parse.urlparse(self.path)
+                route = parsed.path
+                if route.startswith("/api/tasks/todos/"):
+                    mid = route[len("/api/tasks/todos/") :]
+                    if mid.isdigit():
+                        status, data = dash._delete_todo(int(mid))
+                        self._send_json(status, data)
+                        return
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid todo ID."})
+                    return
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})
+
+        return _Handler
+
+    def start(self, *, background: bool = True) -> str:
+        """Start listening strictly on `127.0.0.1:<port>`."""
+        if self._httpd is not None:
+            return self.url
+        self._stop_event.clear()
+        handler_cls = self._make_handler()
+        self._httpd = _PerlaHTTPServer((LOOPBACK_HOST, self._requested_port), handler_cls)
+        if background:
+            self._thread = threading.Thread(
+                target=self._httpd.serve_forever,
+                kwargs={"poll_interval": 0.2},
+                name="perla-dashboard",
+                daemon=True,
+            )
+            self._thread.start()
+            logger.info("Perla Local Control Center listening on %s", self.url)
+            return self.url
+        try:
+            self._httpd.serve_forever(poll_interval=0.2)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.stop()
+        return self.url
+
+    def stop(self) -> None:
+        """Shut down the local dashboard server cleanly."""
+        self._stop_event.set()
+        httpd = self._httpd
+        self._httpd = None
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+            except Exception:
+                pass
+            try:
+                httpd.server_close()
+            except Exception:
+                pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="perla-dashboard — Zero-dependency localhost Control Center for Perla (127.0.0.1)",
+        prog="perla-dashboard",
+    )
+    parser.add_argument(
+        "--config",
+        default=str(Path(__file__).resolve().parent.parent.parent / "config.yaml"),
+        help="Path to config.yaml",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help=f"Localhost port to bind on 127.0.0.1 (default from config.yaml: {DEFAULT_DASHBOARD_PORT})",
+    )
+    parser.add_argument(
+        "--open",
+        action="store_true",
+        dest="open_browser",
+        help="Open the dashboard URL in your default web browser",
+    )
+    args = parser.parse_args()
+
+    cfg_path = Path(args.config)
+    cfg = load_config(str(cfg_path))
+    port = int(args.port) if args.port is not None else int(cfg.dashboard.port)
+
+    server = DashboardServer(config_path=cfg_path, config=cfg, port=port)
+    url = f"http://{LOOPBACK_HOST}:{port}"
+    print(f"Perla Control Center running locally at {url} (127.0.0.1 only, Ctrl+C to stop)")
+    if args.open_browser:
+        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+    server.start(background=False)
+
+
+if __name__ == "__main__":
+    main()

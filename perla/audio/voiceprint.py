@@ -385,9 +385,11 @@ class OwnerVoiceprintVerifier:
 
     def is_enrolled(self) -> bool:
         """Return True if a valid owner voiceprint centroid exists on disk."""
-        if self._centroid is not None and self.voiceprint_path.is_file():
-            return True
-        if self.voiceprint_path.is_file():
+        if not self.voiceprint_path.is_file():
+            self._centroid = None
+            self._meta = {}
+            return False
+        if self._centroid is None:
             self._load_cached_voiceprint()
         return self._centroid is not None
 

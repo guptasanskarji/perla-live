@@ -257,3 +257,9 @@ bridge:
     enabled: false
     voice_replies: true
     poll_timeout: 25
+
+dashboard:
+  # Zero-dependency localhost-only Visual Control Center (strictly 127.0.0.1, never 0.0.0.0).
+  # Launch standalone via `perla-dashboard` or opt-in via `perla-live --dashboard`.
+  enabled: false
+  port: 7788

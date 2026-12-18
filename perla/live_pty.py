@@ -25,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
@@ -100,6 +101,7 @@ from perla.vision import (
     read_local_document,
 )
 from perla.wake.phrase_detector import match_wake_phrase
+from perla.web.dashboard import DashboardServer
 
 logger = logging.getLogger("perla_live")
 
@@ -689,6 +691,15 @@ class PerlaLivePTY:
                 transcriber=self._transcribe_meeting_chunk,
             )
             if config.bridge.telegram.enabled
+            else None
+        )
+        self.dashboard: Optional[DashboardServer] = (
+            DashboardServer(
+                config_path=self.config_path,
+                config=config,
+                port=config.dashboard.port,
+            )
+            if config.dashboard.enabled
             else None
         )
 
@@ -2047,6 +2058,32 @@ class PerlaLivePTY:
 
         lower = text.lower().strip(" .,!?")
         if lower in (
+            "dashboard kholo",
+            "open dashboard",
+            "perla dashboard",
+            "open perla dashboard",
+            "open control center",
+            "control center kholo",
+            "perla settings kholo",
+        ):
+            if self.dashboard is not None and self.dashboard.is_running:
+                url = self.dashboard.url
+                try:
+                    webbrowser.open(url)
+                except Exception as exc:
+                    logger.warning("Failed to open dashboard URL %s: %s", url, exc)
+                msg = f"Perla Control Center browser mein khol diya hai ({url})."
+            else:
+                url = f"http://127.0.0.1:{self.config.dashboard.port}"
+                msg = (
+                    f"Dashboard abhi chal nahi raha. Terminal mein perla-dashboard ya "
+                    f"perla-live --dashboard run karo ({url})."
+                )
+            self._hud("action", "Perla · Control Center", msg)
+            if not self._muted_event.is_set():
+                self._speak_queue.put(msg)
+            return True
+        if lower in (
             "voiceprint status",
             "voice print status",
             "voice lock status",
@@ -2902,6 +2939,11 @@ class PerlaLivePTY:
                 self.proactive.start()
             if self.telegram_bridge is not None:
                 self.telegram_bridge.start()
+            if self.dashboard is not None:
+                try:
+                    self.dashboard.start(background=True)
+                except OSError as exc:
+                    logger.warning("Local dashboard failed to bind 127.0.0.1:%s (%s)", self.config.dashboard.port, exc)
 
             self.capture.start()
 
@@ -2925,6 +2967,8 @@ class PerlaLivePTY:
         self.proactive.stop()
         if self.telegram_bridge is not None:
             self.telegram_bridge.stop()
+        if self.dashboard is not None:
+            self.dashboard.stop()
         self.meetings.shutdown()
         if self.brain is not None and hasattr(self.brain, "close"):
             try:
@@ -3256,6 +3300,11 @@ def main() -> None:
         action="store_true",
         help="Enable opt-in zero-port single-user Telegram phone bridge (requires TELEGRAM_BOT_TOKEN & TELEGRAM_ALLOWED_CHAT_ID in env or ~/.perla/secrets.env)",
     )
+    parser.add_argument(
+        "--dashboard",
+        action="store_true",
+        help="Start the zero-dependency localhost Visual Control Center on 127.0.0.1:7788",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.WARNING)
@@ -3268,6 +3317,8 @@ def main() -> None:
         config.ui.enabled = False
     if args.telegram_bridge:
         config.bridge.telegram.enabled = True
+    if args.dashboard:
+        config.dashboard.enabled = True
 
     backend = resolve_launch_backend(args.backend, config, headless=bool(args.headless))
     app = PerlaLivePTY(

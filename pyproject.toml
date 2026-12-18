@@ -54,6 +54,7 @@ perla = "perla.live_pty:main"
 perla-live = "perla.live_pty:main"
 perla-doctor = "perla.doctor:main"
 perla-bridge = "perla.bridge.telegram:main"
+perla-dashboard = "perla.web.dashboard:main"
 
 [build-system]
 requires = ["hatchling"]

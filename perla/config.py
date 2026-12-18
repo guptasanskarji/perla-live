@@ -224,6 +224,12 @@ class BridgeConfig:
 
 
 @dataclass
+class DashboardConfig:
+    enabled: bool = False
+    port: int = 7788
+
+
+@dataclass
 class PerlaConfig:
     wake: WakeConfig = field(default_factory=WakeConfig)
     stt: STTConfig = field(default_factory=STTConfig)
@@ -240,6 +246,7 @@ class PerlaConfig:
     proactive: ProactiveConfig = field(default_factory=ProactiveConfig)
     meetings: MeetingsConfig = field(default_factory=MeetingsConfig)
     bridge: BridgeConfig = field(default_factory=BridgeConfig)
+    dashboard: DashboardConfig = field(default_factory=DashboardConfig)
 
 
 def _build_section(cls: type[T], raw: Any) -> T:
@@ -313,5 +320,6 @@ def load_config(path: Optional[str | Path] = None) -> PerlaConfig:
         proactive=_build_section(ProactiveConfig, raw_data.get("proactive")),
         meetings=_build_section(MeetingsConfig, raw_data.get("meetings")),
         bridge=bridge_cfg,
+        dashboard=_build_section(DashboardConfig, raw_data.get("dashboard")),
     )
     return _apply_env_overrides(cfg)
