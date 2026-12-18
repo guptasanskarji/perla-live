@@ -261,17 +261,18 @@ def is_browser_tool(tool_name: str, server_name: str = "") -> bool:
 
 
 _SCHEME_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+_PAGE_URL_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?Page\s+URL\s*:\s*([^\s<>\"']+)")
 
 
-def is_blocked_browser_url(url: str) -> bool:
-    """Layer 1 SSRF & sensitive-URL check (banking, password managers, localhost, RFC1918, link-local)."""
+def is_blocked_browser_url(url: str, *, resolve_dns: bool = True) -> bool:
+    """Layer 1 SSRF & sensitive-URL check (banking, password managers, localhost, RFC1918, link-local, DNS)."""
     raw = (url or "").strip()
     if not raw:
         return True
     # Reject any explicit non-HTTP(S) scheme (e.g. javascript:, data:, file:, chrome:, about:)
     if _SCHEME_PREFIX_RE.match(raw) and not raw.lower().startswith(("http://", "https://")):
         return True
-    if is_sensitive_url(raw):
+    if is_sensitive_url(raw, resolve_dns=resolve_dns):
         return True
     candidate = raw if "://" in raw else f"https://{raw}"
     try:
@@ -306,9 +307,12 @@ def _flatten_strings(obj: Any) -> list[str]:
 def _find_ref_line(snapshot_text: str, ref: str) -> str:
     if not snapshot_text or not ref:
         return ""
-    needle = f"ref={ref}".lower()
+    pat = re.compile(
+        rf"(?:(?<![A-Za-z0-9_-])ref={re.escape(ref)}|\[{re.escape(ref)}\])(?![A-Za-z0-9_-])",
+        re.IGNORECASE,
+    )
     for line in snapshot_text.splitlines():
-        if needle in line.lower() or f"[{ref.lower()}]" in line.lower():
+        if pat.search(line):
             return line.strip()
     return ""
 
@@ -440,21 +444,61 @@ def classify_browser_action(
             intent_summary=intent_summary,
         )
 
-    if base == "browser_type" and bool(args.get("submit")):
-        return BrowserActionDecision(
-            risk=BrowserRisk.CONFIRM_REQUIRED,
-            tool_name=base,
-            reason="Typing with submit=True requires explicit user confirmation.",
-            intent_summary=intent_summary,
-        )
-
-    if base == "browser_press_key":
-        key_val = str(args.get("key") or "").strip().lower()
-        if key_val in _ENTER_KEYS:
+    if base in _TYPING_TOOLS:
+        has_submit = bool(args.get("submit"))
+        if not has_submit and isinstance(args.get("fields"), list):
+            has_submit = any(
+                isinstance(item, dict) and bool(item.get("submit"))
+                for item in args["fields"]
+            )
+        if has_submit:
             return BrowserActionDecision(
                 risk=BrowserRisk.CONFIRM_REQUIRED,
                 tool_name=base,
-                reason="Pressing Enter can submit forms or trigger actions; confirmation required.",
+                reason=f"'{base}' with submit=True requires explicit user confirmation.",
+                intent_summary=intent_summary,
+            )
+
+    if base == "browser_press_key":
+        raw_key = str(args.get("key") or "")
+        if not raw_key or (not raw_key.strip() and raw_key != " "):
+            return BrowserActionDecision(
+                risk=BrowserRisk.CONFIRM_REQUIRED,
+                tool_name=base,
+                reason="Empty or unknown key press requires explicit user confirmation.",
+                intent_summary=intent_summary,
+            )
+        if raw_key == " ":
+            key_parts = [" "]
+        else:
+            key_parts = [
+                p.lower() if p == " " else p.strip().lower()
+                for p in raw_key.split("+")
+            ]
+        submit_keys = _ENTER_KEYS | {"space", " "}
+        if any(not p or p in submit_keys for p in key_parts):
+            return BrowserActionDecision(
+                risk=BrowserRisk.CONFIRM_REQUIRED,
+                tool_name=base,
+                reason="Pressing Enter/Space or submit key chord requires explicit user confirmation.",
+                intent_summary=intent_summary,
+            )
+
+    if base == "browser_handle_dialog" and bool(args.get("accept", True)):
+        return BrowserActionDecision(
+            risk=BrowserRisk.CONFIRM_REQUIRED,
+            tool_name=base,
+            reason="Accepting a browser dialog requires explicit user confirmation.",
+            intent_summary=intent_summary,
+        )
+
+    if base == "browser_tabs":
+        tab_action = str(args.get("action") or "").strip().lower()
+        if tab_action not in ("", "list"):
+            return BrowserActionDecision(
+                risk=BrowserRisk.CONFIRM_REQUIRED,
+                tool_name=base,
+                reason=f"Mutating browser_tabs action '{tab_action}' requires explicit user confirmation.",
                 intent_summary=intent_summary,
             )
 
@@ -520,6 +564,13 @@ def sanitize_accessibility_snapshot(text: str, max_chars: int = 8000) -> tuple[s
     return f"{banner}{cleaned}", had_warning
 
 
+@dataclass
+class _PendingRequest:
+    event: threading.Event
+    intent: str
+    decision: Optional[bool] = None
+
+
 class BrowserConfirmationGate:
     """Layer 3 Intent-Binding Visual + Voice HITL Gate with fail-closed timeout."""
 
@@ -532,19 +583,17 @@ class BrowserConfirmationGate:
         self.timeout_seconds = max(0.05, float(timeout_seconds))
         self._default_on_prompt = on_prompt
         self._lock = threading.Lock()
-        self._pending_event: Optional[threading.Event] = None
-        self._pending_intent: str = ""
-        self._decision: Optional[bool] = None
+        self._pending: Optional[_PendingRequest] = None
 
     @property
     def has_pending(self) -> bool:
         with self._lock:
-            return self._pending_event is not None
+            return self._pending is not None
 
     @property
     def pending_intent(self) -> str:
         with self._lock:
-            return self._pending_intent
+            return self._pending.intent if self._pending is not None else ""
 
     @staticmethod
     def parse_voice_reply(text: str) -> Optional[bool]:
@@ -564,18 +613,18 @@ class BrowserConfirmationGate:
         if parsed is None:
             return None
         with self._lock:
-            if self._pending_event is not None:
-                self._decision = parsed
-                self._pending_event.set()
+            if self._pending is not None:
+                self._pending.decision = parsed
+                self._pending.event.set()
         return parsed
 
     def cancel_pending(self) -> bool:
         """Fail-closed cancel for any currently waiting confirmation."""
         with self._lock:
-            if self._pending_event is None:
+            if self._pending is None:
                 return False
-            self._decision = False
-            self._pending_event.set()
+            self._pending.decision = False
+            self._pending.event.set()
             return True
 
     def request_confirmation(
@@ -585,15 +634,13 @@ class BrowserConfirmationGate:
     ) -> bool:
         """Prompt owner and block up to `timeout_seconds`. Strictly fails CLOSED on timeout/denial."""
         summary = (intent_summary or "browser action").strip()
-        ev = threading.Event()
+        req = _PendingRequest(event=threading.Event(), intent=summary, decision=None)
         with self._lock:
-            # Fail-closed any stale pending wait
-            if self._pending_event is not None:
-                self._decision = False
-                self._pending_event.set()
-            self._pending_event = ev
-            self._pending_intent = summary
-            self._decision = None
+            # Fail-closed any stale/superseded pending wait on its own request object
+            if self._pending is not None:
+                self._pending.decision = False
+                self._pending.event.set()
+            self._pending = req
 
         secs_lbl = max(1, int(round(self.timeout_seconds)))
         prompt_text = (
@@ -608,14 +655,12 @@ class BrowserConfirmationGate:
                 logger.warning("Browser confirmation prompt callback failed: %s", exc)
 
         log_event("browser_hitl_prompt", intent=summary, timeout_s=self.timeout_seconds)
-        signalled = ev.wait(timeout=self.timeout_seconds)
+        signalled = req.event.wait(timeout=self.timeout_seconds)
 
         with self._lock:
-            decision = self._decision if signalled else False
-            if self._pending_event is ev:
-                self._pending_event = None
-                self._pending_intent = ""
-                self._decision = None
+            decision = req.decision if signalled else False
+            if self._pending is req:
+                self._pending = None
 
         approved = decision is True
         log_event(
@@ -717,10 +762,28 @@ class BrowserActionGuard:
         return True, decision, ""
 
     def process_output(self, tool_name: str, raw_output: str) -> str:
-        """Sanitize returned Accessibility Tree snapshots & detect CAPTCHA/MFA for human handoff."""
+        """Validate post-redirect Page URL, sanitize Accessibility Tree snapshots, and detect CAPTCHA/MFA."""
         base = extract_browser_tool_basename(tool_name)
+        raw = raw_output or ""
+
+        # Post-redirect Layer 1 SSRF / sensitive-URL check on Playwright `Page URL:` lines
+        for m in _PAGE_URL_RE.finditer(raw):
+            final_url = (m.group(1) or "").strip()
+            if final_url and is_blocked_browser_url(final_url):
+                self.clear_snapshot()
+                log_event(
+                    "browser_redirect_blocked",
+                    level="WARNING",
+                    tool=base,
+                    url=final_url,
+                )
+                return (
+                    f"Blocked by Browser Safety Guard: Page navigated or redirected to sensitive/private URL "
+                    f"'{final_url}'. Page snapshot discarded."
+                )
+
         sanitized, had_warning = sanitize_accessibility_snapshot(
-            raw_output or "",
+            raw,
             max_chars=self.snapshot_max_chars,
         )
         if had_warning:

@@ -199,6 +199,18 @@ _NON_FILE_SEND_TOPICS_RE = re.compile(
     r"^(?:weather|mausam|todos?|pending\s+todos?|tasks?|pending\s+tasks?|calendar|meetings?|briefing|morning\s+briefing|automations?)$",
     re.IGNORECASE,
 )
+_OUTBOUND_FILE_CUE_RE = re.compile(
+    r"\b(?:file|document|doc|pdf|sheet|excel|csv|pptx|slide|resume|zip|photo|image)\b",
+    re.IGNORECASE,
+)
+_OUTBOUND_LAPTOP_CUE_RE = re.compile(
+    r"\b(?:from\s+laptop|laptop\s+se)\b",
+    re.IGNORECASE,
+)
+_OUTBOUND_FILE_EXT_RE = re.compile(
+    r"(?:\.[a-z0-9]{1,6}\b)",
+    re.IGNORECASE,
+)
 _PHOTO_SAVE_MEMORY_RE = re.compile(
     r"\b(?:yaad\s+rakhna|yaad\s+rakh\s+lena|remember\s+this|save\s+(?:this\s+)?(?:to\s+)?(?:memory|note)|note\s+save)\b",
     re.IGNORECASE,
@@ -307,6 +319,7 @@ def run_agy_headless_query(
         "--print-timeout",
         f"{int(eff_timeout)}s",
         "--print",
+        "--",
         clean,
     ]
     try:
@@ -615,6 +628,18 @@ def parse_outbound_file_request(text: str) -> Optional[str]:
         return None
     # Guard against long conversational "send an email to..." / "send a message..." prompts
     if re.match(r"^(?:an?\s+)?(?:email|mail|message|msg|sms|whatsapp|reply|note)\b", q, re.IGNORECASE):
+        return None
+
+    # Require an explicit file cue, path separator, extension, or "from laptop" / "laptop se"
+    q_words = re.findall(r"[a-z0-9]+", q.lower())
+    has_file_cue = bool(_OUTBOUND_FILE_CUE_RE.search(clean))
+    has_laptop_cue = bool(_OUTBOUND_LAPTOP_CUE_RE.search(clean))
+    has_path_sep = any(sep in clean for sep in ("/", "\\", "~"))
+    has_ext = bool(
+        _OUTBOUND_FILE_EXT_RE.search(q)
+        or (len(q_words) >= 2 and q_words[-1] in _COMMON_FILE_EXT_WORDS)
+    )
+    if not (has_file_cue or has_laptop_cue or has_path_sep or has_ext):
         return None
     return q
 
@@ -1188,9 +1213,14 @@ class TelegramBridge:
             )
             return False
 
-    def _answer_prompt_with_llm(self, prompt: str) -> tuple[Optional[str], str]:
-        """Answer a prompt via active agy first, then automatic fallback to isolated StandaloneBrain."""
-        if self.route_to_agy and self.agy_responder is not None:
+    def _answer_prompt_with_llm(
+        self,
+        prompt: str,
+        *,
+        allow_agy: bool = True,
+    ) -> tuple[Optional[str], str]:
+        """Answer a prompt via active agy (when allowed), then automatic fallback to isolated StandaloneBrain."""
+        if allow_agy and self.route_to_agy and self.agy_responder is not None:
             try:
                 ok, agy_reply = self._invoke_agy_responder(prompt)
             except Exception as exc:
@@ -1809,7 +1839,9 @@ class TelegramBridge:
             question = clean_cap or DEFAULT_DOCUMENT_PROMPT
             prompt = build_document_prompt(question, doc_summary, max_chars=6000)
 
-            llm_reply, llm_route = self._answer_prompt_with_llm(prompt)
+            # Route untrusted external Telegram documents strictly to isolated StandaloneBrain
+            # (REMOTE_SAFE_BRAIN_TOOLS) — NEVER inject raw external document text into live agy PTY!
+            llm_reply, llm_route = self._answer_prompt_with_llm(prompt, allow_agy=False)
             log_event(
                 "telegram_document_analyzed",
                 filename=safe_name,

@@ -263,6 +263,14 @@ _USER_SHORT_REPLIES = {
     "continue",
     "done",
     "sure",
+    "confirm",
+    "confirmed",
+    "cancel",
+    "cancelled",
+    "approve",
+    "approved",
+    "abort",
+    "deny",
 }
 
 
@@ -710,6 +718,8 @@ class PerlaLivePTY:
         self._remote_reply_event = threading.Event()
         self._remote_reply_text: str = ""
         self._remote_reply_active: bool = False
+        self._started_epoch: float = time.time()
+        self._capture_restart_retry_backoff: float = 3.0
         self._transcript_path: Optional[Path] = None
         self._child_pid: Optional[int] = None
 
@@ -770,22 +780,6 @@ class PerlaLivePTY:
         )
         self.vision: VisionClient = VisionClient(config=config.brain)
         self.automations: PersonalAutomationManager = PersonalAutomationManager()
-        self.proactive: ProactiveScheduler = ProactiveScheduler(
-            enabled=config.proactive.enabled,
-            morning_briefing=config.proactive.morning_briefing,
-            morning_start_hour=config.proactive.morning_start_hour,
-            pre_meeting_minutes=config.proactive.pre_meeting_minutes,
-            break_interval_minutes=config.proactive.break_interval_minutes,
-            tick_seconds=config.proactive.tick_seconds,
-            default_city=config.weather.default_city,
-            notes_timers=self.notes_timers,
-            on_notify=self._on_proactive_notification,
-            gate_context_fn=self._get_proactive_gate_context,
-            on_tick=self._check_meeting_suggestion,
-            automations=self.automations,
-            on_telegram_push=self._push_proactive_telegram,
-            brain=self.brain,
-        )
         self.meetings: MeetingCopilot = MeetingCopilot(
             meetings_dir=config.meetings.dir,
             chunk_seconds=config.meetings.chunk_seconds,
@@ -824,6 +818,27 @@ class PerlaLivePTY:
             )
             if config.bridge.telegram.enabled
             else None
+        )
+        proactive_brain: Optional[Any] = (
+            self.brain
+            if self.brain is not None
+            else (self.telegram_bridge.brain if self.telegram_bridge is not None else None)
+        )
+        self.proactive: ProactiveScheduler = ProactiveScheduler(
+            enabled=config.proactive.enabled,
+            morning_briefing=config.proactive.morning_briefing,
+            morning_start_hour=config.proactive.morning_start_hour,
+            pre_meeting_minutes=config.proactive.pre_meeting_minutes,
+            break_interval_minutes=config.proactive.break_interval_minutes,
+            tick_seconds=config.proactive.tick_seconds,
+            default_city=config.weather.default_city,
+            notes_timers=self.notes_timers,
+            on_notify=self._on_proactive_notification,
+            gate_context_fn=self._get_proactive_gate_context,
+            on_tick=self._check_meeting_suggestion,
+            automations=self.automations,
+            on_telegram_push=self._push_proactive_telegram,
+            brain=proactive_brain,
         )
         self.dashboard: Optional[DashboardServer] = (
             DashboardServer(
@@ -2011,8 +2026,20 @@ class PerlaLivePTY:
             return
         with self._write_lock:
             try:
-                # Send text first, brief pause so TUI input box absorbs it, then Enter (\r)
-                os.write(fd, clean.encode("utf-8"))
+                # Write UTF-8 bytes in bounded chunks (<= 512 bytes) over memoryview so
+                # large prompts never suffer short-write truncation on macOS PTYs.
+                payload = clean.encode("utf-8")
+                view = memoryview(payload)
+                offset = 0
+                total = len(view)
+                while offset < total:
+                    chunk = view[offset : min(offset + 512, total)]
+                    written = os.write(fd, chunk)
+                    if written <= 0:
+                        raise OSError("PTY short write returned 0 bytes")
+                    offset += written
+                    if offset < total:
+                        time.sleep(0.005)
                 time.sleep(0.05)
                 os.write(fd, b"\r")
             except OSError as e:
@@ -2275,29 +2302,46 @@ class PerlaLivePTY:
                 item = self._speak_queue.get(timeout=0.2)
             except queue.Empty:
                 if in_streaming_turn and not self._stream_turn_active.is_set():
-                    in_streaming_turn = False
-                    self._finish_speaking_state(interrupted=self._barge_in_event.is_set())
-                continue
-
-            if isinstance(item, tuple) and len(item) == 2:
-                kind, payload = item
-                if kind == "__clause__":
-                    in_streaming_turn = True
-                    ok = self._speak_streaming_clause(str(payload))
-                    if not ok:
-                        in_streaming_turn = False
-                        self._finish_speaking_state(interrupted=True)
-                elif kind == "__turn_end__":
-                    if in_streaming_turn or self._is_speaking.is_set():
+                    try:
                         in_streaming_turn = False
                         self._finish_speaking_state(interrupted=self._barge_in_event.is_set())
+                    except Exception as exc:
+                        logger.exception("Speaker worker recovered from idle-finish error: %s", exc)
+                        log_event("speaker_worker_error", level="ERROR", error=str(exc))
+                        in_streaming_turn = False
+                        self._current_tts_rms = 0.0
+                        self._disarm_barge_in()
+                        self._is_speaking.clear()
                 continue
 
-            if item:
-                if in_streaming_turn:
-                    in_streaming_turn = False
-                rec_lat = bool(getattr(item, "record_latency", False))
-                self._speak_text(str(item), record_latency=rec_lat)
+            try:
+                if isinstance(item, tuple) and len(item) == 2:
+                    kind, payload = item
+                    if kind == "__clause__":
+                        in_streaming_turn = True
+                        ok = self._speak_streaming_clause(str(payload))
+                        if not ok:
+                            in_streaming_turn = False
+                            self._finish_speaking_state(interrupted=True)
+                    elif kind == "__turn_end__":
+                        if in_streaming_turn or self._is_speaking.is_set():
+                            in_streaming_turn = False
+                            self._finish_speaking_state(interrupted=self._barge_in_event.is_set())
+                    continue
+
+                if item:
+                    if in_streaming_turn:
+                        in_streaming_turn = False
+                    rec_lat = bool(getattr(item, "record_latency", False))
+                    self._speak_text(str(item), record_latency=rec_lat)
+            except Exception as exc:
+                logger.exception("Speaker worker recovered from error: %s", exc)
+                log_event("speaker_worker_error", level="ERROR", error=str(exc))
+                in_streaming_turn = False
+                self._current_tts_rms = 0.0
+                self._disarm_barge_in()
+                self._is_speaking.clear()
+                continue
 
     def _transcript_watcher(self) -> None:
         """Tail `agy` transcript.jsonl or `claude` session JSONL from EOF and queue new replies for TTS."""
@@ -2313,7 +2357,8 @@ class PerlaLivePTY:
                 time.sleep(0.25)
             return
 
-        self._started_epoch = time.time() - 2.0
+        if getattr(self, "_started_epoch", 0.0) <= 0.0:
+            self._started_epoch = time.time() - 2.0
         transcript = self._resolve_agy_transcript_path()
         # Wait lazily for brand-new unpinned `agy` sessions to create their first transcript.jsonl
         while transcript is None and not self._stop_event.is_set():
@@ -2323,6 +2368,9 @@ class PerlaLivePTY:
             return
         # Start from end of existing transcript so we don't speak old history
         pos = transcript.stat().st_size if transcript.exists() else 0
+        # Track whether the latest USER_INPUT belongs to a remote [Telegram] turn (True),
+        # a local voice/terminal turn (False), or hasn't been seen yet (None).
+        current_turn_is_remote: Optional[bool] = None
 
         while not self._stop_event.is_set():
             if transcript.exists():
@@ -2348,19 +2396,27 @@ class PerlaLivePTY:
                                     entry = json.loads(line)
                                 except json.JSONDecodeError:
                                     continue
-                                if entry.get("type") == "PLANNER_RESPONSE":
+                                entry_type = entry.get("type")
+                                if entry_type == "USER_INPUT":
+                                    u_content = str(entry.get("content") or "")
+                                    current_turn_is_remote = "[Telegram]" in u_content
+                                    continue
+                                if entry_type == "PLANNER_RESPONSE":
                                     content = (entry.get("content") or "").strip()
                                     if not content:
                                         continue
                                     captured_remote = False
                                     with self._remote_reply_lock:
-                                        if self._remote_reply_active:
+                                        if self._remote_reply_active and current_turn_is_remote is not False:
                                             self._remote_reply_text = content
                                             self._remote_reply_active = False
                                             self._remote_reply_event.set()
                                             captured_remote = True
                                     if captured_remote:
                                         # Route back to Telegram waiter without blaring laptop speakers
+                                        continue
+                                    if current_turn_is_remote is True:
+                                        # Never leak late/multi-step remote Telegram replies to laptop speakers
                                         continue
                                     if not self._muted_event.is_set():
                                         self._enqueue_speech(content, record_latency=True)
@@ -3202,12 +3258,14 @@ class PerlaLivePTY:
         idle_silence_chunks = 0
         was_muted = False
         last_capture_restart_ts = -1e9
+        next_restart_retry_ts = 0.0
 
         while not self._stop_event.is_set():
             try:
                 if self._muted_event.is_set():
                     if not was_muted:
                         was_muted = True
+                        next_restart_retry_ts = 0.0
                         wake_pre_roll.clear()
                         idle_silence_chunks = 0
                         self._reset_wake_detectors()
@@ -3219,13 +3277,21 @@ class PerlaLivePTY:
                     continue
 
                 restarted_this_iter = False
-                if was_muted or self._capture_needs_restart.is_set():
+                if was_muted or (
+                    self._capture_needs_restart.is_set()
+                    and time.monotonic() >= next_restart_retry_ts
+                ):
                     was_muted = False
                     self._capture_needs_restart.clear()
                     wake_pre_roll.clear()
                     idle_silence_chunks = 0
                     if self._restart_capture_safely(reason="unmute"):
                         last_capture_restart_ts = time.monotonic()
+                        next_restart_retry_ts = 0.0
+                    else:
+                        self._capture_needs_restart.set()
+                        backoff = max(0.05, float(getattr(self, "_capture_restart_retry_backoff", 3.0)))
+                        next_restart_retry_ts = time.monotonic() + backoff
                     restarted_this_iter = True
 
                 cfg = self.config
@@ -3250,15 +3316,16 @@ class PerlaLivePTY:
                     self._barge_in_event.clear()
                     if not restarted_this_iter and (
                         self._capture_needs_restart.is_set()
-                        or (
-                            hasattr(self.capture, "is_running")
-                            and getattr(self.capture, "_started", True)
-                            and not self.capture.is_running
-                        )
+                        or (hasattr(self.capture, "is_running") and not self.capture.is_running)
                     ):
                         self._capture_needs_restart.clear()
                         if self._restart_capture_safely(reason="ptt"):
                             last_capture_restart_ts = time.monotonic()
+                            next_restart_retry_ts = 0.0
+                        else:
+                            self._capture_needs_restart.set()
+                            backoff = max(0.05, float(getattr(self, "_capture_restart_retry_backoff", 3.0)))
+                            next_restart_retry_ts = time.monotonic() + backoff
                     if not is_using_builtin_speakers():
                         self.cues.play_wake(blocking=False)
                     self.capture.drain()
@@ -3349,7 +3416,11 @@ class PerlaLivePTY:
                         self._follow_up_event.clear()
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}"')
                         continue
-                    if is_self_echo(
+                    pending_hitl = bool(
+                        getattr(self.browser_gate, "has_pending", False)
+                        or getattr(self.commands, "has_pending_confirmation", False)
+                    )
+                    if not pending_hitl and is_self_echo(
                         text,
                         self._last_spoken_text,
                         time.monotonic() - self._last_spoken_at,
@@ -3378,7 +3449,10 @@ class PerlaLivePTY:
                         last_capture_restart_ts = time.monotonic()
                         wake_pre_roll.clear()
                         idle_silence_chunks = 0
-                        self._restart_capture_safely(reason="stalled")
+                        if not self._restart_capture_safely(reason="stalled"):
+                            self._capture_needs_restart.set()
+                            backoff = max(0.05, float(getattr(self, "_capture_restart_retry_backoff", 3.0)))
+                            next_restart_retry_ts = time.monotonic() + backoff
                     time.sleep(0.01)
                     continue
 
@@ -3687,6 +3761,11 @@ class PerlaLivePTY:
                 self.proactive.start()
             if self.rag_watcher is not None:
                 self.rag_watcher.start()
+
+            # Start transcript watcher BEFORE telegram_bridge so incoming remote Telegram
+            # queries can never race ahead of agy transcript discovery/tailing.
+            threading.Thread(target=self._transcript_watcher, name="perla-watch", daemon=True).start()
+
             if self.telegram_bridge is not None:
                 self.telegram_bridge.start()
             if self.dashboard is not None:
@@ -3699,7 +3778,6 @@ class PerlaLivePTY:
 
             threads = [
                 threading.Thread(target=self._speaker_worker, name="perla-tts", daemon=True),
-                threading.Thread(target=self._transcript_watcher, name="perla-watch", daemon=True),
                 threading.Thread(target=self._voice_worker, name="perla-voice", daemon=True),
                 threading.Thread(target=self._config_watcher, name="perla-config", daemon=True),
             ]
@@ -3847,6 +3925,7 @@ class PerlaLivePTY:
             return 1
 
         rows, cols = _get_tty_winsize()
+        self._started_epoch = time.time()
         try:
             proc = winpty.PtyProcess.spawn(cmd, dimensions=(rows, cols))
         except TypeError:
@@ -3953,6 +4032,7 @@ class PerlaLivePTY:
 
         # Fork BEFORE initializing CoreAudio, Metal/MLX, ONNX, or threads!
         # This prevents macOS AUHAL err='-50' and multiprocessing leaked-semaphore warnings.
+        self._started_epoch = time.time()
         pid, master_fd = pty.fork()
         if pid == 0:
             os.execvp(cmd[0], cmd)

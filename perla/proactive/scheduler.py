@@ -153,7 +153,12 @@ class ProactiveScheduler:
         self._on_tick = on_tick
         self.automations = automations
         self._on_telegram_push = on_telegram_push
-        self._brain = brain
+        if brain is not None:
+            from perla.bridge.telegram import _isolate_remote_brain
+
+            self._brain = _isolate_remote_brain(brain)
+        else:
+            self._brain = None
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()

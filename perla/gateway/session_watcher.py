@@ -58,6 +58,11 @@ _SYSTEM_MSG_TAG_RE = re.compile(
 )
 _VOICE_MODE_PREFIX_RE = re.compile(r"^\[Voice Mode:[^\]]*\]\s*", re.IGNORECASE)
 _TELEGRAM_TAG_RE = re.compile(r"^\[Telegram\]\s*", re.IGNORECASE)
+_SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _is_valid_session_id(session_id: str) -> bool:
+    return bool(_SAFE_SESSION_ID_RE.match((session_id or "").strip()))
 
 # Natural English & Hinglish command patterns
 _LIST_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -457,7 +462,7 @@ class MultiSessionManager:
                 continue
             if entry.get("sessionId") and session_id == path.stem:
                 sid = str(entry.get("sessionId") or "").strip()
-                if sid:
+                if sid and _is_valid_session_id(sid):
                     session_id = sid
             if not cwd_hint and entry.get("cwd"):
                 cwd_hint = str(entry.get("cwd") or "").strip()
@@ -883,6 +888,8 @@ class MultiSessionManager:
                     return (False, redact_secrets(f"Live agy dispatch failed: {exc}"))
 
             # 2. Other `agy` session -> headless `agy --conversation <id> --print`
+            if not _is_valid_session_id(target.session_id):
+                return (False, "Blocked invalid agy session_id.")
             agy_bin = _resolve_cli_binary(self._agy_binary)
             if not agy_bin:
                 return (False, "agy CLI not found.")
@@ -896,6 +903,7 @@ class MultiSessionManager:
                 "--disable-slash-commands",
                 "--print-timeout",
                 f"{int(eff_timeout)}s",
+                "--",
                 clean_prompt,
             ]
             try:
@@ -925,6 +933,8 @@ class MultiSessionManager:
             return (True, redact_secrets(stdout))
 
         # 3. `claude` session -> verified `claude --resume <id> --print --output-format text --disable-slash-commands`
+        if not _is_valid_session_id(target.session_id):
+            return (False, "Blocked invalid claude session_id.")
         claude_bin = _resolve_cli_binary(self._claude_binary)
         if not claude_bin:
             return (False, "claude CLI not found.")

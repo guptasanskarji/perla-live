@@ -329,12 +329,22 @@ class AppleFoundationModelsClient:
         prior_text_tokens = sum(estimate_tokens(m["content"]) for m in prior_turns)
         user_tokens = estimate_tokens(latest_user)
 
+        instructions_changed = bool(
+            self._session_primed and instructions and instructions != self._last_instructions
+        )
+        if instructions_changed:
+            self._session_tokens = 0
+
         projected_session_tokens = (
             (self._session_tokens if self._session_primed else (instr_tokens + prior_text_tokens))
             + user_tokens
             + 256  # Reserve output headroom
         )
-        should_rotate = force_rotate or (projected_session_tokens > self.soft_token_cap)
+        should_rotate = (
+            force_rotate
+            or instructions_changed
+            or (projected_session_tokens > self.soft_token_cap)
+        )
 
         summary_used = ""
         reset_flag = False

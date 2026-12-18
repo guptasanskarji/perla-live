@@ -356,6 +356,26 @@ def _strip_boilerplate_for_payload(text: str) -> str:
     return cleaned
 
 
+_AUTOMATION_DELIVERY_VERB_RE = re.compile(
+    r"\b(?:remind|yaad\s+dila(?:na|do|dena)?|bhej(?:o|\s+do|\s+dena)?|"
+    r"send|schedule|automate|briefing|bata\s+dena)\b",
+    re.IGNORECASE,
+)
+_INTERROGATIVE_START_RE = re.compile(
+    r"^(?:what|why|how|who|where|when|explain|define|is|are|do|does|can|could|should)\b",
+    re.IGNORECASE,
+)
+
+
+def _isolate_automation_brain(brain: Optional[Any]) -> Optional[Any]:
+    """Restrict scheduled automation brain strictly to REMOTE_SAFE_BRAIN_TOOLS."""
+    if brain is None:
+        return None
+    from perla.bridge.telegram import _isolate_remote_brain
+
+    return _isolate_remote_brain(brain)
+
+
 def _parse_create_automation(text: str, *, source: str = "voice") -> Optional[dict[str, Any]]:
     """Parse a recurring English/Hinglish automation creation request into structured fields."""
     clean = (text or "").strip().strip(" .,!?")
@@ -378,7 +398,13 @@ def _parse_create_automation(text: str, *, source: str = "voice") -> Optional[di
     if schedule_kind is None:
         return None
 
-    hour, minute, _time_match = _extract_time(clean)
+    hour, minute, time_match = _extract_time(clean)
+    time_found = time_match is not None
+    has_delivery_verb = bool(_AUTOMATION_DELIVERY_VERB_RE.search(clean))
+    if not time_found and not has_delivery_verb:
+        return None
+    if _INTERROGATIVE_START_RE.match(clean) and not (time_found and has_delivery_verb):
+        return None
 
     # Detect delivery channel
     if _CHANNEL_BOTH_RE.search(clean):
@@ -825,7 +851,8 @@ class PersonalAutomationManager:
                 body = reason
             elif brain is not None and hasattr(brain, "respond"):
                 try:
-                    res = brain.respond(rule.query, auto_persona=False)
+                    safe_brain = _isolate_automation_brain(brain)
+                    res = safe_brain.respond(rule.query, auto_persona=False)
                     body = (getattr(res, "text", "") or "").strip() or f"Automation prompt: {rule.query}"
                 except Exception as exc:
                     body = f"Automation query failed: {redact_secrets(str(exc))}"

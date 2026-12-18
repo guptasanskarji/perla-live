@@ -510,6 +510,7 @@ class TestPromptRoutingAndRemoteSafety:
                 "--disable-slash-commands",
                 "--print-timeout",
                 "45s",
+                "--",
                 "summarize diff",
             ]
 

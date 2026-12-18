@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import collections
+import inspect
 import logging
 import os
 import subprocess
@@ -43,12 +45,59 @@ def _write_wav(path: str, samples: np.ndarray, sample_rate: int) -> None:
         wf.writeframes(pcm.tobytes())
 
 
+def _supports_callback_output_stream(output_stream_cls: Any, sd_mod: Any) -> bool:
+    """Return True when `output_stream_cls` supports callback-driven playback (real sounddevice)."""
+    if getattr(sd_mod, "CallbackStop", None) is None:
+        return False
+    try:
+        sig = inspect.signature(output_stream_cls)
+    except (TypeError, ValueError):
+        return False
+    for name, param in sig.parameters.items():
+        if name == "callback" or param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
+def _supports_blocksize_kwarg(output_stream_cls: Any) -> bool:
+    try:
+        sig = inspect.signature(output_stream_cls)
+    except (TypeError, ValueError):
+        return False
+    for name, param in sig.parameters.items():
+        if name == "blocksize" or param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
+class _CallbackStreamState:
+    """Thread-safe bounded PCM buffer shared between producer thread and PortAudio callback."""
+
+    def __init__(self, max_samples: int) -> None:
+        self.cond = threading.Condition()
+        self.buf: collections.deque[np.ndarray] = collections.deque()
+        self.buf_samples: int = 0
+        self.max_samples: int = max(1024, int(max_samples))
+        self.eof: bool = False
+        self.aborted: bool = False
+        self.done_event = threading.Event()
+
+    def abort_and_clear(self) -> None:
+        with self.cond:
+            self.aborted = True
+            self.buf.clear()
+            self.buf_samples = 0
+            self.cond.notify_all()
+
+
 class AudioPlayback:
     """
-    Non-blocking and zero-disk streaming audio playback with instant (<5ms) barge-in stop.
+    Non-blocking and zero-disk streaming audio playback with instant (<15ms) barge-in stop.
 
-    - `play_pcm_stream()` / `play_pcm()` stream float32 PCM directly via `sounddevice.OutputStream`
-      (zero temp WAV files on disk) with automatic fallback to `play_async()` (`afplay`) if needed.
+    - `play_pcm_stream()` / `play_pcm()` stream float32 PCM directly via a callback-driven
+      `sounddevice.OutputStream` (zero temp WAV files on disk, zero cross-thread `abort()`
+      deadlocks on macOS CoreAudio/PortAudio) with automatic fallback to blocking `.write()`
+      for legacy mock streams and `play_async()` (`afplay`) if needed.
     - `play_async()` / `play()` / `play_file()` preserve native `afplay` on macOS and `sounddevice` on Windows/Linux.
     """
 
@@ -60,6 +109,7 @@ class AudioPlayback:
         self._sd_playing: bool = False
         self._sd_end_time: float = 0.0
         self._out_stream: Any = None
+        self._active_cb_state: Optional[_CallbackStreamState] = None
         self._stream_playing: bool = False
         self._stream_stop_event = threading.Event()
 
@@ -153,18 +203,52 @@ class AudioPlayback:
                 on_audio_start=on_audio_start,
             )
 
+        use_callback = _supports_callback_output_stream(output_stream_cls, sd)
+        callback_stop_cls = getattr(sd, "CallbackStop", None) if use_callback else None
+        supports_blocksize = _supports_blocksize_kwarg(output_stream_cls) if use_callback else False
+
         active_sr = sr
         sub_block = max(256, int(active_sr * 0.04))
         stream = None
+        cb_state: Optional[_CallbackStreamState] = None
         closed_streams: list[Any] = []
         fallback_chunks: list[tuple[np.ndarray, int]] = []
         used_stream = False
         audio_started = False
 
-        def _close_stream_once(target_stream: Any, *, aborted: bool) -> None:
-            """Idempotent sole-owner stream shutdown/close, serialized against stop()'s abort()."""
+        def _drain_callback_stream(target_stream: Any, state: Optional[_CallbackStreamState], *, sr_val: int) -> bool:
+            """Wait for PortAudio callback to drain remaining buffered PCM (or abort immediately)."""
+            if target_stream is None or state is None:
+                return not _aborted()
+            with state.cond:
+                state.eof = True
+                rem_samples = state.buf_samples
+                state.cond.notify_all()
+            drain_budget = max(2.0, (rem_samples / max(1, sr_val)) + 1.5)
+            deadline = time.monotonic() + drain_budget
+            while not state.done_event.wait(timeout=0.015):
+                if _aborted():
+                    state.abort_and_clear()
+                    state.done_event.wait(timeout=0.06)
+                    return False
+                if not getattr(target_stream, "active", True):
+                    break
+                if time.monotonic() >= deadline:
+                    break
+            return not _aborted()
+
+        def _close_stream_once(
+            target_stream: Any,
+            *,
+            aborted: bool,
+            state: Optional[_CallbackStreamState] = None,
+        ) -> None:
+            """Idempotent sole-owner stream shutdown/close."""
             if target_stream is None:
                 return
+            if state is not None and aborted:
+                state.abort_and_clear()
+                state.done_event.wait(timeout=0.06)
             with self._stream_op_lock:
                 if any(s is target_stream for s in closed_streams):
                     return
@@ -173,6 +257,8 @@ class AudioPlayback:
                     if self._out_stream is target_stream:
                         self._out_stream = None
                         self._stream_playing = False
+                    if state is not None and self._active_cb_state is state:
+                        self._active_cb_state = None
                 try:
                     if aborted:
                         target_stream.abort()
@@ -185,14 +271,77 @@ class AudioPlayback:
                 except Exception:
                     pass
 
-        def _open_stream(target_sr: int) -> Any:
+        def _open_stream(target_sr: int) -> tuple[Any, Optional[_CallbackStreamState]]:
+            if use_callback and callback_stop_cls is not None:
+                state = _CallbackStreamState(max_samples=max(2048, int(target_sr * 0.5)))
+
+                def _audio_callback(outdata: np.ndarray, frames: int, _time_info: Any, _status: Any) -> None:
+                    if _aborted() or state.aborted:
+                        outdata.fill(0.0)
+                        state.done_event.set()
+                        raise callback_stop_cls()
+
+                    filled = 0
+                    finished = False
+                    with state.cond:
+                        if state.aborted or _aborted():
+                            state.buf.clear()
+                            state.buf_samples = 0
+                            outdata.fill(0.0)
+                            state.done_event.set()
+                            raise callback_stop_cls()
+
+                        while filled < frames and state.buf:
+                            head = state.buf[0]
+                            need = frames - filled
+                            avail = head.size
+                            if avail <= need:
+                                outdata[filled : filled + avail, 0] = head
+                                state.buf.popleft()
+                                filled += avail
+                                state.buf_samples -= avail
+                            else:
+                                outdata[filled : filled + need, 0] = head[:need]
+                                state.buf[0] = head[need:]
+                                filled += need
+                                state.buf_samples -= need
+
+                        if filled > 0:
+                            state.cond.notify_all()
+                        if filled < frames:
+                            outdata[filled:, 0] = 0.0
+                            if state.eof and state.buf_samples == 0:
+                                finished = True
+
+                    if finished:
+                        state.done_event.set()
+                        raise callback_stop_cls()
+
+                kwargs: dict[str, Any] = {
+                    "samplerate": target_sr,
+                    "channels": 1,
+                    "dtype": "float32",
+                    "callback": _audio_callback,
+                }
+                if supports_blocksize:
+                    kwargs["blocksize"] = 256
+                new_stream = output_stream_cls(**kwargs)
+                with self._stream_op_lock:
+                    with self._lock:
+                        self._out_stream = new_stream
+                        self._active_cb_state = state
+                        self._stream_playing = True
+                new_stream.start()
+                return new_stream, state
+
             new_stream = output_stream_cls(samplerate=target_sr, channels=1, dtype="float32")
             new_stream.start()
             with self._stream_op_lock:
                 with self._lock:
                     self._out_stream = new_stream
+                    self._active_cb_state = None
                     self._stream_playing = True
-            return new_stream
+            return new_stream, None
 
         try:
             for item in chunk_iter:
@@ -214,12 +363,16 @@ class AudioPlayback:
 
                 if stream is None or chunk_sr != active_sr:
                     if stream is not None:
-                        _close_stream_once(stream, aborted=False)
+                        if cb_state is not None:
+                            if not _drain_callback_stream(stream, cb_state, sr_val=active_sr):
+                                return False
+                        _close_stream_once(stream, aborted=False, state=cb_state)
                         stream = None
+                        cb_state = None
                     active_sr = chunk_sr
                     sub_block = max(256, int(active_sr * 0.04))
                     try:
-                        stream = _open_stream(active_sr)
+                        stream, cb_state = _open_stream(active_sr)
                         used_stream = True
                     except Exception:
                         if not used_stream:
@@ -241,7 +394,26 @@ class AudioPlayback:
                     if on_level is not None and seg.size > 0:
                         rms = float(np.sqrt(np.mean(seg**2)))
                         on_level(rms)
-                    stream.write(seg.reshape(-1, 1))
+                    if cb_state is not None:
+                        with cb_state.cond:
+                            while (
+                                cb_state.buf_samples >= cb_state.max_samples
+                                and not cb_state.aborted
+                                and not _aborted()
+                                and getattr(stream, "active", True)
+                            ):
+                                cb_state.cond.wait(timeout=0.015)
+                            if cb_state.aborted or _aborted():
+                                return False
+                            cb_state.buf.append(np.ascontiguousarray(seg, dtype=np.float32))
+                            cb_state.buf_samples += seg.size
+                            cb_state.cond.notify_all()
+                    else:
+                        stream.write(seg.reshape(-1, 1))
+
+            if stream is not None and cb_state is not None:
+                if not _drain_callback_stream(stream, cb_state, sr_val=active_sr):
+                    return False
 
             return not _aborted()
         except Exception as exc:
@@ -279,9 +451,11 @@ class AudioPlayback:
                     on_level(0.0)
                 except Exception:
                     pass
-            _close_stream_once(stream, aborted=_aborted())
+            _close_stream_once(stream, aborted=_aborted(), state=cb_state)
             with self._lock:
                 self._stream_playing = False
+                if cb_state is not None and self._active_cb_state is cb_state:
+                    self._active_cb_state = None
 
     def _fallback_play_chunks(
         self,
@@ -459,19 +633,28 @@ class AudioPlayback:
             logger.debug("Failed to play file %s via sounddevice: %s", target, exc)
 
     def stop(self) -> None:
-        """Immediately halt active playback (~2 ms) and clean up any temporary WAV file."""
+        """Immediately halt active playback (~2-10 ms) without cross-thread CoreAudio abort() deadlocks."""
         self._stream_stop_event.set()
-        # Only abort() here under _stream_op_lock; play_pcm_stream's finally owns close()
-        # so PortAudio never suffers concurrent close() during stream.write() or double-close UB.
-        with self._stream_op_lock:
-            with self._lock:
-                out_stream = self._out_stream
+        with self._lock:
+            cb_state = self._active_cb_state
+            if cb_state is not None:
                 self._stream_playing = False
-            if out_stream is not None:
-                try:
-                    out_stream.abort()
-                except Exception:
-                    pass
+        if cb_state is not None:
+            # Callback-driven OutputStream: signal + clear buffer ONLY; NEVER call out_stream.abort()
+            # from a foreign thread while PortAudio/CoreAudio is active. The callback immediately
+            # emits silence and raises CallbackStop so play_pcm_stream's single owner thread closes it.
+            cb_state.abort_and_clear()
+        else:
+            # Legacy blocking `.write()` mode (mock streams without `callback` support)
+            with self._stream_op_lock:
+                with self._lock:
+                    out_stream = self._out_stream
+                    self._stream_playing = False
+                if out_stream is not None:
+                    try:
+                        out_stream.abort()
+                    except Exception:
+                        pass
 
         if sys.platform == "darwin":
             with self._lock:

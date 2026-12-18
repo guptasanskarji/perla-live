@@ -297,7 +297,7 @@ class TestTelegramPhotoAndDocumentQA:
             automations=PersonalAutomationManager(path=tmp_path / "auto.json"),
         )
         try:
-            # 1. CSV document -> agy responder
+            # 1. CSV document -> routed strictly to isolated StandaloneBrain (NEVER raw into agy PTY!)
             r_csv = bridge.handle_update(
                 {
                     "update_id": 20,
@@ -312,13 +312,14 @@ class TestTelegramPhotoAndDocumentQA:
                     },
                 }
             )
-            assert r_csv == "AGY summary: total amount is 150."
-            assert len(agy_prompts) == 1
-            assert "expenses.csv" in agy_prompts[0]
-            assert "150" in agy_prompts[0]  # numeric column sum computed by read_local_document!
+            assert r_csv is not None and r_csv.startswith("FallbackBrain:")
+            assert len(agy_prompts) == 0
+            assert len(brain.calls) == 1
+            assert "expenses.csv" in brain.calls[0]
+            assert "150" in brain.calls[0]  # numeric column sum computed by read_local_document!
             assert not api.download_calls[-1][1].exists()
 
-            # 2. PPTX document -> agy fails -> automatic fallback to StandaloneBrain
+            # 2. PPTX document -> also routed strictly to isolated StandaloneBrain
             agy_ok["enabled"] = False
             r_pptx = bridge.handle_update(
                 {
@@ -334,8 +335,9 @@ class TestTelegramPhotoAndDocumentQA:
                 }
             )
             assert r_pptx is not None and r_pptx.startswith("FallbackBrain:")
-            assert len(brain.calls) == 1
-            assert "Q4 Launch Plan" in brain.calls[0]
+            assert len(agy_prompts) == 0
+            assert len(brain.calls) == 2
+            assert "Q4 Launch Plan" in brain.calls[1]
             assert not api.download_calls[-1][1].exists()
 
             # 3. Image sent as document (.png) -> routed straight to VisionClient
