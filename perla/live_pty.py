@@ -68,6 +68,7 @@ from perla.bridge import TelegramBridge, build_bridge_from_config, is_agy_failur
 from perla.config import PerlaConfig, load_config
 from perla.gateway.claude_watcher import ClaudeTranscriptWatcher
 from perla.gateway.multi_cli import MultiCLIGateway
+from perla.gateway.session_watcher import MultiSessionManager
 from perla.meetings import MeetingCopilot
 from perla.memory import PersonalMemoryManager
 from perla.proactive import SPEAK as PROACTIVE_SPEAK
@@ -103,7 +104,13 @@ from perla.utils.context import (
     get_frontmost_app,
 )
 from perla.utils.latency import LatencyProfiler
-from perla.utils.logging_manager import LogMaintainer, init_logging, log_event, shutdown_logging
+from perla.utils.logging_manager import (
+    LogMaintainer,
+    init_logging,
+    log_event,
+    redact_secrets,
+    shutdown_logging,
+)
 from perla.utils.modes import VoiceModeManager, parse_mode_command
 from perla.utils.notes_timers import NotesAndTimersManager
 from perla.utils.screen import build_screen_prompt, capture_screen, is_screen_request
@@ -788,6 +795,15 @@ class PerlaLivePTY:
             mac_audio_binary=base_dir / "ui" / "perla-meeting-audio",
             enabled=config.meetings.enabled,
         )
+        self.session_watcher: MultiSessionManager = MultiSessionManager(
+            on_update=self._on_watched_session_update,
+            live_agy_conversation_id=self.conversation_id,
+            live_agy_responder=(
+                self.dispatch_remote_agy_query
+                if (self.backend == "agy" and not self.is_standalone)
+                else None
+            ),
+        )
         self.telegram_bridge: Optional[TelegramBridge] = (
             build_bridge_from_config(
                 config,
@@ -796,6 +812,7 @@ class PerlaLivePTY:
                 brain=None,
                 vision=self.vision,
                 automations=self.automations,
+                session_watcher=self.session_watcher,
                 rag_index=self.rag_index,
                 transcriber=self._transcribe_meeting_chunk,
                 agy_responder=(
@@ -813,6 +830,7 @@ class PerlaLivePTY:
                 config_path=self.config_path,
                 config=config,
                 port=config.dashboard.port,
+                session_watcher=self.session_watcher,
             )
             if config.dashboard.enabled
             else None
@@ -1881,6 +1899,12 @@ class PerlaLivePTY:
         discovered = _discover_latest_agy_transcript(since_epoch=getattr(self, "_started_epoch", 0.0))
         if discovered is not None:
             self._transcript_path = discovered
+            sw = getattr(self, "session_watcher", None)
+            if sw is not None:
+                try:
+                    sw.set_live_agy_conversation_id(discovered.parent.parent.parent.name)
+                except Exception:
+                    pass
         return discovered
 
     def _is_agy_pty_active(self) -> bool:
@@ -2406,6 +2430,21 @@ class PerlaLivePTY:
             return False
         return bridge.send_proactive_message(text)
 
+    def _on_watched_session_update(self, session: Any, summary: str) -> None:
+        """Show a subtle laptop HUD pill and push concise redacted updates to Telegram."""
+        clean = redact_secrets((summary or "").strip())
+        if not clean:
+            return
+        title = f"Perla · Session #{session.index} ({session.kind})"
+        self._hud("action", title, clean[:220])
+        self._push_proactive_telegram(clean)
+        log_event(
+            "session_watcher_update_pushed",
+            kind=session.kind,
+            session_id=str(session.session_id)[:16],
+            chars=len(clean),
+        )
+
     def _on_browser_confirmation_prompt(self, prompt_text: str) -> None:
         """Show HUD pill & speak HITL confirmation prompt for high-stakes browser actions."""
         self._hud("action", "Perla · Confirm Browser Action", prompt_text)
@@ -2436,6 +2475,13 @@ class PerlaLivePTY:
             self._hud("action", auto_res.title or "Perla · Automations", auto_res.message)
             if auto_res.speak and auto_res.message and not self._muted_event.is_set():
                 self._enqueue_speech(auto_res.message, record_latency=False)
+            return True
+
+        sess_res = self.session_watcher.handle(text, source="voice")
+        if sess_res.matched:
+            self._hud("action", "Perla · Sessions", sess_res.message[:220])
+            if sess_res.speak and sess_res.message and not self._muted_event.is_set():
+                self._enqueue_speech(sess_res.message, record_latency=False)
             return True
 
         if is_calendar_query(text):
@@ -3675,6 +3721,7 @@ class PerlaLivePTY:
             rag_sync_t = self._rag_sync_thread
         if rag_sync_t is not None and rag_sync_t.is_alive():
             rag_sync_t.join(timeout=1.5)
+        self.session_watcher.stop(timeout=2.0)
         if self.telegram_bridge is not None:
             self.telegram_bridge.stop()
         if self.dashboard is not None:

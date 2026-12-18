@@ -344,6 +344,7 @@ Supports text queries, `.ogg` Opus voice notes (decoded via `ffmpeg` -> STT -> o
 - **Phone Photo Vision/OCR & Document Q&A**: Send any phone photo (≤10 MB, analyzed via `VisionClient` with optional `"yaad rakhna"` / `"todo add"` caption actions) or document (≤15 MB: PDF, PPTX, XLSX, CSV/TSV, Markdown, JSON, code, or `.png`/`.jpg`/`.webp` images — extracted locally via `read_local_document()` and answered via `agy` -> free `StandaloneBrain` fallback; temp files are always deleted immediately).
 - **Fail-Closed Laptop-to-Phone File Delivery (`sendDocument`)**: Ask naturally in English or Hinglish (`"send file resume.pdf"`, `"mera resume pdf bhej do"`, `"document bhej do invoice"`) to fetch matching files from `bridge.telegram.send_file_allowed_dirs` (`~/Documents`, `~/Desktop`, `~/Downloads`) and configured `rag.folders`. Enforces strict symlink containment, a 45 MB cap, and hard-blocks `~/.perla`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `.env`, `secrets.env`, `.pem`/`.key`/`.p12`, `.db`/`.sqlite`, and `.npy`.
 - **Personal Natural-Language Recurring Automations (`~/.perla/automations.json`)**: Create, list, pause, resume, or delete daily/weekly schedules from Telegram or desktop voice (e.g., `"har roz subah 9 baje weather aur todos telegram par bhej dena"`, `"every friday at 6 pm send my pending todos on telegram"`, `"har monday subah 10 baje weekly review yaad dilana"`, `"mere automations batao"`). Managed live in the Dashboard **Personal Automations** card and protected by `Remote SafetyGate`.
+- **Multi-Session Watcher & Prompt Router (`agy` & `claude`)**: List recent `agy` and `claude` sessions (`"sessions batao"` / `"list sessions"`), watch any session for live redacted reply pushes to Telegram + HUD (`"watch session 2"` / `"session 2 ko watch karo"`), summarize its latest status (`"session status"` / `"summarize session 2"`), unwatch (`"unwatch session"`), or route follow-up prompts directly (`"session 2 ko bolo run pytest"`, `"watched session ko bolo status check karo"`, `"ask session 1 ..."` — strictly enforced by `Remote SafetyGate` on Telegram and visible in the Dashboard **Sessions Watcher** card).
 
 ### 8. Voice Self-Diagnostics
 
@@ -465,6 +466,16 @@ Say `"diagnostics chalao"`, `"audio check karo"`, or `"run diagnostics"` anytime
 | `"Second brain index karo"` / `"Reindex my notes"` / `"Sync my notes"` | Run background incremental Second Brain re-index |
 | `"Dashboard kholo"` / `"Open dashboard"` / `"Open control center"` | Open the localhost-only Pearl Control Center (`http://127.0.0.1:7788`) |
 | `"Voiceprint status"` / `"Check voiceprint"` / `"Mera voiceprint"` | Report local Owner Voiceprint Lock enrollment, engine & threshold |
+
+### Multi-Session Watcher & Prompt Router (`agy` & `claude`, Voice + Telegram)
+
+| Say / Telegram Message (English or Hinglish) | Action |
+|---|---|
+| `"Sessions batao"` / `"List sessions"` / `"Active sessions"` | List recent `agy` & `claude` sessions numbered newest-first |
+| `"Watch session 2"` / `"Session 2 ko watch karo"` | Watch session #2 from EOF, summarize last status, and push new replies to Telegram & HUD |
+| `"Session status"` / `"Session 2 ka last status batao"` / `"Summarize session 2"` | Bounded tail summary of the watched or specified session (secrets redacted) |
+| `"Unwatch session"` / `"Stop watching session"` / `"Session watch band karo"` | Stop watching the active session cleanly |
+| `"Session 2 ko bolo ..."` / `"Watched session ko bolo ..."` / `"Ask session 2 ..."` | Route prompt to live `agy` PTY, headless `agy --conversation`, or `claude --resume` (`Remote SafetyGate` enforced on Telegram) |
 
 ---
 

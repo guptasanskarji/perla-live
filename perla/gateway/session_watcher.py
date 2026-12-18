@@ -1,0 +1,1119 @@
+"""Multi-Session Watcher & Prompt Router for `agy` and `claude` sessions.
+
+Capabilities:
+- Discovers recent `agy` (`~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`)
+  and `claude` (`~/.claude/projects/**/*.jsonl`, excluding internal `subagents/`) sessions without
+  reading multi-MB transcripts into memory.
+- Resolves sessions by 1-based list index, exact/prefix session ID, or case-insensitive title substring.
+- Summarizes any session via bounded tail read (~64 KB) with automatic `redact_secrets()`.
+- Watches a selected session in a single clean background daemon thread from EOF, reading only
+  complete `\\n`-terminated JSONL lines and firing `on_update(session_info, summary)` on new replies.
+- Routes prompts safely to the live `agy` PTY (when matching the active live conversation), headless
+  `agy --conversation <id> --print`, or non-interactive `claude --resume <id> --print`, always
+  enforcing `check_remote_safety(prompt)` when `remote=True` (Telegram).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from perla.gateway.claude_watcher import (
+    DEFAULT_CLAUDE_PROJECTS_DIR,
+    extract_claude_assistant_text,
+)
+from perla.utils.logging_manager import log_event, redact_secrets
+from perla.utils.subprocess_utils import win_no_window_kwargs
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_AGY_BRAIN_DIR = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+HEAD_READ_BYTES = 32 * 1024
+TAIL_READ_BYTES = 64 * 1024
+ACTIVE_RECENTLY_SECONDS = 600.0
+_MAX_SEEN_IDS = 500
+
+_USER_REQUEST_BLOCK_RE = re.compile(
+    r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>",
+    re.DOTALL | re.IGNORECASE,
+)
+_ADDITIONAL_META_RE = re.compile(
+    r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>",
+    re.DOTALL | re.IGNORECASE,
+)
+_SYSTEM_MSG_TAG_RE = re.compile(
+    r"<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>",
+    re.DOTALL | re.IGNORECASE,
+)
+_VOICE_MODE_PREFIX_RE = re.compile(r"^\[Voice Mode:[^\]]*\]\s*", re.IGNORECASE)
+_TELEGRAM_TAG_RE = re.compile(r"^\[Telegram\]\s*", re.IGNORECASE)
+
+# Natural English & Hinglish command patterns
+_LIST_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:please\s+|perla\s+)?"
+        r"(?:sessions?\s+(?:batao|dikhao|list(?:\s+karo)?)|"
+        r"(?:list|show)\s+(?:all\s+|my\s+|active\s+|recent\s+)?sessions?|"
+        r"(?:active|recent|mere|my)\s+sessions?(?:\s+(?:batao|dikhao))?)$",
+        re.IGNORECASE,
+    ),
+)
+
+_UNWATCH_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:please\s+|perla\s+)?"
+        r"(?:unwatch(?:\s+the)?\s+session|"
+        r"stop\s+watching(?:\s+the)?\s+session|"
+        r"session\s+watch\s+(?:band|stop)\s+karo|"
+        r"watch\s+session\s+(?:band|stop)\s+karo|"
+        r"session\s+unwatch(?:\s+karo)?)$",
+        re.IGNORECASE,
+    ),
+)
+
+_SEND_WATCHED_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:please\s+|perla\s+)?watched\s+session\s+(?:ko\s+)?(?:bolo|bol|bhejo|send\s+karo)\s*[:,-]?\s*(?P<prompt>.+)$",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    re.compile(
+        r"^(?:please\s+|perla\s+)?ask\s+watched\s+session\s*[:,-]?\s*(?P<prompt>.+)$",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    re.compile(
+        r"^(?:please\s+|perla\s+)?send\s+to\s+(?:watched\s+)?session\s*[:,-]?\s*(?P<prompt>.+)$",
+        re.IGNORECASE | re.DOTALL,
+    ),
+)
+
+_SEND_TARGETED_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:please\s+|perla\s+)?session\s+(?P<ref>[^\s:]+(?:\s+[^\s:]+){0,3}?)\s+"
+        r"(?:ko|se)\s+(?:bolo|bol|bhejo|send\s+karo|poocho|pucho)\s*[:,-]?\s*(?P<prompt>.+)$",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    re.compile(
+        r"^(?:please\s+|perla\s+)?(?:prompt|ask)\s+session\s+(?P<ref>#?\S+?)\s*:\s*(?P<prompt>.+)$",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    re.compile(
+        r"^(?:please\s+|perla\s+)?(?:prompt|ask)\s+session\s+(?P<ref>#?\S+)\s+(?P<prompt>.+)$",
+        re.IGNORECASE | re.DOTALL,
+    ),
+)
+
+_WATCH_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:please\s+|perla\s+)?watch\s+session\s+(?P<ref>.+)$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:please\s+|perla\s+)?session\s+(?P<ref>.+?)\s+(?:ko\s+)?watch\s+karo$",
+        re.IGNORECASE,
+    ),
+)
+
+_STATUS_WATCHED_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:please\s+|perla\s+)?"
+        r"(?:(?:watched\s+)?session\s+(?:last\s+)?status|"
+        r"(?:watched\s+)?session\s+ka\s+(?:last\s+)?status(?:\s+batao)?|"
+        r"summarize\s+watched\s+session)$",
+        re.IGNORECASE,
+    ),
+)
+
+_STATUS_TARGETED_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:please\s+|perla\s+)?session\s+(?P<ref>.+?)\s+(?:ka\s+)?(?:last\s+)?status(?:\s+batao)?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:please\s+|perla\s+)?summarize\s+session\s+(?P<ref>.+)$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:please\s+|perla\s+)?session\s+(?P<ref>.+?)\s+(?:ko\s+)?summarize\s+karo$",
+        re.IGNORECASE,
+    ),
+)
+
+
+@dataclass
+class SessionInfo:
+    """Metadata describing a discovered `agy` or `claude` transcript session."""
+
+    index: int
+    kind: str  # "agy" | "claude"
+    session_id: str
+    title: str
+    transcript_path: Path
+    updated_epoch: float
+    active_recently: bool
+
+    def to_dict(self, *, watched: bool = False, now: Optional[float] = None) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "kind": self.kind,
+            "session_id": self.session_id,
+            "title": redact_secrets(self.title),
+            "updated_epoch": round(float(self.updated_epoch), 3),
+            "age": format_age(self.updated_epoch, now=now),
+            "active_recently": bool(self.active_recently),
+            "watched": bool(watched),
+        }
+
+
+@dataclass
+class SessionCommandResult:
+    """Result returned by `MultiSessionManager.handle()`."""
+
+    matched: bool
+    message: str = ""
+    speak: bool = True
+    action: str = ""
+
+
+def format_age(updated_epoch: float, *, now: Optional[float] = None) -> str:
+    """Format an epoch timestamp as a concise relative age string."""
+    ref_now = time.time() if now is None else float(now)
+    delta = max(0.0, ref_now - float(updated_epoch))
+    if delta < 45.0:
+        return "just now"
+    if delta < 3600.0:
+        return f"{max(1, int(delta // 60))}m ago"
+    if delta < 86400.0:
+        return f"{max(1, int(delta // 3600))}h ago"
+    return f"{max(1, int(delta // 86400))}d ago"
+
+
+def _collapse_and_clip(text: str, max_len: int) -> str:
+    clean = re.sub(r"\s+", " ", (text or "")).strip()
+    clean = redact_secrets(clean)
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max(1, max_len - 1)].rstrip() + "…"
+
+
+def _clean_user_prompt_text(raw: str, *, max_len: int = 120) -> str:
+    """Extract clean human prompt text from agy/claude user message wrappers."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    m_req = _USER_REQUEST_BLOCK_RE.search(text)
+    if m_req:
+        text = m_req.group(1).strip()
+    else:
+        text = _ADDITIONAL_META_RE.sub("", text).strip()
+        text = _SYSTEM_MSG_TAG_RE.sub("", text).strip()
+    text = _VOICE_MODE_PREFIX_RE.sub("", text).strip()
+    text = _TELEGRAM_TAG_RE.sub("", text).strip()
+    return _collapse_and_clip(text, max_len)
+
+
+def _extract_agy_user_text(entry: dict[str, Any]) -> str:
+    if not isinstance(entry, dict):
+        return ""
+    rec_type = str(entry.get("type") or "").upper()
+    role = str(entry.get("role") or "").lower()
+    if rec_type == "USER_INPUT" or role == "user":
+        content = entry.get("content")
+        if isinstance(content, str):
+            return _clean_user_prompt_text(content, max_len=200)
+    return ""
+
+
+def _extract_agy_assistant_text(entry: dict[str, Any]) -> tuple[str, str]:
+    """Extract `(dedupe_id, text)` from an `agy` transcript.jsonl line."""
+    if not isinstance(entry, dict):
+        return "", ""
+    rec_type = str(entry.get("type") or "").upper()
+    role = str(entry.get("role") or "").lower()
+    if rec_type != "PLANNER_RESPONSE" and role != "assistant":
+        return "", ""
+    raw = entry.get("content")
+    if not isinstance(raw, str):
+        return "", ""
+    clean = raw.strip()
+    if not clean:
+        return "", ""
+    digest = hashlib.sha1(clean.encode("utf-8")).hexdigest()[:16]
+    step_idx = entry.get("step_index")
+    if step_idx is not None:
+        return f"agy:{step_idx}:{digest}", clean
+    return f"agy:{digest}", clean
+
+
+def _extract_claude_user_text(entry: dict[str, Any]) -> str:
+    """Extract user prompt text from a Claude Code JSONL record (ignoring tool_result/sidechain)."""
+    if not isinstance(entry, dict):
+        return ""
+    if entry.get("isSidechain") is True or entry.get("isMeta") is True:
+        return ""
+    rec_type = str(entry.get("type") or "").lower()
+    message = entry.get("message")
+    msg_role = ""
+    content: Any = None
+    if isinstance(message, dict):
+        msg_role = str(message.get("role") or "").lower()
+        content = message.get("content")
+    else:
+        msg_role = str(entry.get("role") or "").lower()
+        content = entry.get("content")
+
+    if rec_type != "user" and msg_role != "user":
+        return ""
+    if rec_type in ("assistant", "system", "summary", "progress"):
+        return ""
+
+    parts: list[str] = []
+    if isinstance(content, str):
+        if content.strip():
+            parts.append(content.strip())
+    elif isinstance(content, list):
+        for block in content:
+            if isinstance(block, str) and block.strip():
+                parts.append(block.strip())
+            elif isinstance(block, dict):
+                btype = str(block.get("type") or "").lower()
+                if btype == "text":
+                    txt = str(block.get("text") or "").strip()
+                    if txt:
+                        parts.append(txt)
+    if not parts:
+        return ""
+    return _clean_user_prompt_text(" ".join(parts), max_len=200)
+
+
+def _read_head_lines(path: Path, max_bytes: int = HEAD_READ_BYTES) -> list[str]:
+    """Safely read at most `max_bytes` from the start of a JSONL file."""
+    try:
+        with open(path, "rb") as fh:
+            chunk = fh.read(max(1024, int(max_bytes)))
+    except OSError:
+        return []
+    if not chunk:
+        return []
+    return chunk.decode("utf-8", errors="replace").splitlines()
+
+
+def _read_tail_lines(path: Path, max_bytes: int = TAIL_READ_BYTES) -> list[str]:
+    """Safely seek to the last `max_bytes` of a file and return complete JSONL lines."""
+    try:
+        size = path.stat().st_size
+        if size <= 0:
+            return []
+        start = max(0, size - max(1024, int(max_bytes)))
+        with open(path, "rb") as fh:
+            fh.seek(start)
+            chunk = fh.read(max(1024, int(max_bytes)))
+    except OSError:
+        return []
+    if not chunk:
+        return []
+    if start > 0:
+        nl = chunk.find(b"\n")
+        if nl != -1:
+            chunk = chunk[nl + 1 :]
+        else:
+            # Single line larger than tail window — try decoding anyway
+            pass
+    return chunk.decode("utf-8", errors="replace").splitlines()
+
+
+def _humanize_project_folder(fp: Path, cwd_hint: str = "") -> str:
+    """Turn a Claude project path or encoded folder slug into a concise project label."""
+    if cwd_hint:
+        name = Path(cwd_hint).name.strip()
+        if name:
+            return name
+    raw = fp.parent.name.strip()
+    if not raw:
+        return ""
+    if raw.startswith("-"):
+        # Claude encodes `/Users/apple/Desktop/foo` as `-Users-apple-Desktop-foo`
+        trimmed = raw.lstrip("-")
+        parts = [p for p in trimmed.split("-") if p]
+        if len(parts) >= 2:
+            # Prefer last two segments if the last one is very short, else last segment
+            if len(parts[-1]) <= 3 and len(parts) >= 3:
+                return f"{parts[-2]}-{parts[-1]}"
+            return parts[-1]
+        return trimmed
+    return raw
+
+
+def _resolve_cli_binary(binary: str) -> Optional[str]:
+    found = shutil.which(binary)
+    if found:
+        return found
+    candidate = Path.home() / ".local" / "bin" / binary
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+class MultiSessionManager:
+    """Discover, summarize, watch, and route prompts across `agy` and `claude` sessions."""
+
+    def __init__(
+        self,
+        agy_brain_dir: Optional[str | Path] = None,
+        claude_projects_dir: Optional[str | Path] = None,
+        on_update: Optional[Callable[[SessionInfo, str], None]] = None,
+        live_agy_conversation_id: Optional[str] = None,
+        live_agy_responder: Optional[Callable[..., tuple[bool, str]]] = None,
+        poll_interval: float = 1.5,
+        *,
+        agy_binary: str = "agy",
+        claude_binary: str = "claude",
+    ) -> None:
+        self.agy_brain_dir = (
+            Path(agy_brain_dir).expanduser()
+            if agy_brain_dir is not None
+            else DEFAULT_AGY_BRAIN_DIR
+        )
+        self.claude_projects_dir = (
+            Path(claude_projects_dir).expanduser()
+            if claude_projects_dir is not None
+            else DEFAULT_CLAUDE_PROJECTS_DIR
+        )
+        self.on_update = on_update
+        self._live_agy_conversation_id: Optional[str] = (
+            str(live_agy_conversation_id).strip() if live_agy_conversation_id else None
+        )
+        self._live_agy_responder = live_agy_responder
+        self.poll_interval = max(0.05, float(poll_interval))
+        self._agy_binary = str(agy_binary or "agy")
+        self._claude_binary = str(claude_binary or "claude")
+
+        self._lock = threading.RLock()
+        self._last_sessions: list[SessionInfo] = []
+        self._watched_session: Optional[SessionInfo] = None
+        self._last_summary: str = ""
+        self._watch_stop_event: Optional[threading.Event] = None
+        self._watch_thread: Optional[threading.Thread] = None
+
+    @property
+    def live_agy_conversation_id(self) -> Optional[str]:
+        with self._lock:
+            return self._live_agy_conversation_id
+
+    def set_live_agy_conversation_id(self, conversation_id: Optional[str]) -> None:
+        with self._lock:
+            self._live_agy_conversation_id = (
+                str(conversation_id).strip() if conversation_id else None
+            )
+
+    @property
+    def watched_session(self) -> Optional[SessionInfo]:
+        with self._lock:
+            return self._watched_session
+
+    @property
+    def last_summary(self) -> str:
+        with self._lock:
+            return self._last_summary
+
+    def _extract_agy_title(self, path: Path, session_id: str) -> str:
+        for line in _read_head_lines(path, HEAD_READ_BYTES):
+            clean = line.strip()
+            if not clean:
+                continue
+            try:
+                entry = json.loads(clean)
+            except json.JSONDecodeError:
+                continue
+            user_txt = _extract_agy_user_text(entry)
+            if user_txt:
+                return _collapse_and_clip(user_txt, 72)
+        return f"agy-{session_id[:8]}"
+
+    def _extract_claude_meta(self, path: Path) -> tuple[str, str]:
+        """Return `(session_id, concise_title)` using a bounded head read."""
+        session_id = path.stem
+        cwd_hint = ""
+        first_prompt = ""
+        for line in _read_head_lines(path, HEAD_READ_BYTES):
+            clean = line.strip()
+            if not clean:
+                continue
+            try:
+                entry = json.loads(clean)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("sessionId") and session_id == path.stem:
+                sid = str(entry.get("sessionId") or "").strip()
+                if sid:
+                    session_id = sid
+            if not cwd_hint and entry.get("cwd"):
+                cwd_hint = str(entry.get("cwd") or "").strip()
+            if not first_prompt:
+                prompt_txt = _extract_claude_user_text(entry)
+                if prompt_txt:
+                    first_prompt = prompt_txt
+            if cwd_hint and first_prompt:
+                break
+
+        proj = _humanize_project_folder(path, cwd_hint=cwd_hint)
+        if proj and first_prompt:
+            title = f"{proj}: {_collapse_and_clip(first_prompt, 56)}"
+        elif first_prompt:
+            title = _collapse_and_clip(first_prompt, 72)
+        elif proj:
+            title = f"{proj} ({session_id[:8]})"
+        else:
+            title = f"claude-{session_id[:8]}"
+        return session_id, redact_secrets(title)
+
+    def _collect_candidates(self) -> list[tuple[float, str, Path, str]]:
+        """Gather `(mtime, kind, transcript_path, raw_id)` without reading file contents."""
+        candidates: list[tuple[float, str, Path, str]] = []
+
+        # 1. Discover agy sessions
+        if self.agy_brain_dir.is_dir():
+            try:
+                for child in self.agy_brain_dir.iterdir():
+                    if not child.is_dir():
+                        continue
+                    transcript = child / ".system_generated" / "logs" / "transcript.jsonl"
+                    try:
+                        st = transcript.stat()
+                    except OSError:
+                        continue
+                    if st.st_size <= 0:
+                        continue
+                    candidates.append((st.st_mtime, "agy", transcript, child.name))
+            except OSError as exc:
+                logger.debug("agy session scan failed: %s", exc)
+
+        # 2. Discover claude sessions (prune internal `subagents/` folders for speed & signal)
+        if self.claude_projects_dir.is_dir():
+            try:
+                for dirpath, dirnames, filenames in os.walk(self.claude_projects_dir):
+                    dirnames[:] = [
+                        d for d in dirnames if d != "subagents" and not d.startswith(".")
+                    ]
+                    cur = Path(dirpath)
+                    for fname in filenames:
+                        if not fname.endswith(".jsonl"):
+                            continue
+                        fp = cur / fname
+                        try:
+                            st = fp.stat()
+                        except OSError:
+                            continue
+                        if st.st_size <= 0:
+                            continue
+                        candidates.append((st.st_mtime, "claude", fp, fp.stem))
+            except OSError as exc:
+                logger.debug("claude session scan failed: %s", exc)
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates
+
+    def list_sessions(self, limit: int = 10) -> list[SessionInfo]:
+        """Discover recent `agy` and `claude` sessions sorted newest-first with 1-based indexes."""
+        cap = max(1, int(limit))
+        now = time.time()
+        candidates = self._collect_candidates()[:cap]
+
+        sessions: list[SessionInfo] = []
+        for idx, (mtime, kind, path, raw_id) in enumerate(candidates, start=1):
+            if kind == "agy":
+                session_id = raw_id
+                title = self._extract_agy_title(path, session_id)
+            else:
+                session_id, title = self._extract_claude_meta(path)
+            sessions.append(
+                SessionInfo(
+                    index=idx,
+                    kind=kind,
+                    session_id=session_id,
+                    title=redact_secrets(title),
+                    transcript_path=path,
+                    updated_epoch=mtime,
+                    active_recently=(now - mtime) <= ACTIVE_RECENTLY_SECONDS,
+                )
+            )
+
+        with self._lock:
+            self._last_sessions = list(sessions)
+        return sessions
+
+    def resolve_session(self, ref: str) -> Optional[SessionInfo]:
+        """Match a session by 1-based index, exact/prefix session_id, or title substring."""
+        clean = (ref or "").strip().strip("\"'.,!?")
+        if clean.startswith("#"):
+            clean = clean[1:].strip()
+        if not clean:
+            return None
+
+        with self._lock:
+            cached = list(self._last_sessions)
+
+        # Numeric 1-based lookup: preserve cached numbering if available and file still exists
+        if clean.isdigit():
+            target_idx = int(clean)
+            if 1 <= target_idx <= 500:
+                for s in cached:
+                    if s.index == target_idx and s.transcript_path.is_file():
+                        return s
+                fresh = self.list_sessions(limit=max(30, target_idx))
+                for s in fresh:
+                    if s.index == target_idx:
+                        return s
+            # Fall through to exact/prefix session_id & title lookup (e.g. all-digit UUID prefix)
+
+        low = clean.lower()
+        # Combine cached + fresh (up to 40) deduplicated by transcript_path
+        pool: list[SessionInfo] = []
+        seen_paths: set[Path] = set()
+        for item in cached + self.list_sessions(limit=40):
+            if item.transcript_path not in seen_paths:
+                seen_paths.add(item.transcript_path)
+                pool.append(item)
+
+        # 1. Exact session_id match
+        for s in pool:
+            if s.session_id.lower() == low:
+                return s
+        # 2. Prefix session_id match
+        for s in pool:
+            if s.session_id.lower().startswith(low):
+                return s
+        # 3. Case-insensitive title substring match
+        for s in pool:
+            if low in s.title.lower():
+                return s
+        return None
+
+    def summarize_session(self, ref_or_info: str | SessionInfo) -> tuple[bool, str]:
+        """Return `(ok, concise_redacted_summary)` using a bounded ~64 KB tail read."""
+        if isinstance(ref_or_info, SessionInfo):
+            info: Optional[SessionInfo] = ref_or_info
+        else:
+            info = self.resolve_session(str(ref_or_info))
+        if info is None:
+            return (
+                False,
+                f"Session '{ref_or_info}' nahi mila. 'sessions batao' bolkar available sessions dekho.",
+            )
+        if not info.transcript_path.is_file():
+            return (False, f"Session #{info.index} ka transcript file ab exist nahi karta.")
+
+        try:
+            mtime = info.transcript_path.stat().st_mtime
+        except OSError:
+            mtime = info.updated_epoch
+
+        lines = _read_tail_lines(info.transcript_path, TAIL_READ_BYTES)
+        last_user = ""
+        last_assistant = ""
+
+        for raw_line in lines:
+            clean = raw_line.strip()
+            if not clean:
+                continue
+            try:
+                entry = json.loads(clean)
+            except json.JSONDecodeError:
+                continue
+            if info.kind == "agy":
+                u = _extract_agy_user_text(entry)
+                if u:
+                    last_user = u
+                _did, a = _extract_agy_assistant_text(entry)
+                if a:
+                    last_assistant = a
+            else:
+                u = _extract_claude_user_text(entry)
+                if u:
+                    last_user = u
+                _did, a = extract_claude_assistant_text(entry)
+                if a:
+                    last_assistant = a
+
+        age = format_age(mtime)
+        header = f"[{info.kind}] #{info.index} {redact_secrets(info.title)} ({age})"
+        body_lines = [header]
+        if last_user:
+            body_lines.append(f"Last prompt: {_collapse_and_clip(last_user, 160)}")
+        if last_assistant:
+            body_lines.append(f"Last reply: {_collapse_and_clip(last_assistant, 320)}")
+        elif not last_user:
+            body_lines.append("Status: No recent text messages found in tail.")
+        else:
+            body_lines.append("Last reply: (waiting for reply...)")
+
+        summary = redact_secrets("\n".join(body_lines))
+        return (True, summary)
+
+    def _stop_watcher_thread(self, timeout: float = 2.0) -> None:
+        with self._lock:
+            stop_ev = self._watch_stop_event
+            thread = self._watch_thread
+            self._watch_stop_event = None
+            self._watch_thread = None
+        if stop_ev is not None:
+            stop_ev.set()
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=max(0.1, float(timeout)))
+
+    def _tail_loop(
+        self,
+        info: SessionInfo,
+        initial_offset: int,
+        stop_event: threading.Event,
+    ) -> None:
+        pos = max(0, int(initial_offset))
+        seen_order: deque[str] = deque()
+        seen_set: set[str] = set()
+
+        def _remember(key: str) -> bool:
+            if key in seen_set:
+                return False
+            seen_set.add(key)
+            seen_order.append(key)
+            while len(seen_order) > _MAX_SEEN_IDS:
+                seen_set.discard(seen_order.popleft())
+            return True
+
+        while not stop_event.is_set():
+            try:
+                if info.transcript_path.is_file():
+                    size = info.transcript_path.stat().st_size
+                    if size < pos:
+                        pos = 0
+                    if size > pos:
+                        new_replies: list[str] = []
+                        with open(info.transcript_path, "rb") as fh:
+                            fh.seek(pos)
+                            while not stop_event.is_set():
+                                raw_line = fh.readline()
+                                if not raw_line:
+                                    break
+                                if not raw_line.endswith(b"\n"):
+                                    # Partial write in progress — wait until `\n` terminates line
+                                    break
+                                pos = fh.tell()
+                                line = raw_line.decode("utf-8", errors="replace").strip()
+                                if not line:
+                                    continue
+                                try:
+                                    entry = json.loads(line)
+                                except json.JSONDecodeError:
+                                    continue
+                                if info.kind == "agy":
+                                    dedupe_id, reply = _extract_agy_assistant_text(entry)
+                                else:
+                                    dedupe_id, reply = extract_claude_assistant_text(entry)
+                                if reply and dedupe_id and _remember(dedupe_id):
+                                    new_replies.append(reply)
+
+                        for reply in new_replies:
+                            if stop_event.is_set():
+                                break
+                            clipped = _collapse_and_clip(reply, 360)
+                            update_text = redact_secrets(
+                                f"[{info.kind}] #{info.index} {info.title} update:\n{clipped}"
+                            )
+                            now_ts = time.time()
+                            with self._lock:
+                                info.updated_epoch = now_ts
+                                info.active_recently = True
+                                self._last_summary = update_text
+                            cb = self.on_update
+                            if cb is not None:
+                                try:
+                                    cb(info, update_text)
+                                except Exception as exc:
+                                    log_event(
+                                        "session_watcher_callback_error",
+                                        level="WARNING",
+                                        error=redact_secrets(str(exc)),
+                                    )
+            except OSError as exc:
+                logger.debug("Session watcher read error (%s): %s", info.transcript_path, exc)
+
+            stop_event.wait(timeout=self.poll_interval)
+
+    def watch_session(self, ref: str) -> tuple[bool, str]:
+        """Resolve a session, start/switch a single background tailer from EOF, and return immediate status."""
+        info = self.resolve_session(ref)
+        if info is None:
+            return (
+                False,
+                f"Session '{ref}' nahi mila. 'sessions batao' bolkar list check karo.",
+            )
+        if not info.transcript_path.is_file():
+            return (False, f"Session #{info.index} ka transcript file nahi mila.")
+
+        # Stop previous watcher cleanly before starting new one
+        self._stop_watcher_thread(timeout=2.0)
+
+        try:
+            initial_offset = info.transcript_path.stat().st_size
+        except OSError:
+            initial_offset = 0
+
+        ok, summary = self.summarize_session(info)
+        last_summary = summary if ok else ""
+
+        stop_ev = threading.Event()
+        thread = threading.Thread(
+            target=self._tail_loop,
+            args=(info, initial_offset, stop_ev),
+            name=f"perla-session-watch-{info.kind}",
+            daemon=True,
+        )
+        with self._lock:
+            self._watched_session = info
+            self._last_summary = last_summary
+            self._watch_stop_event = stop_ev
+            self._watch_thread = thread
+        thread.start()
+
+        log_event(
+            "session_watcher_started",
+            kind=info.kind,
+            session_id=info.session_id[:16],
+            index=info.index,
+        )
+        msg = f"Watching [{info.kind}] #{info.index} ({redact_secrets(info.title)})."
+        if last_summary:
+            msg = f"{msg}\n{last_summary}"
+        return (True, redact_secrets(msg))
+
+    def unwatch_session(self) -> str:
+        """Stop watching the currently watched session cleanly."""
+        with self._lock:
+            prev = self._watched_session
+            self._watched_session = None
+            self._last_summary = ""
+        self._stop_watcher_thread(timeout=2.0)
+        if prev is None:
+            return "Abhi koi session watch nahi ho raha hai."
+        log_event("session_watcher_stopped", kind=prev.kind, session_id=prev.session_id[:16])
+        return redact_secrets(f"Stopped watching [{prev.kind}] #{prev.index} ({prev.title}).")
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """Stop any running watcher thread cleanly with zero leaks."""
+        with self._lock:
+            self._watched_session = None
+        self._stop_watcher_thread(timeout=timeout)
+
+    def send_prompt(
+        self,
+        prompt: str,
+        ref: Optional[str] = None,
+        *,
+        remote: bool = False,
+        timeout: float = 90.0,
+    ) -> tuple[bool, str]:
+        """Send a prompt to a target session (or the currently watched session).
+
+        Enforces `check_remote_safety(prompt)` first whenever `remote=True`.
+        """
+        clean_prompt = (prompt or "").strip()
+        if not clean_prompt:
+            return (False, "Prompt empty hai.")
+
+        if remote:
+            from perla.bridge.telegram import check_remote_safety
+
+            safe, block_reason = check_remote_safety(clean_prompt)
+            if not safe:
+                log_event(
+                    "session_prompt_remote_blocked",
+                    level="WARNING",
+                    reason=redact_secrets(block_reason),
+                )
+                return (False, block_reason)
+
+        if ref is not None and str(ref).strip():
+            target = self.resolve_session(str(ref))
+            if target is None:
+                return (
+                    False,
+                    f"Session '{ref}' nahi mila. 'sessions batao' bolkar list check karo.",
+                )
+        else:
+            target = self.watched_session
+            if target is None:
+                return (
+                    False,
+                    "Abhi koi session watch nahi ho raha hai. Pehle 'watch session 1' bolo ya 'session 1 ko bolo ...' use karo.",
+                )
+
+        eff_timeout = max(5.0, float(timeout))
+
+        # 1. Own live `agy` PTY session -> route via live responder
+        if target.kind == "agy":
+            with self._lock:
+                live_id = self._live_agy_conversation_id
+                live_fn = self._live_agy_responder
+            if live_id and target.session_id == live_id and live_fn is not None:
+                try:
+                    try:
+                        ok, reply = live_fn(clean_prompt, timeout=eff_timeout)
+                    except TypeError:
+                        try:
+                            ok, reply = live_fn(clean_prompt, eff_timeout)
+                        except TypeError:
+                            ok, reply = live_fn(clean_prompt)
+                    clean_reply = redact_secrets(str(reply or "").strip())
+                    if ok and clean_reply:
+                        return (True, clean_reply)
+                    return (False, clean_reply or "Live agy session did not return a reply.")
+                except Exception as exc:
+                    return (False, redact_secrets(f"Live agy dispatch failed: {exc}"))
+
+            # 2. Other `agy` session -> headless `agy --conversation <id> --print`
+            agy_bin = _resolve_cli_binary(self._agy_binary)
+            if not agy_bin:
+                return (False, "agy CLI not found.")
+            cmd = [
+                agy_bin,
+                "--conversation",
+                target.session_id,
+                "--print",
+                "--output-format",
+                "text",
+                "--disable-slash-commands",
+                "--print-timeout",
+                f"{int(eff_timeout)}s",
+                clean_prompt,
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=eff_timeout + 5.0,
+                    check=False,
+                    **win_no_window_kwargs(),
+                )
+            except subprocess.TimeoutExpired:
+                return (False, f"agy session #{target.index} timed out after {int(eff_timeout)}s.")
+            except Exception as exc:
+                return (False, redact_secrets(f"agy session prompt failed: {exc}"))
+
+            stdout = (proc.stdout or "").strip()
+            stderr = (proc.stderr or "").strip()
+            if proc.returncode != 0:
+                reason = redact_secrets(stderr or stdout or f"agy exited with code {proc.returncode}")
+                return (False, reason)
+            from perla.bridge.telegram import is_agy_failure_response
+
+            if not stdout or is_agy_failure_response(stdout):
+                return (False, redact_secrets(stdout or stderr or "agy returned empty/error response."))
+            return (True, redact_secrets(stdout))
+
+        # 3. `claude` session -> verified `claude --resume <id> --print --output-format text --disable-slash-commands`
+        claude_bin = _resolve_cli_binary(self._claude_binary)
+        if not claude_bin:
+            return (False, "claude CLI not found.")
+        cmd = [
+            claude_bin,
+            "--resume",
+            target.session_id,
+            "--print",
+            "--output-format",
+            "text",
+            "--disable-slash-commands",
+            "--",
+            clean_prompt,
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=eff_timeout + 5.0,
+                check=False,
+                **win_no_window_kwargs(),
+            )
+        except subprocess.TimeoutExpired:
+            return (False, f"claude session #{target.index} timed out after {int(eff_timeout)}s.")
+        except Exception as exc:
+            return (False, redact_secrets(f"claude session prompt failed: {exc}"))
+
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        if proc.returncode != 0:
+            reason = redact_secrets(stderr or stdout or f"claude exited with code {proc.returncode}")
+            return (False, reason)
+        if not stdout:
+            return (False, redact_secrets(stderr or "claude returned an empty response."))
+        return (True, redact_secrets(stdout))
+
+    def get_state(self, limit: int = 10) -> dict[str, Any]:
+        """Return Dashboard-friendly redacted snapshot of sessions and active watcher."""
+        now = time.time()
+        sessions = self.list_sessions(limit=limit)
+        watched = self.watched_session
+        watched_path = watched.transcript_path if watched is not None else None
+        watched_dict: Optional[dict[str, Any]] = None
+        sessions_out: list[dict[str, Any]] = []
+        for s in sessions:
+            is_w = watched_path is not None and s.transcript_path == watched_path
+            item = s.to_dict(watched=is_w, now=now)
+            sessions_out.append(item)
+            if is_w:
+                watched_dict = item
+        if watched is not None and watched_dict is None:
+            watched_dict = watched.to_dict(watched=True, now=now)
+        return {
+            "count": len(sessions_out),
+            "sessions": sessions_out,
+            "watched": watched_dict,
+            "last_summary": redact_secrets(self.last_summary),
+        }
+
+    def format_sessions_list(self, limit: int = 10) -> str:
+        """Build a concise numbered list of recent `agy` and `claude` sessions."""
+        now = time.time()
+        sessions = self.list_sessions(limit=limit)
+        if not sessions:
+            return "Koi recent agy ya claude session nahi mila."
+        watched = self.watched_session
+        watched_path = watched.transcript_path if watched is not None else None
+        lines = [f"Recent sessions ({len(sessions)}):"]
+        for s in sessions:
+            mark = " [watching]" if (watched_path is not None and s.transcript_path == watched_path) else ""
+            active = " • active" if s.active_recently else ""
+            age = format_age(s.updated_epoch, now=now)
+            lines.append(
+                f"{s.index}. [{s.kind}] {redact_secrets(s.title)} ({age}{active}){mark}"
+            )
+        return redact_secrets("\n".join(lines))
+
+    def handle(self, text: str, *, source: str = "voice") -> SessionCommandResult:
+        """Parse & execute natural English and Hinglish session watcher/router commands."""
+        raw = (text or "").strip()
+        if not raw:
+            return SessionCommandResult(matched=False)
+        clean = raw.strip(" .,!?")
+        is_remote = str(source or "").lower() == "telegram"
+
+        # 1. List sessions
+        for pat in _LIST_PATTERNS:
+            if pat.match(clean):
+                return SessionCommandResult(
+                    matched=True,
+                    message=self.format_sessions_list(limit=10),
+                    speak=True,
+                    action="list",
+                )
+
+        # 2. Unwatch session
+        for pat in _UNWATCH_PATTERNS:
+            if pat.match(clean):
+                return SessionCommandResult(
+                    matched=True,
+                    message=self.unwatch_session(),
+                    speak=True,
+                    action="unwatch",
+                )
+
+        # 3. Send prompt to watched session
+        for pat in _SEND_WATCHED_PATTERNS:
+            m = pat.match(raw)
+            if m:
+                prompt = (m.group("prompt") or "").strip()
+                # Handle "send to session 2: <prompt>" or "send to session #2: <prompt>"
+                m_target = re.match(r"^(#?\d+)\s*:\s*(.+)$", prompt, re.DOTALL)
+                if m_target:
+                    ok, reply = self.send_prompt(
+                        m_target.group(2).strip(),
+                        ref=m_target.group(1),
+                        remote=is_remote,
+                    )
+                else:
+                    ok, reply = self.send_prompt(prompt, ref=None, remote=is_remote)
+                return SessionCommandResult(
+                    matched=True,
+                    message=reply,
+                    speak=True,
+                    action="send_prompt" if ok else "send_prompt_error",
+                )
+
+        # 4. Send prompt to targeted session
+        for pat in _SEND_TARGETED_PATTERNS:
+            m = pat.match(raw)
+            if m:
+                ref = (m.group("ref") or "").strip()
+                prompt = (m.group("prompt") or "").strip()
+                ok, reply = self.send_prompt(prompt, ref=ref, remote=is_remote)
+                return SessionCommandResult(
+                    matched=True,
+                    message=reply,
+                    speak=True,
+                    action="send_prompt" if ok else "send_prompt_error",
+                )
+
+        # 5. Watch session
+        for pat in _WATCH_PATTERNS:
+            m = pat.match(clean)
+            if m:
+                ref = (m.group("ref") or "").strip()
+                ok, msg = self.watch_session(ref)
+                return SessionCommandResult(
+                    matched=True,
+                    message=msg,
+                    speak=True,
+                    action="watch" if ok else "watch_error",
+                )
+
+        # 6. Watched session status
+        for pat in _STATUS_WATCHED_PATTERNS:
+            if pat.match(clean):
+                watched = self.watched_session
+                if watched is None:
+                    return SessionCommandResult(
+                        matched=True,
+                        message=(
+                            "Abhi koi session watch nahi ho raha hai. "
+                            "'sessions batao' ya 'watch session 1' bolo."
+                        ),
+                        speak=True,
+                        action="status",
+                    )
+                _ok, summary = self.summarize_session(watched)
+                return SessionCommandResult(
+                    matched=True,
+                    message=summary,
+                    speak=True,
+                    action="status",
+                )
+
+        # 7. Targeted session status / summary
+        for pat in _STATUS_TARGETED_PATTERNS:
+            m = pat.match(clean)
+            if m:
+                ref = (m.group("ref") or "").strip()
+                _ok, summary = self.summarize_session(ref)
+                return SessionCommandResult(
+                    matched=True,
+                    message=summary,
+                    speak=True,
+                    action="status",
+                )
+
+        return SessionCommandResult(matched=False)

@@ -377,6 +377,22 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
         <div class="row-sub">No Telegram chat messages yet.</div>
       </div>
     </div>
+    <div class="card" id="sessions-watcher-card" style="margin-bottom:18px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
+        <div>
+          <h2 style="margin:0;">Sessions Watcher (agy &amp; claude)</h2>
+          <div class="row-sub" id="sessions-summary">Loading recent agy &amp; claude sessions…</div>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" onclick="loadSessions()">Refresh</button>
+          <button type="button" class="danger" id="sessions-unwatch-btn" onclick="unwatchSession()" style="display:none;">Unwatch</button>
+        </div>
+      </div>
+      <pre id="sessions-last-summary" style="display:none;margin-bottom:10px;max-height:180px;"></pre>
+      <div class="list" id="sessions-list">
+        <div class="row-sub">No recent agy or claude sessions found yet.</div>
+      </div>
+    </div>
     <div class="card" id="personal-automations-card" style="margin-bottom:18px;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
         <div>
@@ -590,6 +606,7 @@ async function loadOverview() {
     ).join('');
     loadRag();
     loadTelegramChat();
+    loadSessions();
     loadAutomations();
   } catch (e) { toast(e.message, true); }
 }
@@ -674,6 +691,110 @@ async function clearTelegramChat() {
     await api('/api/telegram/chat', { method: 'DELETE' });
     toast('Telegram chat history cleared');
     loadTelegramChat();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function loadSessions() {
+  try {
+    const data = await api('/api/sessions?limit=10');
+    const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+    const watched = data.watched || null;
+    const sumEl = document.getElementById('sessions-summary');
+    const unwatchBtn = document.getElementById('sessions-unwatch-btn');
+    const lastSumEl = document.getElementById('sessions-last-summary');
+
+    if (watched) {
+      sumEl.textContent = `Watching [${watched.kind}] #${watched.index} ${watched.title || watched.session_id} · ${sessions.length} recent session(s)`;
+      unwatchBtn.style.display = '';
+    } else {
+      sumEl.textContent = `${sessions.length} recent agy/claude session(s) · Not watching any session`;
+      unwatchBtn.style.display = 'none';
+    }
+
+    const lastSummary = String(data.last_summary || '').trim();
+    if (lastSummary) {
+      lastSumEl.textContent = lastSummary;
+      lastSumEl.style.display = '';
+    } else {
+      lastSumEl.textContent = '';
+      lastSumEl.style.display = 'none';
+    }
+
+    const listEl = document.getElementById('sessions-list');
+    listEl.textContent = '';
+    if (!sessions.length) {
+      const empty = document.createElement('div');
+      empty.className = 'row-sub';
+      empty.textContent = 'No recent agy or claude sessions found yet.';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (const s of sessions) {
+      const row = document.createElement('div');
+      row.className = 'row';
+
+      const left = document.createElement('div');
+      left.className = 'row-left';
+
+      const title = document.createElement('div');
+      title.className = 'row-title';
+      title.textContent = `#${s.index} ${s.title || s.session_id}`;
+      left.appendChild(title);
+
+      const sub = document.createElement('div');
+      sub.className = 'row-sub';
+      const activeTxt = s.active_recently ? ' · active' : '';
+      sub.textContent = `${s.kind} · ${String(s.session_id || '').slice(0, 12)} · ${s.age || ''}${activeTxt}`;
+      left.appendChild(sub);
+
+      const actions = document.createElement('div');
+      actions.style.display = 'flex';
+      actions.style.alignItems = 'center';
+      actions.style.gap = '6px';
+
+      const kindBadge = document.createElement('span');
+      kindBadge.className = 'badge ' + (s.kind === 'agy' ? 'route-agy' : 'route-brain');
+      kindBadge.textContent = String(s.kind || 'session');
+      actions.appendChild(kindBadge);
+
+      if (s.watched) {
+        const wBadge = document.createElement('span');
+        wBadge.className = 'badge ok';
+        wBadge.textContent = 'Watching';
+        actions.appendChild(wBadge);
+      } else {
+        const watchBtn = document.createElement('button');
+        watchBtn.type = 'button';
+        watchBtn.dataset.ref = String(s.session_id || s.index);
+        watchBtn.textContent = 'Watch';
+        watchBtn.addEventListener('click', (ev) => watchSession(ev.currentTarget.dataset.ref));
+        actions.appendChild(watchBtn);
+      }
+
+      row.appendChild(left);
+      row.appendChild(actions);
+      listEl.appendChild(row);
+    }
+  } catch (e) { toast(e.message, true); }
+}
+
+async function watchSession(ref) {
+  if (!ref) return;
+  try {
+    const data = await api('/api/sessions/watch', { method: 'POST', body: JSON.stringify({ ref }) });
+    toast('Watching session');
+    if (data && Array.isArray(data.sessions)) {
+      loadSessions();
+    }
+  } catch (e) { toast(e.message, true); }
+}
+
+async function unwatchSession() {
+  try {
+    await api('/api/sessions/unwatch', { method: 'POST', body: '{}' });
+    toast('Stopped watching session');
+    loadSessions();
   } catch (e) { toast(e.message, true); }
 }
 

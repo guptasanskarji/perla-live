@@ -40,6 +40,7 @@ from perla.bridge import (
 )
 from perla.bridge import telegram as telegram_mod
 from perla.config import PerlaConfig, load_config
+from perla.gateway.session_watcher import MultiSessionManager
 from perla.mcp import DEFAULT_MCP_CONFIG_PATH, setup_mcp_config
 from perla.memory import PersonalMemoryManager, contains_sensitive_secret
 from perla.proactive import automations as automations_mod
@@ -82,6 +83,8 @@ class DashboardPaths:
     rag_db_path: Optional[Path] = None
     telegram_chat_path: Optional[Path] = None
     automations_path: Optional[Path] = None
+    agy_brain_dir: Optional[Path] = None
+    claude_projects_dir: Optional[Path] = None
 
     @classmethod
     def from_config(cls, config_path: Path, cfg: PerlaConfig) -> "DashboardPaths":
@@ -245,6 +248,7 @@ class DashboardServer:
         paths: Optional[DashboardPaths] = None,
         doctor_fn: Optional[Callable[[Path, bool], dict[str, Any]]] = None,
         heartbeat_interval_s: float = 5.0,
+        session_watcher: Optional[MultiSessionManager] = None,
     ) -> None:
         self.config_path = (
             Path(config_path)
@@ -261,6 +265,15 @@ class DashboardServer:
 
         self._lock = threading.Lock()
         self._rag_lock = threading.Lock()
+        self._owns_session_watcher: bool = session_watcher is None
+        self._session_watcher: MultiSessionManager = (
+            session_watcher
+            if session_watcher is not None
+            else MultiSessionManager(
+                agy_brain_dir=self.paths.agy_brain_dir,
+                claude_projects_dir=self.paths.claude_projects_dir,
+            )
+        )
         self._stop_event = threading.Event()
         self._httpd: Optional[_PerlaHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
@@ -784,6 +797,23 @@ class DashboardServer:
             return HTTPStatus.NOT_FOUND, {"error": f"Automation #{rule_id} not found."}
         return HTTPStatus.OK, {"ok": True, "deleted_id": rule_id}
 
+    def _get_sessions(self, limit: int = 10) -> dict[str, Any]:
+        cap = max(1, min(30, int(limit)))
+        return self._session_watcher.get_state(limit=cap)
+
+    def _watch_session(self, ref: str) -> tuple[int, dict[str, Any]]:
+        clean_ref = (ref or "").strip()
+        if not clean_ref:
+            return HTTPStatus.BAD_REQUEST, {"error": "Session reference ('ref') is required."}
+        ok, msg = self._session_watcher.watch_session(clean_ref)
+        if not ok:
+            return HTTPStatus.NOT_FOUND, {"error": msg}
+        return HTTPStatus.OK, {"ok": True, "message": msg, **self._get_sessions(limit=10)}
+
+    def _unwatch_session(self) -> tuple[int, dict[str, Any]]:
+        msg = self._session_watcher.unwatch_session()
+        return HTTPStatus.OK, {"ok": True, "message": msg, **self._get_sessions(limit=10)}
+
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         dash = self
 
@@ -922,6 +952,14 @@ class DashboardServer:
                 if route == "/api/automations":
                     self._send_json(HTTPStatus.OK, dash._get_automations())
                     return
+                if route == "/api/sessions":
+                    raw_limit = (qs.get("limit") or ["10"])[0]
+                    try:
+                        limit = max(1, min(30, int(raw_limit)))
+                    except (TypeError, ValueError):
+                        limit = 10
+                    self._send_json(HTTPStatus.OK, dash._get_sessions(limit=limit))
+                    return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})
 
@@ -993,6 +1031,14 @@ class DashboardServer:
                         return
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid automation ID."})
                     return
+                if route == "/api/sessions/watch":
+                    status, data = dash._watch_session(str(body.get("ref") or ""))
+                    self._send_json(status, data)
+                    return
+                if route == "/api/sessions/unwatch":
+                    status, data = dash._unwatch_session()
+                    self._send_json(status, data)
+                    return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})
 
@@ -1052,6 +1098,11 @@ class DashboardServer:
     def stop(self) -> None:
         """Shut down the local dashboard server cleanly."""
         self._stop_event.set()
+        if self._owns_session_watcher and self._session_watcher is not None:
+            try:
+                self._session_watcher.stop(timeout=2.0)
+            except Exception:
+                pass
         httpd = self._httpd
         self._httpd = None
         if httpd is not None:

@@ -46,6 +46,7 @@ from perla.brain import BrainTurnResult, StandaloneBrain
 from perla.brain.providers import DEFAULT_SECRETS_PATH, resolve_api_key
 from perla.brain.tools import BrainToolRegistry
 from perla.config import BrainConfig, PerlaConfig, load_config
+from perla.gateway.session_watcher import MultiSessionManager
 from perla.memory import PersonalMemoryManager
 from perla.proactive.automations import PersonalAutomationManager
 from perla.utils.logging_manager import init_logging, log_event, redact_secrets, shutdown_logging
@@ -1053,6 +1054,7 @@ class TelegramBridge:
         brain_config: Optional[BrainConfig] = None,
         vision: Optional[VisionClient] = None,
         automations: Optional[PersonalAutomationManager] = None,
+        session_watcher: Optional[Any] = None,
         rag_index: Optional[Any] = None,
         allowed_send_dirs: Optional[list[str | Path]] = None,
         max_outbound_file_mb: int = 45,
@@ -1088,6 +1090,12 @@ class TelegramBridge:
         ) or BrainConfig()
         self.vision = vision
         self.automations = automations or PersonalAutomationManager()
+        self._owns_session_watcher: bool = session_watcher is None
+        self.session_watcher: Any = (
+            session_watcher
+            if session_watcher is not None
+            else MultiSessionManager(on_update=self._on_session_update)
+        )
         self.rag_index = rag_index
         raw_allowed = (
             allowed_send_dirs
@@ -1151,6 +1159,10 @@ class TelegramBridge:
         if self.vision is None:
             self.vision = VisionClient(config=self._brain_config)
         return self.vision
+
+    def _on_session_update(self, session: Any, summary: str) -> None:
+        """Push watched session updates to the whitelisted Telegram user."""
+        self.send_proactive_message(summary)
 
     def send_proactive_message(self, text: str) -> bool:
         """Push a proactive/automation message to the whitelisted user and record in chat history."""
@@ -1408,8 +1420,9 @@ class TelegramBridge:
             return (
                 "Namaste! Main Perla hoon (private single-user Telegram bridge). "
                 "Mujhse text, voice note, photo, ya document (PDF/XLSX/CSV/PPTX) bhejo; "
-                "laptop se safe file mangwao ('send file resume.pdf'), ya recurring automations set karo "
-                "('har roz subah 9 baje weather aur todos telegram par bhej dena').",
+                "laptop se safe file mangwao ('send file resume.pdf'), "
+                "agy/claude sessions watch ya prompt karo ('sessions batao', 'watch session 1', 'session 1 ko bolo ...'), "
+                "ya recurring automations set karo ('har roz subah 9 baje weather aur todos telegram par bhej dena').",
                 "local",
             )
 
@@ -1423,6 +1436,12 @@ class TelegramBridge:
         auto_res = self.automations.handle(clean, source="telegram")
         if auto_res.matched:
             return (auto_res.message, "automation")
+
+        # 3b. Multi-Session Watcher & Prompt Router (`agy` & `claude` sessions)
+        if self.session_watcher is not None:
+            sess_res = self.session_watcher.handle(clean, source="telegram")
+            if sess_res.matched:
+                return (sess_res.message, "session")
 
         # 4. Fail-Closed Laptop-to-Phone File Delivery (`sendDocument`)
         outbound_query = parse_outbound_file_request(clean)
@@ -1930,6 +1949,15 @@ class TelegramBridge:
             self._thread = None
         if t is not None and t.is_alive():
             t.join(timeout=timeout)
+        if (
+            self._owns_session_watcher
+            and self.session_watcher is not None
+            and hasattr(self.session_watcher, "stop")
+        ):
+            try:
+                self.session_watcher.stop()
+            except Exception:
+                pass
         if self._owns_brain and self.brain is not None and hasattr(self.brain, "close"):
             try:
                 self.brain.close()
@@ -1987,6 +2015,7 @@ def build_bridge_from_config(
     brain: Optional[StandaloneBrain] = None,
     vision: Optional[VisionClient] = None,
     automations: Optional[PersonalAutomationManager] = None,
+    session_watcher: Optional[Any] = None,
     rag_index: Optional[Any] = None,
     transcriber: Optional[Callable[[np.ndarray], str]] = None,
     agy_responder: Optional[Callable[..., tuple[bool, str]]] = None,
@@ -2051,6 +2080,7 @@ def build_bridge_from_config(
         brain_config=config.brain,
         vision=vision or VisionClient(config=config.brain),
         automations=automations or PersonalAutomationManager(),
+        session_watcher=session_watcher,
         rag_index=rag_index,
         allowed_send_dirs=combined_allowed,
         max_outbound_file_mb=tg_cfg.max_outbound_file_mb,
