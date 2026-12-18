@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 import types
@@ -350,8 +351,9 @@ class TestGlobalMuteAndScreenAwareness:
         assert not is_screen_request("What is my battery level?")
         assert not is_screen_request("Git commit kar do")
 
-        prompt = build_screen_prompt("Yeh error dekho", Path("/tmp/screen_1.png"))
-        assert "/tmp/screen_1.png" in prompt
+        img_path = Path("/tmp/screen_1.png")
+        prompt = build_screen_prompt("Yeh error dekho", img_path)
+        assert str(img_path) in prompt
         assert "read_file" in prompt
 
     def test_dispatch_screen_request_success_and_permission_fallback(self, tmp_path: Path, monkeypatch):
@@ -512,8 +514,12 @@ class TestLocalActionsDoctorAndModels:
         names = [c["name"] for c in report["checks"]]
         assert "Microphone" in names
         assert "Silero ONNX VAD" in names
-        assert "Accessibility Permission" in names
-        assert "Floating HUD & Hotkeys" in names
+        if sys.platform == "win32":
+            assert "Windows HUD" in names
+            assert "Windows ConPTY (pywinpty)" in names
+        else:
+            assert "Accessibility Permission" in names
+            assert "Floating HUD & Hotkeys" in names
 
     def test_qwen3_tts_engine_routing_and_hot_reload_signature(self):
         from perla.live_pty import _tts_signature

@@ -1,5 +1,10 @@
 # Perla
 
+[![CI](https://github.com/rewatiramanprasad/perla-live/actions/workflows/ci.yml/badge.svg)](https://github.com/rewatiramanprasad/perla-live/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.10–3.13](https://img.shields.io/badge/Python-3.10%E2%80%933.13-3776AB.svg)](pyproject.toml)
+[![Platform: macOS & Windows](https://img.shields.io/badge/Platform-macOS%20%26%20Windows-informational.svg)](#quick-start)
+
 A lightweight, hands-free, Gemini-Live style personal voice assistant for **macOS (Apple Silicon)** and **Windows 10/11** — built for natural **English & Hinglish** voice interaction, ultra-low idle CPU (~0.3%–1%), and 100% local-first privacy.
 
 Run Perla with its built-in **Standalone Streaming Brain** (free tiers on Groq, Google Gemini AI Studio, NVIDIA NIM, or 100% offline Ollama), wrap a live interactive terminal TUI (**Antigravity CLI `agy`**, **Claude Code `claude`**, or any custom CLI), or use **Zero-LLM Local-Only Mode** with zero subscriptions and zero API keys.
@@ -598,6 +603,20 @@ Perla includes a comprehensive **Unit, Use-Case, Cross-Platform Parity & Compile
 
 # Check OS permissions, audio devices, models, subsystems & latency summary
 perla-doctor
+```
+
+### CI/CD
+
+GitHub Actions automates cross-platform validation and tag-based releases:
+
+- **[`.github/workflows/ci.yml`](.github/workflows/ci.yml)** — Runs on every push and PR to `main` (and manually via `workflow_dispatch`):
+  - **Lint & Test Matrix** (`ubuntu-latest`, `windows-latest`, `macos-15`, Python 3.12): `ruff check --ignore E501 perla tests` + `pytest -q -m "not live"`.
+  - **macOS Swift Helpers** (`macos-15`): compiles `ui/PerlaHUD.swift`, `ui/PerlaAEC.swift`, and `ui/PerlaMeetingAudio.swift` with `swiftc` (and conditionally compiles `ui/PerlaSTT.swift` when a macOS 26+ `SpeechAnalyzer` SDK is available).
+  - **Package Build** (`ubuntu-latest`): validates wheel/sdist packaging via `python -m build` and `twine check dist/*`.
+- **[`.github/workflows/release.yml`](.github/workflows/release.yml)** — Runs on version tags (`v*`) after passing the lint & test quality gate, builds `.whl` + `.tar.gz` artifacts + `SHA256SUMS.txt`, and publishes a GitHub Release with auto-generated release notes:
+
+```bash
+git tag v1.0.0 && git push origin v1.0.0
 ```
 
 ---

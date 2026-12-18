@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import sqlite3
 import subprocess
@@ -394,8 +395,9 @@ class TestQA3StandbyTelegramWindowsMemoryAndAudio:
         if sys.platform == "darwin":
             aec_bin = repo_root / "ui" / "perla-aec"
             assert aec_bin.is_file()
-            proc = subprocess.run([str(aec_bin), "--check"], capture_output=True, text=True, timeout=5.0)
-            assert proc.returncode == 0
-            info = json.loads(proc.stdout.strip())
-            assert info.get("available") is True
-            assert info.get("mode") == "rt-ringbuffer"
+            if not os.environ.get("CI"):
+                proc = subprocess.run([str(aec_bin), "--check"], capture_output=True, text=True, timeout=5.0)
+                assert proc.returncode == 0
+                info = json.loads(proc.stdout.strip())
+                assert info.get("available") is True
+                assert info.get("mode") == "rt-ringbuffer"

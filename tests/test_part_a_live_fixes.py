@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import platform
 import subprocess
 import sys
 import threading
@@ -332,8 +333,11 @@ class TestFix4HinglishAndOOVSTTEscalation:
             binary = REPO_ROOT / "ui" / "perla-stt"
             assert binary.is_file() and os.access(binary, os.X_OK)
             assert binary.stat().st_mtime >= (REPO_ROOT / "ui" / "PerlaSTT.swift").stat().st_mtime - 2.0
-            proc = subprocess.run([str(binary), "--check"], capture_output=True, text=True, timeout=5.0)
-            assert proc.returncode == 0
+            mac_ver = platform.mac_ver()[0]
+            mac_major = int(mac_ver.split(".")[0]) if mac_ver and mac_ver.split(".")[0].isdigit() else 0
+            if not os.environ.get("CI") and mac_major >= 26:
+                proc = subprocess.run([str(binary), "--check"], capture_output=True, text=True, timeout=5.0)
+                assert proc.returncode == 0
 
         # Verify AppleSpeechStreamSession parses final JSON churn + confidence cleanly
         lines = [

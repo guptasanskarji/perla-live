@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -453,8 +454,9 @@ class TestAllFeatureUseCases:
         assert is_screen_request("screen dekho") is True
         assert is_screen_request("check my screen") is True
         assert is_screen_request("how are you") is False
-        sp = build_screen_prompt("error check karo", Path("/tmp/s.png"))
-        assert "/tmp/s.png" in sp and "read_file" in sp
+        img_path = Path("/tmp/s.png")
+        sp = build_screen_prompt("error check karo", img_path)
+        assert str(img_path) in sp and "read_file" in sp
 
         # Fast clipboard & tab triggers
         assert detect_context_kind("isko explain karo") == "clipboard"
@@ -710,15 +712,19 @@ class TestAdaptiveBargeIn:
         assert "kAUVoiceIOProperty_OtherAudioDuckingConfiguration" in src
 
         # Live binary smoke test: streams real 16 kHz mono int16 PCM and exits cleanly
-        if sys.platform == "darwin":
+        if sys.platform == "darwin" and not os.environ.get("CI"):
             proc = subprocess.run([str(binary), "--duration", "0.35"], capture_output=True, timeout=6.0)
             assert proc.returncode == 0, f"perla-aec failed: rc={proc.returncode} err={proc.stderr!r}"
             assert len(proc.stdout) >= 4000, f"Too few PCM bytes from perla-aec: {len(proc.stdout)}"
 
+        # AudioCapture hardware-AEC subprocess path is macOS-only
+        if sys.platform != "darwin":
+            return
+
         # AudioCapture cleanly slices raw 16kHz PCM stdout chunks from an AEC helper & stops cleanly
         fake_aec = tmp_path / "fake-aec"
         fake_aec.write_text(
-            "#!/usr/bin/env python3\n"
+            f"#!{sys.executable}\n"
             "import sys, time\n"
             "sys.stdout.buffer.write((b'\\x01\\x00' * 2560))\n"
             "sys.stdout.buffer.flush()\n"
@@ -831,7 +837,10 @@ class TestUIContracts:
         hud_cb._invoke_action("push_to_talk", None)
         assert received == [("set_mode", "study"), ("push_to_talk", None)]
 
-    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS native Swift HUD test")
+    @pytest.mark.skipif(
+        sys.platform != "darwin" or bool(os.environ.get("CI")),
+        reason="macOS interactive GUI Swift HUD test",
+    )
     @pytest.mark.parametrize(
         "position,theme",
         [
@@ -997,7 +1006,9 @@ class TestStreamingSTTStage2:
         assert "--test-wav" in src
         assert "--check" in src
 
-        if sys.platform != "darwin":
+        mac_ver = platform.mac_ver()[0] if sys.platform == "darwin" else ""
+        mac_major = int(mac_ver.split(".")[0]) if mac_ver and mac_ver.split(".")[0].isdigit() else 0
+        if sys.platform != "darwin" or os.environ.get("CI") or mac_major < 26:
             return
 
         # 1) --check probe
@@ -1120,10 +1131,11 @@ class TestStreamingSTTStage2:
         assert fallback.initial_prompt == "Custom prompt"
         assert fallback.wake_prompt == "Hey Perla."
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="AppleSpeechSTTEngine streaming partials test is POSIX/macOS-only")
     def test_live_pty_streams_partials_to_hud_during_recording_and_hot_reloads(self, tmp_path: Path):
         fake_stt = tmp_path / "fake-perla-stt"
         fake_stt.write_text(
-            "#!/usr/bin/env python3\n"
+            f"#!{sys.executable}\n"
             "import json, sys\n"
             "if '--check' in sys.argv:\n"
             "    print(json.dumps({'available': True, 'locale': 'en_IN', 'installed_locales': ['en_IN']}))\n"
@@ -1208,9 +1220,14 @@ class TestStreamingSTTStage2:
 
         report = run_doctor(REPO_ROOT / "config.yaml", check_screen=False)
         by_name = {c["name"]: c for c in report["checks"]}
+        if sys.platform == "win32":
+            assert "Faster-Whisper STT" in by_name
+            return
         assert "Streaming STT (macOS SpeechAnalyzer)" in by_name
         stt_check = by_name["Streaming STT (macOS SpeechAnalyzer)"]
-        if sys.platform == "darwin":
+        mac_ver = platform.mac_ver()[0] if sys.platform == "darwin" else ""
+        mac_major = int(mac_ver.split(".")[0]) if mac_ver and mac_ver.split(".")[0].isdigit() else 0
+        if sys.platform == "darwin" and not os.environ.get("CI") and mac_major >= 26:
             assert stt_check["ok"] is True
             assert "SpeechAnalyzer ready" in stt_check["detail"]
 

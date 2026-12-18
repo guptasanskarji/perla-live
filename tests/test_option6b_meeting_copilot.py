@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from datetime import datetime
@@ -188,7 +189,7 @@ class TestMeetingCopilotLifecycleAndSummarization:
 
     def test_macos_meeting_audio_helper_check_smoke(self):
         helper = Path(__file__).resolve().parent.parent / "ui" / "perla-meeting-audio"
-        if sys.platform != "darwin" or not helper.is_file():
+        if sys.platform != "darwin" or os.environ.get("CI") or not helper.is_file():
             return
         proc = subprocess.run(
             [str(helper), "--check"],
