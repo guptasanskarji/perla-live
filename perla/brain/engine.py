@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+from perla.actions.browser_agent import BrowserActionGuard
 from perla.brain.apple_fm import AppleFoundationModelsClient
 from perla.brain.clause_splitter import ClauseSplitter
 from perla.brain.providers import (
@@ -82,6 +83,7 @@ class StandaloneBrain:
         apple_fm_probe: Optional[Callable[[], bool]] = None,
         mcp_manager: Optional[MCPManager] = None,
         rag_index: Optional[Any] = None,
+        browser_guard: Optional[BrowserActionGuard] = None,
     ) -> None:
         if config is None:
             self.config = BrainConfig(provider=provider) if provider else BrainConfig()
@@ -100,6 +102,7 @@ class StandaloneBrain:
             mcp_manager=mcp_manager,
             brain_config=self.config,
             rag_index=rag_index,
+            browser_guard=browser_guard,
         )
         self.session = session or BrainSession(
             sessions_dir=self.config.sessions_dir,

@@ -110,6 +110,16 @@ MCP_PRESETS: dict[str, dict[str, Any]] = {
             "disabled": True,
         },
     },
+    "playwright": {
+        "platforms": ["darwin", "win32", "linux"],
+        "description": "Sandboxed Playwright browser automation (--isolated profile, 3-layer HITL confirm-before-submit)",
+        "config": {
+            "command": "npx",
+            "args": ["-y", "@playwright/mcp@latest", "--isolated"],
+            "env": {},
+            "disabled": True,
+        },
+    },
 }
 
 MCP_PRESET_GROUPS: dict[str, tuple[str, ...]] = {

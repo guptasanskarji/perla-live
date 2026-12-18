@@ -6,6 +6,7 @@ import json
 import logging
 from typing import Any, Optional
 
+from perla.actions.browser_agent import BrowserActionGuard, is_browser_tool
 from perla.actions.commands import fetch_weather, search_local_files
 from perla.config import BrainConfig
 from perla.mcp.client import DEFAULT_MCP_CONFIG_PATH, MCPManager
@@ -45,6 +46,7 @@ class BrainToolRegistry:
         brain_config: Optional[BrainConfig] = None,
         vision_client: Optional[Any] = None,
         rag_index: Optional[Any] = None,
+        browser_guard: Optional[BrowserActionGuard] = None,
         allowed_tools: Optional[frozenset[str] | set[str] | tuple[str, ...]] = None,
     ) -> None:
         self.memory = memory or PersonalMemoryManager()
@@ -58,9 +60,14 @@ class BrainToolRegistry:
         )
         if mcp_manager is not None:
             self.mcp_manager: Optional[MCPManager] = mcp_manager
+            if browser_guard is not None:
+                self.mcp_manager.browser_guard = browser_guard
+            self.browser_guard: BrowserActionGuard = self.mcp_manager.browser_guard
         elif self.allowed_tools is None and DEFAULT_MCP_CONFIG_PATH.is_file():
-            self.mcp_manager = MCPManager(DEFAULT_MCP_CONFIG_PATH)
+            self.browser_guard = browser_guard or BrowserActionGuard()
+            self.mcp_manager = MCPManager(DEFAULT_MCP_CONFIG_PATH, browser_guard=self.browser_guard)
         else:
+            self.browser_guard = browser_guard or BrowserActionGuard()
             self.mcp_manager = None
 
     def close(self) -> None:
@@ -320,7 +327,12 @@ class BrainToolRegistry:
             ok=ok,
             arg_keys=sorted(args.keys()),
         )
-        return _clip(redact_secrets(result))
+        limit = (
+            self.browser_guard.snapshot_max_chars
+            if is_browser_tool(tool_name)
+            else _MAX_TOOL_OUTPUT_CHARS
+        )
+        return _clip(redact_secrets(result), limit=limit)
 
     def _dispatch(self, name: str, args: dict[str, Any]) -> str:
         if name == "remember_fact":
@@ -474,6 +486,19 @@ class BrainToolRegistry:
             return "\n".join(lines)
 
         if name.startswith("mcp__") and self.mcp_manager is not None:
+            if is_browser_tool(name):
+                self.mcp_manager.browser_guard = self.browser_guard
             return self.mcp_manager.call_openai_tool(name, args)
+
+        if is_browser_tool(name):
+            if self.mcp_manager is not None:
+                self.mcp_manager.browser_guard = self.browser_guard
+                for srv in self.mcp_manager.enabled_servers():
+                    if srv.name.lower() in ("playwright", "browser"):
+                        return self.mcp_manager.call_tool(srv.name, name, args)
+            allowed, _dec, block_msg = self.browser_guard.authorize(name, args)
+            if not allowed:
+                return block_msg
+            return "Playwright MCP server is not configured. Run `perla-doctor --setup-mcp playwright` first."
 
         return f"Unknown tool: {name}"

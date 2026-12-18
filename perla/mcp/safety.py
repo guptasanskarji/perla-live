@@ -6,6 +6,12 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
+from perla.actions.browser_agent import (
+    BrowserRisk,
+    classify_browser_action,
+    is_browser_tool,
+)
+
 # Read-only tool name prefixes allowed hands-free without confirmation
 READ_PREFIXES: tuple[str, ...] = (
     "list_",
@@ -195,7 +201,6 @@ def classify_mcp_tool(
     `create_*`, `update_*`, `write_*`, `post_*`, etc.) and unclassified tools
     require explicit confirmation unless present in `allowlist`.
     """
-    _ = arguments  # reserved for future argument-level inspection
     srv = (server_name or "").strip()
     raw_tool = (tool_name or "").strip()
     norm = _normalize_tool_name(raw_tool)
@@ -206,6 +211,45 @@ def classify_mcp_tool(
             requires_confirmation=True,
             risk_level="unknown",
             reason="Empty MCP tool name cannot be executed.",
+            server_name=srv,
+            tool_name=raw_tool,
+        )
+
+    # Playwright / browser automation tools always pass through the 3-layer BrowserActionGuard classifier
+    if is_browser_tool(raw_tool, srv):
+        b_dec = classify_browser_action(raw_tool, arguments)
+        if b_dec.risk == BrowserRisk.HARD_BLOCKED:
+            return MCPSafetyDecision(
+                allowed=False,
+                requires_confirmation=False,
+                risk_level="blocked",
+                reason=b_dec.reason,
+                server_name=srv,
+                tool_name=raw_tool,
+            )
+        if b_dec.risk == BrowserRisk.HUMAN_HANDOFF:
+            return MCPSafetyDecision(
+                allowed=False,
+                requires_confirmation=False,
+                risk_level="handoff",
+                reason=b_dec.handoff_message or b_dec.reason,
+                server_name=srv,
+                tool_name=raw_tool,
+            )
+        if b_dec.risk == BrowserRisk.CONFIRM_REQUIRED:
+            return MCPSafetyDecision(
+                allowed=False,
+                requires_confirmation=True,
+                risk_level="write",
+                reason=b_dec.reason,
+                server_name=srv,
+                tool_name=raw_tool,
+            )
+        return MCPSafetyDecision(
+            allowed=True,
+            requires_confirmation=False,
+            risk_level="read",
+            reason=b_dec.reason,
             server_name=srv,
             tool_name=raw_tool,
         )

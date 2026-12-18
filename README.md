@@ -73,6 +73,7 @@ ln -sfn "$PWD/.venv/bin/perla-dashboard" ~/.local/bin/perla-dashboard
 swiftc -O ui/PerlaHUD.swift -o ui/perla-hud -framework Cocoa -framework Carbon -framework QuartzCore
 swiftc -O ui/PerlaAEC.swift -o ui/perla-aec -framework AudioToolbox -framework CoreAudio -framework Foundation
 swiftc -parse-as-library -O ui/PerlaSTT.swift -o ui/perla-stt -framework Speech -framework AVFAudio -framework Foundation
+swiftc -parse-as-library -O ui/PerlaAppleLLM.swift -o ui/perla-apple-llm -framework FoundationModels -framework Foundation
 swiftc -parse-as-library -O ui/PerlaMeetingAudio.swift -o ui/perla-meeting-audio -framework ScreenCaptureKit -framework AVFoundation -framework CoreMedia -framework CoreGraphics -framework Foundation
 
 # 5. Check permissions, audio devices, models, KWS/Voiceprint, Smart Turn, RAG & subsystems (18/18 checks)
@@ -150,9 +151,17 @@ perla-live --backend gemini    # Pin Google Gemini AI Studio
 perla-live --backend nvidia    # Pin NVIDIA NIM
 ```
 
-### Option 2 — 100% Free & Offline with Ollama (macOS & Windows)
+### Option 2 — 100% Free & Offline with macOS 26 Apple `FoundationModels` or Ollama
 
-Run open-weight models completely offline with zero API keys and zero usage limits. Perla's Standalone Streaming Brain connects natively to local Ollama (`http://127.0.0.1:11434/v1`, default `qwen2.5:7b`):
+- **macOS 26 Native Apple `FoundationModels` (`--backend apple-fm`, Zero Download & Zero API Keys):**
+  Runs 100% offline on Apple Neural Engine via Perla's native Swift helper (`ui/PerlaAppleLLM.swift` -> `ui/perla-apple-llm`), streaming deltas directly into Perla's `ClauseSplitter` -> Zero-Disk TTS with automatic 4,096-token rolling-summary rotation. Enable **Apple Intelligence** in *System Settings -> Apple Intelligence & Siri*, verify via `perla-doctor`, and launch:
+  ```bash
+  perla-live --backend apple-fm
+  ```
+  You can also add `"apple-fm"` to `brain.fallback_order` in `config.yaml` as an automatic offline fallback when available.
+
+- **Local Ollama (macOS & Windows):**
+  Run open-weight models completely offline with zero API keys and zero usage limits. Perla's Standalone Streaming Brain connects natively to local Ollama (`http://127.0.0.1:11434/v1`, default `qwen2.5:7b`):
 
 **macOS:**
 ```bash
@@ -195,7 +204,7 @@ Perla installs five CLI entrypoints (`perla`, `perla-live`, `perla-doctor`, `per
 ```bash
 # Standalone Streaming Brain (auto-failover or pinned provider)
 perla-live --backend auto
-perla-live --backend groq       # or: gemini | nvidia | ollama | openai-compat
+perla-live --backend groq       # or: gemini | nvidia | ollama | apple-fm | openai-compat
 
 # Live Interactive PTY Wrapper (type or speak directly in real CLI TUI)
 perla-live --backend agy        # Default from config.yaml
@@ -250,7 +259,7 @@ perla-doctor --index-folder ~/Documents/Notes
 
 # Opt-in starter MCP server templates (~/.perla/mcp_servers.json, preserves existing entries)
 perla-doctor --setup-mcp google mac
-perla-doctor --setup-mcp google-calendar duckduckgo
+perla-doctor --setup-mcp google-calendar duckduckgo playwright
 
 # Opt-in login autostart (macOS LaunchAgent ~/Library/LaunchAgents/com.perla.assistant.plist
 # or Windows Startup PerlaAssistant.vbs launching `perla-live --headless`)
@@ -295,7 +304,11 @@ perla-doctor --uninstall-autostart
   ```bash
   perla-doctor --setup-mcp google mac   # Adds google-calendar, gmail, google-drive + apple-calendar, apple-reminders, apple-notes, apple-mail
   ```
-  Individual presets also include `obsidian`, `github`, and `duckduckgo`. Templates are added with `"disabled": true` so you enable only what you want.
+  Individual presets also include `obsidian`, `github`, `duckduckgo`, and `playwright`. Templates are added with `"disabled": true` so you enable only what you want.
+- **Safe Browser Action Agent (`perla-doctor --setup-mcp playwright`, 3-Layer Confirm-Before-Submit HITL)**:
+  - **Layer 1 (Sandboxed Profile + SSRF/URL Guard)**: Launches `@playwright/mcp@latest --isolated` (ephemeral Chromium profile with zero personal cookies/passwords) and blocks banking, password-manager, auth, checkout, `localhost`, RFC1918, and link-local URLs before navigation.
+  - **Layer 2 (Semantic Risk Classifier + Prompt-Injection Sanitizer + CAPTCHA/MFA Handoff)**: Hard-blocks arbitrary JS (`browser_evaluate`/`browser_run_code`) and credential/CVV/card/OTP typing; neutralizes indirect prompt-injection payloads from Accessibility Tree snapshots; and hands off CAPTCHA/MFA screens politely to the user instead of attempting to bypass them.
+  - **Layer 3 (Intent-Binding 15s Fail-Closed Voice + HUD HITL Gate)**: High-stakes actions (Submit, Pay, Checkout, Order, Delete, Send, Publish, Merge, Upload, Login, Enter submit) pause and require explicit spoken `"confirm"` / `"approve"` within 15 seconds (failing closed on `"cancel"` / `"nahi"` / `"ruko"` / timeout), and remain strictly excluded from Telegram remote tools.
 
 ### 5. Respectful Proactive Companion (`proactive:` in `config.yaml`)
 

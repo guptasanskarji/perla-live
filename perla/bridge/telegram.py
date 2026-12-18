@@ -116,7 +116,7 @@ _COMMON_FILE_EXT_WORDS: frozenset[str] = frozenset(
 )
 _TELEGRAM_CHAT_LOCK = threading.Lock()
 
-# Safe remote Brain tool allowlist for Telegram (blocks local screen/clipboard/document/MCP exfil)
+# Safe remote Brain tool allowlist for Telegram (strictly excludes local screen/clipboard/document/MCP/browser_* tools)
 REMOTE_SAFE_BRAIN_TOOLS: frozenset[str] = frozenset(
     {
         "remember_fact",

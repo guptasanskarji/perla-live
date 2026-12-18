@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from perla.actions.browser_agent import BrowserActionGuard, is_browser_tool
 from perla.brain.providers import DEFAULT_SECRETS_PATH, load_secrets_env
 from perla.mcp.safety import MCPSafetyDecision, SafetyGate, classify_mcp_tool
 from perla.utils.logging_manager import log_event, redact_secrets
@@ -497,12 +498,14 @@ class MCPManager:
         config_path: Optional[str | Path] = None,
         *,
         safety_gate: Optional[SafetyGate] = None,
+        browser_guard: Optional[BrowserActionGuard] = None,
         secrets_path: Optional[Path] = None,
     ) -> None:
         self.config_path = (
             Path(config_path).expanduser() if config_path is not None else DEFAULT_MCP_CONFIG_PATH
         )
         self.safety_gate = safety_gate or SafetyGate()
+        self.browser_guard = browser_guard or BrowserActionGuard()
         self.secrets_path = secrets_path
         self._lock = threading.RLock()
         self._configs: dict[str, MCPServerConfig] = {}
@@ -625,8 +628,37 @@ class MCPManager:
         confirmed: bool = False,
         timeout: Optional[float] = None,
     ) -> str:
-        """Invoke an MCP tool with strict SafetyGate write-lock enforcement."""
+        """Invoke an MCP tool with strict SafetyGate write-lock & 3-layer BrowserActionGuard enforcement."""
         args = arguments if isinstance(arguments, dict) else {}
+
+        if is_browser_tool(tool_name, server_name):
+            allowed, b_dec, block_msg = self.browser_guard.authorize(
+                tool_name,
+                args,
+                confirmed=confirmed,
+            )
+            if not allowed:
+                log_event(
+                    "mcp_browser_guard_blocked",
+                    level="WARNING",
+                    server=server_name,
+                    tool=tool_name,
+                    risk=b_dec.risk.value,
+                )
+                return block_msg
+
+            client = self._get_or_start_client(server_name)
+            raw_res = client.call_tool(tool_name, args, timeout=timeout)
+            log_event(
+                "mcp_tool_call",
+                server=server_name,
+                tool=tool_name,
+                risk=b_dec.risk.value,
+                confirmed=confirmed or b_dec.requires_confirmation,
+            )
+            formatted = format_mcp_call_result(raw_res)
+            return self.browser_guard.process_output(tool_name, formatted)
+
         decision = self.check_safety(server_name, tool_name, args)
         if not decision.allowed and not confirmed:
             log_event(

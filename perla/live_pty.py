@@ -44,6 +44,8 @@ else:
 import numpy as np
 
 from perla.actions import (
+    BrowserActionGuard,
+    BrowserConfirmationGate,
     InstantCommandEngine,
     RoutineManager,
     SafetyGate,
@@ -739,6 +741,11 @@ class PerlaLivePTY:
             else config.tts.voice
         )
         self.backchannels = BackchannelBank(voice_key=voice_key)
+        self.browser_gate = BrowserConfirmationGate(timeout_seconds=15.0)
+        self.browser_guard = BrowserActionGuard(
+            confirmation_gate=self.browser_gate,
+            on_prompt=self._on_browser_confirmation_prompt,
+        )
         self.brain: Optional[StandaloneBrain] = (
             StandaloneBrain(
                 config=config.brain,
@@ -749,6 +756,7 @@ class PerlaLivePTY:
                 max_memory_items=config.memory.max_context_items,
                 max_memory_chars=config.memory.max_context_chars,
                 rag_index=self.rag_index,
+                browser_guard=self.browser_guard,
             )
             if self.is_standalone
             else None
@@ -1342,6 +1350,8 @@ class PerlaLivePTY:
         self._drain_speak_queue()
         if self.commands.has_pending_confirmation:
             self.commands.handle("cancel")
+        if self.browser_gate.has_pending:
+            self.browser_gate.cancel_pending()
         if not self._muted_event.is_set():
             self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}" · ⌥Space talk')
 
@@ -2396,8 +2406,27 @@ class PerlaLivePTY:
             return False
         return bridge.send_proactive_message(text)
 
+    def _on_browser_confirmation_prompt(self, prompt_text: str) -> None:
+        """Show HUD pill & speak HITL confirmation prompt for high-stakes browser actions."""
+        self._hud("action", "Perla · Confirm Browser Action", prompt_text)
+        if prompt_text and not self._muted_event.is_set():
+            self._enqueue_speech(prompt_text, record_latency=False)
+
     def _handle_quick_command(self, text: str) -> bool:
         """Handle instant local sleep/volume/mode commands without cluttering agy."""
+        if self.browser_gate.has_pending:
+            decision = self.browser_gate.resolve_voice_reply(text)
+            if decision is not None:
+                msg = (
+                    "Browser action confirmed."
+                    if decision
+                    else "Browser action cancelled."
+                )
+                self._hud("action", "Perla · Browser HITL", msg)
+                if not self._muted_event.is_set():
+                    self._enqueue_speech(msg, record_latency=False)
+                return True
+
         if is_diagnostics_request(text):
             self._handle_diagnostics_request()
             return True
