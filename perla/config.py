@@ -216,6 +216,8 @@ class TelegramBridgeConfig:
     enabled: bool = False
     voice_replies: bool = True
     poll_timeout: int = 25
+    route_to_agy: bool = True
+    agy_timeout_seconds: float = 90.0
 
 
 @dataclass

@@ -270,6 +270,50 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
   .toast.show { opacity: 1; }
   .toast.error { border-color: var(--danger); color: var(--danger); }
   .done-text { text-decoration: line-through; color: var(--muted); }
+  .tg-chat-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-height: 360px;
+    overflow-y: auto;
+    padding: 4px 2px;
+  }
+  .tg-bubble {
+    max-width: 84%;
+    padding: 10px 13px;
+    border-radius: 13px;
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    word-break: break-word;
+    white-space: pre-wrap;
+  }
+  .tg-bubble.tg-in {
+    align-self: flex-start;
+    border-bottom-left-radius: 4px;
+  }
+  .tg-bubble.tg-out {
+    align-self: flex-end;
+    border-bottom-right-radius: 4px;
+    border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+    background: color-mix(in srgb, var(--accent) 8%, var(--bg-input));
+  }
+  .tg-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 0.72rem;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .tg-text {
+    font-size: 0.88rem;
+    line-height: 1.45;
+  }
+  .badge.route-agy { color: var(--accent-2); border-color: color-mix(in srgb, var(--accent-2) 50%, transparent); }
+  .badge.route-brain { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, transparent); }
+  .badge.route-local { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+  .badge.voice { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
 </style>
 </head>
 <body>
@@ -317,6 +361,21 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
         <button type="button" class="primary" onclick="searchRag()">Search</button>
       </div>
       <div class="list" id="rag-results"></div>
+    </div>
+    <div class="card" id="telegram-chat-card" style="margin-bottom:18px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
+        <div>
+          <h2 style="margin:0;">Telegram Chat</h2>
+          <div class="row-sub" id="tg-chat-status">Loading Telegram bridge status…</div>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" onclick="loadTelegramChat()">Refresh</button>
+          <button type="button" class="danger" onclick="clearTelegramChat()">Clear</button>
+        </div>
+      </div>
+      <div class="tg-chat-list" id="tg-chat-list">
+        <div class="row-sub">No Telegram chat messages yet.</div>
+      </div>
     </div>
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
@@ -516,6 +575,90 @@ async function loadOverview() {
       `<div class="row"><div class="row-left"><div class="row-title">${esc(c.name)}</div><div class="row-sub">${esc(c.detail)}</div></div><span class="badge ${c.ok ? 'ok' : 'warn'}">${c.ok ? 'OK' : 'WARN'}</span></div>`
     ).join('');
     loadRag();
+    loadTelegramChat();
+  } catch (e) { toast(e.message, true); }
+}
+
+function formatChatTs(ts) {
+  if (!ts) return '';
+  try {
+    const d = new Date(ts);
+    if (!Number.isNaN(d.getTime())) {
+      return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    }
+  } catch (_) {}
+  return String(ts);
+}
+
+async function loadTelegramChat() {
+  try {
+    const data = await api('/api/telegram/chat?limit=100');
+    const st = data.status || {};
+    const statusEl = document.getElementById('tg-chat-status');
+    const routeMode = st.route_to_agy ? 'Smart: agy -> Brain' : 'Brain only';
+    const stateLabel = st.enabled ? 'Enabled' : 'Disabled in config.yaml';
+    const credLabel = st.configured ? 'Credentials set' : 'Credentials not set';
+    statusEl.textContent = `${stateLabel} · ${credLabel} · ${routeMode} · ${data.count || 0} message(s)`;
+
+    const listEl = document.getElementById('tg-chat-list');
+    listEl.textContent = '';
+    const msgs = Array.isArray(data.messages) ? data.messages : [];
+    if (!msgs.length) {
+      const empty = document.createElement('div');
+      empty.className = 'row-sub';
+      empty.textContent = 'No Telegram chat messages yet.';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (const m of msgs) {
+      const isIn = m.direction === 'in';
+      const bubble = document.createElement('div');
+      bubble.className = 'tg-bubble ' + (isIn ? 'tg-in' : 'tg-out');
+
+      const meta = document.createElement('div');
+      meta.className = 'tg-meta';
+
+      const who = document.createElement('strong');
+      who.textContent = isIn ? 'You' : 'Perla';
+      meta.appendChild(who);
+
+      const tsSpan = document.createElement('span');
+      tsSpan.textContent = formatChatTs(m.ts);
+      meta.appendChild(tsSpan);
+
+      if (m.is_voice) {
+        const vBadge = document.createElement('span');
+        vBadge.className = 'badge voice';
+        vBadge.textContent = 'Voice';
+        meta.appendChild(vBadge);
+      }
+
+      const routeVal = String(m.route || 'local').toLowerCase();
+      const rBadge = document.createElement('span');
+      rBadge.className = 'badge ' + (
+        routeVal === 'agy' ? 'route-agy' : (routeVal === 'brain' ? 'route-brain' : 'route-local')
+      );
+      rBadge.textContent = routeVal;
+      meta.appendChild(rBadge);
+
+      const body = document.createElement('div');
+      body.className = 'tg-text';
+      body.textContent = String(m.text || '');
+
+      bubble.appendChild(meta);
+      bubble.appendChild(body);
+      listEl.appendChild(bubble);
+    }
+    listEl.scrollTop = listEl.scrollHeight;
+  } catch (e) { toast(e.message, true); }
+}
+
+async function clearTelegramChat() {
+  try {
+    await api('/api/telegram/chat', { method: 'DELETE' });
+    toast('Telegram chat history cleared');
+    loadTelegramChat();
   } catch (e) { toast(e.message, true); }
 }
 

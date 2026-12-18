@@ -61,7 +61,7 @@ from perla.audio.vad import SileroVAD
 from perla.audio.voiceprint import OwnerVoiceprintVerifier
 from perla.audio.wake_word import StreamingWakeWordDetector
 from perla.brain import StandaloneBrain, is_standalone_backend
-from perla.bridge import TelegramBridge, build_bridge_from_config
+from perla.bridge import TelegramBridge, build_bridge_from_config, is_agy_failure_response
 from perla.config import PerlaConfig, load_config
 from perla.gateway.claude_watcher import ClaudeTranscriptWatcher
 from perla.gateway.multi_cli import MultiCLIGateway
@@ -651,6 +651,13 @@ class PerlaLivePTY:
         self._active_backchannel: Optional[BackchannelTimer] = None
         self._backchannel_lock = threading.Lock()
         self._stdout_lock = threading.Lock()
+        self._remote_agy_lock = threading.Lock()
+        self._remote_reply_lock = threading.Lock()
+        self._remote_reply_event = threading.Event()
+        self._remote_reply_text: str = ""
+        self._remote_reply_active: bool = False
+        self._transcript_path: Optional[Path] = None
+        self._child_pid: Optional[int] = None
 
         self.commands = InstantCommandEngine(
             SafetyGate(dry_run=False),
@@ -731,6 +738,12 @@ class PerlaLivePTY:
                 notes_timers=self.notes_timers,
                 brain=None,
                 transcriber=self._transcribe_meeting_chunk,
+                agy_responder=(
+                    self.dispatch_remote_agy_query
+                    if (self.backend == "agy" and not self.is_standalone)
+                    else None
+                ),
+                allow_headless_agy=False,
             )
             if config.bridge.telegram.enabled
             else None
@@ -1793,6 +1806,100 @@ class PerlaLivePTY:
 
         threading.Thread(target=_worker, name="perla-brain-turn", daemon=True).start()
 
+    def _resolve_agy_transcript_path(self) -> Optional[Path]:
+        if self._transcript_path is not None:
+            return self._transcript_path
+        if not self.conversation_id:
+            return None
+        return (
+            Path.home()
+            / ".gemini/antigravity-cli/brain"
+            / self.conversation_id
+            / ".system_generated/logs/transcript.jsonl"
+        )
+
+    def _is_agy_pty_active(self) -> bool:
+        if self.is_standalone or self.backend != "agy" or self._stop_event.is_set():
+            return False
+        if self._master_fd is None and self._win_pty is None:
+            return False
+        if self._win_pty is not None and hasattr(self._win_pty, "isalive"):
+            try:
+                if not self._win_pty.isalive():
+                    return False
+            except Exception:
+                return False
+        if self._child_pid is not None and sys.platform != "win32":
+            try:
+                os.kill(self._child_pid, 0)
+            except OSError:
+                return False
+        return True
+
+    def dispatch_remote_agy_query(self, text: str, timeout: float = 90.0) -> tuple[bool, str]:
+        """Thread-safe remote query injector routing a Telegram turn into the live `agy` PTY.
+
+        Serializes concurrent remote queries via ``self._remote_agy_lock``, captures the next
+        ``PLANNER_RESPONSE`` from ``transcript.jsonl`` without enqueuing laptop speaker TTS,
+        and returns ``(False, reason)`` on timeout/unavailability so Telegram falls back to Brain.
+        """
+        clean = _sanitize_pty_prompt(text)
+        if not clean:
+            return (False, "Empty query")
+        if not self._is_agy_pty_active():
+            return (False, "agy PTY not active")
+        if self._resolve_agy_transcript_path() is None:
+            return (False, "agy transcript path not configured")
+
+        eff_timeout = max(0.1, float(timeout))
+        with self._remote_agy_lock:
+            if not self._is_agy_pty_active():
+                return (False, "agy PTY not active")
+
+            with self._remote_reply_lock:
+                self._remote_reply_text = ""
+                self._remote_reply_event.clear()
+                self._remote_reply_active = True
+
+            try:
+                # Subtle non-intrusive HUD indicator (no laptop speaker audio!)
+                self._hud("thinking", "Perla · Telegram → agy", clean[:80])
+                self._inject_prompt(f"[Telegram] {clean}")
+
+                deadline = time.monotonic() + eff_timeout
+                got_reply = False
+                while not self._stop_event.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    if self._remote_reply_event.wait(timeout=min(0.1, remaining)):
+                        got_reply = True
+                        break
+
+                with self._remote_reply_lock:
+                    reply = self._remote_reply_text.strip()
+                    self._remote_reply_active = False
+                    self._remote_reply_text = ""
+                    self._remote_reply_event.clear()
+            except Exception as exc:
+                with self._remote_reply_lock:
+                    self._remote_reply_active = False
+                    self._remote_reply_text = ""
+                    self._remote_reply_event.clear()
+                return (False, f"agy inject failed: {exc}")
+            finally:
+                with self._remote_reply_lock:
+                    self._remote_reply_active = False
+
+            if self._stop_event.is_set():
+                return (False, "agy session shutting down")
+            if not got_reply or not reply or is_agy_failure_response(reply):
+                return (False, "agy session timeout/unavailable")
+
+            if not self._muted_event.is_set():
+                self._hud("idle", "Perla · Ready", "Telegram replied via agy")
+            return (True, reply)
+
     def _inject_prompt(self, text: str) -> None:
         """Type spoken text directly into the live `agy`/`claude` PTY or dispatch to StandaloneBrain."""
         if self.is_standalone:
@@ -2117,14 +2224,9 @@ class PerlaLivePTY:
                 time.sleep(0.25)
             return
 
-        if not self.conversation_id:
+        transcript = self._resolve_agy_transcript_path()
+        if transcript is None:
             return
-        transcript = (
-            Path.home()
-            / ".gemini/antigravity-cli/brain"
-            / self.conversation_id
-            / ".system_generated/logs/transcript.jsonl"
-        )
         # Start from end of existing transcript so we don't speak old history
         pos = transcript.stat().st_size if transcript.exists() else 0
 
@@ -2154,7 +2256,19 @@ class PerlaLivePTY:
                                     continue
                                 if entry.get("type") == "PLANNER_RESPONSE":
                                     content = (entry.get("content") or "").strip()
-                                    if content and not self._muted_event.is_set():
+                                    if not content:
+                                        continue
+                                    captured_remote = False
+                                    with self._remote_reply_lock:
+                                        if self._remote_reply_active:
+                                            self._remote_reply_text = content
+                                            self._remote_reply_active = False
+                                            self._remote_reply_event.set()
+                                            captured_remote = True
+                                    if captured_remote:
+                                        # Route back to Telegram waiter without blaring laptop speakers
+                                        continue
+                                    if not self._muted_event.is_set():
                                         self._enqueue_speech(content, record_latency=True)
                 except OSError:
                     pass
@@ -3628,6 +3742,7 @@ class PerlaLivePTY:
         except OSError:
             pass
 
+        self._child_pid = pid
         self._master_fd = master_fd
         rows, cols = _get_tty_winsize()
         _set_pty_winsize(master_fd, rows, cols)
@@ -3688,6 +3803,8 @@ class PerlaLivePTY:
                 termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_termios)
             quit_requested = self._stop_event.is_set()
             self._stop_event.set()
+            self._master_fd = None
+            self._child_pid = None
             try:
                 os.close(master_fd)
             except OSError:

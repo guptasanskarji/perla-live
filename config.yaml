@@ -257,6 +257,10 @@ bridge:
     enabled: false
     voice_replies: true
     poll_timeout: 25
+    # Smart cascade: route through active agy session while available/subscribed,
+    # then fall back automatically to free Standalone Brain (auto: Groq -> Gemini -> NVIDIA -> Ollama).
+    route_to_agy: true
+    agy_timeout_seconds: 90.0
 
 dashboard:
   # Zero-dependency localhost-only Visual Control Center (strictly 127.0.0.1, never 0.0.0.0).

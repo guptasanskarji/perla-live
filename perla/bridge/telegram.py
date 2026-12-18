@@ -24,10 +24,12 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -51,6 +53,9 @@ from perla.utils.subprocess_utils import win_no_window_kwargs
 logger = logging.getLogger(__name__)
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
+DEFAULT_TELEGRAM_CHAT_PATH = Path.home() / ".perla" / "telegram_chat.jsonl"
+MAX_TELEGRAM_CHAT_LINES = 500
+_TELEGRAM_CHAT_LOCK = threading.Lock()
 
 # Safe remote Brain tool allowlist for Telegram (blocks local screen/clipboard/document/MCP exfil)
 REMOTE_SAFE_BRAIN_TOOLS: frozenset[str] = frozenset(
@@ -108,6 +113,237 @@ _FILE_FIND_RE = re.compile(
     r"^(?:find\s+file|search\s+file|file\s+dhundo)\s+(.+)$",
     re.IGNORECASE,
 )
+
+_AGY_FAILURE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:not\s+logged\s+in|please\s+(?:run\s+)?(?:`?agy\s+login`?|log\s*in|sign\s*in)|"
+        r"authentication\s+(?:required|failed|error)|unauthenticated|"
+        r"invalid\s+(?:credentials|token|api\s*key)|expired\s+(?:token|session|credentials))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:quota\s+exceeded|rate\s+limit\s+exceeded|resource[_\s]exhausted|"
+        r"subscription\s+(?:expired|required|inactive|ended)|no\s+active\s+subscription|"
+        r"billing\s+(?:error|required|issue)|payment\s+required|credits?\s+exhausted|"
+        r"upgrade\s+your\s+plan|401\s+unauthorized|402\s+payment\s+required|429\s+too\s+many\s+requests)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:failed\s+to\s+connect\s+to\s+(?:language\s+)?server|no\s+shared\s+server\s+running)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_AGY_HEADLESS_ALLOWED_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"--model", "--effort", "--project", "--conversation", "-r", "--resume"}
+)
+
+
+def _chmod_private(path: Path) -> None:
+    if os.name == "posix":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def is_agy_failure_response(text: str) -> bool:
+    """Return True when an `agy` output indicates auth, quota, subscription, or server failure."""
+    clean = (text or "").strip()
+    if not clean:
+        return True
+    if len(clean) > 600:
+        return False
+    return any(pat.search(clean) for pat in _AGY_FAILURE_PATTERNS)
+
+
+def _filter_headless_agy_args(extra_args: Optional[list[str]]) -> list[str]:
+    """Keep only safe non-conflicting value flags for headless `agy --print` calls."""
+    if not extra_args:
+        return []
+    out: list[str] = []
+    idx = 0
+    n = len(extra_args)
+    while idx < n:
+        arg = str(extra_args[idx])
+        if arg in _AGY_HEADLESS_ALLOWED_VALUE_FLAGS and idx + 1 < n:
+            out.extend([arg, str(extra_args[idx + 1])])
+            idx += 2
+            continue
+        idx += 1
+    return out
+
+
+def _resolve_agy_binary(binary: str = "agy") -> Optional[str]:
+    found = shutil.which(binary)
+    if found:
+        return found
+    candidate = Path.home() / ".local" / "bin" / binary
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+def run_agy_headless_query(
+    text: str,
+    *,
+    timeout: float = 90.0,
+    binary: str = "agy",
+    extra_args: Optional[list[str]] = None,
+) -> tuple[bool, str]:
+    """Run a single bounded non-interactive `agy --print` query for standalone `perla-bridge`.
+
+    Returns ``(False, reason)`` on missing binary, non-zero exit, timeout, or auth/quota/subscription
+    failure so ``TelegramBridge`` immediately and silently falls back to ``StandaloneBrain``.
+    """
+    clean = (text or "").strip()
+    if not clean:
+        return (False, "Empty query")
+    agy_bin = _resolve_agy_binary(binary)
+    if not agy_bin:
+        return (False, "agy CLI not found")
+
+    eff_timeout = max(5.0, float(timeout))
+    cmd = [
+        agy_bin,
+        *_filter_headless_agy_args(extra_args),
+        "--disable-slash-commands",
+        "--output-format",
+        "text",
+        "--print-timeout",
+        f"{int(eff_timeout)}s",
+        "--print",
+        clean,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=eff_timeout + 5.0,
+            check=False,
+            **win_no_window_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return (False, "agy headless query timed out")
+    except Exception as exc:
+        return (False, redact_secrets(f"agy headless failed: {exc}"))
+
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        reason = redact_secrets((stderr or stdout or f"agy exited with code {proc.returncode}").strip())
+        return (False, reason)
+    if not stdout or is_agy_failure_response(stdout):
+        return (False, redact_secrets(stdout or stderr or "agy returned empty/error response"))
+    return (True, stdout)
+
+
+def append_telegram_chat_message(
+    path: Optional[str | Path] = None,
+    *,
+    direction: str,
+    text: str,
+    is_voice: bool = False,
+    route: str = "local",
+    max_lines: int = MAX_TELEGRAM_CHAT_LINES,
+) -> dict[str, Any]:
+    """Append a redacted Telegram chat turn to JSONL with atomic >max_lines trim and 0600 perms."""
+    target = Path(path).expanduser() if path is not None else DEFAULT_TELEGRAM_CHAT_PATH
+    now_epoch = time.time()
+    entry: dict[str, Any] = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "epoch": round(now_epoch, 3),
+        "direction": "in" if direction == "in" else "out",
+        "text": redact_secrets((text or "").strip())[:4000],
+        "is_voice": bool(is_voice),
+        "route": str(route or "local"),
+    }
+    serialized = json.dumps(entry, ensure_ascii=False)
+    cap = max(1, int(max_lines))
+
+    with _TELEGRAM_CHAT_LOCK:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        existing_lines: list[str] = []
+        if target.is_file():
+            try:
+                existing_lines = [
+                    ln for ln in target.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()
+                ]
+            except OSError:
+                existing_lines = []
+
+        if len(existing_lines) + 1 > cap:
+            kept = (existing_lines + [serialized])[-cap:]
+            tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text("\n".join(kept) + "\n", encoding="utf-8")
+            _chmod_private(tmp)
+            os.replace(tmp, target)
+            _chmod_private(target)
+        else:
+            if not target.exists() and os.name == "posix":
+                fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                    fh.write(serialized + "\n")
+            else:
+                with open(target, "a", encoding="utf-8") as fh:
+                    fh.write(serialized + "\n")
+            _chmod_private(target)
+
+    return entry
+
+
+def load_telegram_chat_history(
+    path: Optional[str | Path] = None,
+    *,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """Load the most recent redacted Telegram chat history entries in chronological order."""
+    target = Path(path).expanduser() if path is not None else DEFAULT_TELEGRAM_CHAT_PATH
+    if not target.is_file():
+        return []
+    cap = max(1, min(MAX_TELEGRAM_CHAT_LINES, int(limit)))
+    try:
+        raw_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+    parsed: list[dict[str, Any]] = []
+    for line in raw_lines:
+        clean = line.strip()
+        if not clean:
+            continue
+        try:
+            item = json.loads(clean)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        parsed.append(
+            {
+                "ts": str(item.get("ts") or ""),
+                "epoch": float(item.get("epoch") or 0.0),
+                "direction": "in" if item.get("direction") == "in" else "out",
+                "text": redact_secrets(str(item.get("text") or "")),
+                "is_voice": bool(item.get("is_voice", False)),
+                "route": str(item.get("route") or "local"),
+            }
+        )
+    return parsed[-cap:]
+
+
+def clear_telegram_chat_history(path: Optional[str | Path] = None) -> bool:
+    """Clear the local persistent Telegram chat history file."""
+    target = Path(path).expanduser() if path is not None else DEFAULT_TELEGRAM_CHAT_PATH
+    with _TELEGRAM_CHAT_LOCK:
+        if not target.is_file():
+            return False
+        try:
+            target.unlink()
+            return True
+        except OSError:
+            return False
 
 
 def resolve_telegram_credentials(
@@ -516,6 +752,10 @@ class TelegramBridge:
         memory: Optional[PersonalMemoryManager] = None,
         notes_timers: Optional[NotesAndTimersManager] = None,
         brain: Optional[StandaloneBrain] = None,
+        agy_responder: Optional[Callable[..., tuple[bool, str]]] = None,
+        route_to_agy: bool = True,
+        agy_timeout_seconds: float = 90.0,
+        chat_log_path: Optional[str | Path] = None,
         transcriber: Optional[Callable[[np.ndarray], str]] = None,
         voice_replies: bool = True,
         edge_voice: str = "en-IN-NeerjaExpressiveNeural",
@@ -539,6 +779,10 @@ class TelegramBridge:
         self.notes_timers = notes_timers or NotesAndTimersManager()
         self._owns_brain: bool = bool(_owns_brain)
         self.brain = _isolate_remote_brain(brain)
+        self.agy_responder = agy_responder
+        self.route_to_agy = bool(route_to_agy)
+        self.agy_timeout_seconds = max(1.0, float(agy_timeout_seconds))
+        self._chat_log_path = Path(chat_log_path).expanduser() if chat_log_path is not None else None
         self.transcriber = transcriber
         self.voice_replies = bool(voice_replies)
         self.edge_voice = edge_voice
@@ -555,6 +799,11 @@ class TelegramBridge:
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._offset: int = 0
+        self._last_route: str = "local"
+
+    @property
+    def chat_log_path(self) -> Path:
+        return self._chat_log_path if self._chat_log_path is not None else DEFAULT_TELEGRAM_CHAT_PATH
 
     @property
     def is_configured(self) -> bool:
@@ -564,45 +813,61 @@ class TelegramBridge:
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
-    def process_text(self, text: str) -> str:
-        """Process an authorized remote user message through SafetyGate -> reflexes -> Brain."""
+    def _invoke_agy_responder(self, text: str) -> tuple[bool, str]:
+        fn = self.agy_responder
+        if fn is None:
+            return (False, "agy responder not configured")
+        try:
+            res = fn(text, self.agy_timeout_seconds)
+        except TypeError:
+            res = fn(text)
+        if isinstance(res, tuple) and len(res) == 2:
+            return (bool(res[0]), str(res[1] or ""))
+        if isinstance(res, str):
+            return (bool(res.strip()), res)
+        return (False, "invalid agy responder result")
+
+    def _process_text_routed(self, text: str) -> tuple[str, str]:
+        """Process an authorized remote message through SafetyGate -> reflexes -> agy -> Brain."""
         clean = (text or "").strip()
         if not clean:
-            return "Koi message text nahi mila."
+            return ("Koi message text nahi mila.", "local")
 
+        # 1. /start, /help
         if clean.lower() in ("/start", "/help"):
             return (
                 "Namaste! Main Perla hoon (private single-user Telegram bridge). "
                 "Mujhse text ya voice note bhej kar todos, reminders, weather, Google Calendar, "
-                "personal memory, file search, ya AI questions puch sakte ho."
+                "personal memory, file search, ya AI questions puch sakte ho.",
+                "local",
             )
 
-        # 1. Strict Remote SafetyGate
+        # 2. Strict Remote SafetyGate (NEVER bypass!)
         safe, block_reason = check_remote_safety(clean)
         if not safe:
             log_event("telegram_remote_safety_blocked", reason=block_reason)
-            return block_reason
+            return (block_reason, "local")
 
-        # 2. Local safe reflexes (Memory, Todos/Notes/Timers, Google Calendar, Weather, File Search)
+        # 3. Instant local reflexes (Memory, Todos/Notes/Timers, Google Calendar, File Search, Weather)
         mem_res = self.memory.handle(clean)
         if mem_res.matched:
-            return mem_res.message
+            return (mem_res.message, "local")
 
         nt_res = self.notes_timers.handle(clean)
         if nt_res.matched:
-            return nt_res.message
+            return (nt_res.message, "local")
 
         if is_calendar_query(clean):
             ok, events, err = fetch_upcoming_google_calendar_events(hours_ahead=24.0)
-            return format_calendar_events_speech(events) if ok else err
+            return (format_calendar_events_speech(events) if ok else err, "local")
 
         m_file = _FILE_FIND_RE.match(clean)
         if m_file:
             query = m_file.group(1).strip()
             matches = search_local_files(query, limit=5)
             if not matches:
-                return f"'{query}' naam ki koi local file nahi mili."
-            return "Found files:\n" + "\n".join(f"- {p}" for p in matches)
+                return (f"'{query}' naam ki koi local file nahi mili.", "local")
+            return ("Found files:\n" + "\n".join(f"- {p}" for p in matches), "local")
 
         if "weather" in clean.lower():
             m_w = _WEATHER_QUERY_RE.search(clean)
@@ -612,17 +877,43 @@ class TelegramBridge:
                 if cand and cand.lower() not in ("batao", "check", "today", "aaj", "kaisa", "hai"):
                     city = cand
             ok, summary = fetch_weather(city)
-            return summary if ok else f"Weather lookup failed: {summary}"
+            return (summary if ok else f"Weather lookup failed: {summary}", "local")
 
-        # 3. Standalone Brain Q&A (with personal memory & safe local tools)
+        # 4. Active agy session (while available/subscribed)
+        if self.route_to_agy and self.agy_responder is not None:
+            try:
+                ok, agy_reply = self._invoke_agy_responder(clean)
+            except Exception as exc:
+                ok, agy_reply = (False, redact_secrets(str(exc)))
+            clean_agy = (agy_reply or "").strip()
+            if ok and clean_agy and not is_agy_failure_response(clean_agy):
+                return (clean_agy, "agy")
+            log_event(
+                "telegram_agy_fallback",
+                level="INFO",
+                reason=redact_secrets(clean_agy[:180] if clean_agy else "agy_unavailable"),
+            )
+
+        # 5. Automatic Free Fallback — Isolated StandaloneBrain (auto: Groq -> Gemini -> NVIDIA -> Ollama)
         if self.brain is not None:
             res = self.brain.respond(clean, auto_persona=False)
             if res.text:
-                return res.text
+                return (res.text, "brain")
             if res.error:
-                return f"AI response error: {redact_secrets(res.error)}"
+                return (f"AI response error: {redact_secrets(res.error)}", "brain")
 
-        return "Perla Brain abhi configured nahi hai. ~/.perla/secrets.env mein Groq/Gemini key set karo ya local commands use karo."
+        # 6. Friendly hint if neither agy nor any free Brain provider is configured
+        return (
+            "Perla Brain abhi configured nahi hai. ~/.perla/secrets.env mein Groq/Gemini/NVIDIA key set karo, "
+            "active agy session chalao, ya local commands use karo.",
+            "local",
+        )
+
+    def process_text(self, text: str) -> str:
+        """Process an authorized remote user message through SafetyGate -> reflexes -> agy -> Brain."""
+        reply, route = self._process_text_routed(text)
+        self._last_route = route
+        return reply
 
     def _synthesize_voice(self, reply_text: str) -> Optional[Path]:
         if self._voice_synthesizer is not None:
@@ -632,6 +923,33 @@ class TelegramBridge:
             voice=self.edge_voice,
             rate=self.edge_rate,
         )
+
+    def _record_chat_turn(
+        self,
+        *,
+        incoming_text: str,
+        reply_text: str,
+        is_voice: bool,
+        route: str,
+    ) -> None:
+        try:
+            chat_path = self.chat_log_path
+            append_telegram_chat_message(
+                chat_path,
+                direction="in",
+                text=incoming_text,
+                is_voice=is_voice,
+                route=route,
+            )
+            append_telegram_chat_message(
+                chat_path,
+                direction="out",
+                text=reply_text,
+                is_voice=is_voice,
+                route=route,
+            )
+        except Exception as exc:
+            logger.debug("Telegram chat history write failed: %s", redact_secrets(str(exc)))
 
     def handle_update(self, update: dict[str, Any]) -> Optional[str]:
         """Process a single Telegram update dict with strict whitelist enforcement."""
@@ -651,18 +969,35 @@ class TelegramBridge:
             )
             return None
 
+        incoming_text: str = ""
         reply_text: Optional[str] = None
+        route: str = "local"
         is_voice = False
 
         if isinstance(msg.get("text"), str) and msg["text"].strip():
-            reply_text = self.process_text(msg["text"])
+            incoming_text = msg["text"].strip()
+            reply_text, route = self._process_text_routed(incoming_text)
         elif isinstance(msg.get("voice"), dict) and msg["voice"].get("file_id"):
             is_voice = True
             file_id = str(msg["voice"]["file_id"])
-            reply_text = self._handle_voice_note(file_id)
+            incoming_text, reply_text, route = self._handle_voice_note_routed(file_id)
 
         if not reply_text:
             return None
+
+        self._last_route = route
+        self._record_chat_turn(
+            incoming_text=incoming_text or ("[Voice note]" if is_voice else ""),
+            reply_text=reply_text,
+            is_voice=is_voice,
+            route=route,
+        )
+        log_event(
+            "telegram_message_handled",
+            route=route,
+            is_voice=is_voice,
+            reply_chars=len(reply_text),
+        )
 
         if self.api is not None:
             self.api.send_message(chat_id, reply_text)
@@ -684,19 +1019,19 @@ class TelegramBridge:
                             pass
         return reply_text
 
-    def _handle_voice_note(self, file_id: str) -> str:
+    def _handle_voice_note_routed(self, file_id: str) -> tuple[str, str, str]:
         """Download Telegram `.ogg`, decode via ffmpeg to 16 kHz PCM, transcribe, and process."""
         if self.api is None:
-            return "Telegram API client not initialized."
+            return ("[Voice note]", "Telegram API client not initialized.", "local")
         if self.transcriber is None:
-            return "Voice note transcription engine abhi loaded nahi hai."
+            return ("[Voice note]", "Voice note transcription engine abhi loaded nahi hai.", "local")
 
         tmp_ogg: Optional[Path] = None
         try:
             file_info = self.api.get_file(file_id)
             remote_path = str(file_info.get("file_path") or "").strip()
             if not remote_path:
-                return "Voice note download path nahi mila."
+                return ("[Voice note]", "Voice note download path nahi mila.", "local")
 
             fd, raw_tmp = tempfile.mkstemp(prefix="perla_tg_in_", suffix=".ogg")
             os.close(fd)
@@ -705,24 +1040,30 @@ class TelegramBridge:
             self.api.download_file(remote_path, tmp_ogg)
             pcm = self._ogg_decoder(tmp_ogg)
             if pcm is None or pcm.size == 0:
-                return "Voice note decode nahi ho paya (ffmpeg check karo)."
+                return ("[Voice note]", "Voice note decode nahi ho paya (ffmpeg check karo).", "local")
 
             transcript = (self.transcriber(pcm) or "").strip()
             if not transcript:
-                return "Voice note mein clear speech samajh nahi aayi."
+                return ("[Voice note]", "Voice note mein clear speech samajh nahi aayi.", "local")
 
             log_event("telegram_voice_transcribed", chars=len(transcript))
-            return self.process_text(transcript)
+            reply, route = self._process_text_routed(transcript)
+            return (transcript, reply, route)
         except Exception as exc:
             err = redact_secrets(str(exc))
             log_event("telegram_voice_error", level="WARNING", error=err)
-            return f"Voice note process karne mein error aaya: {err}"
+            return ("[Voice note]", f"Voice note process karne mein error aaya: {err}", "local")
         finally:
             if tmp_ogg is not None:
                 try:
                     tmp_ogg.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+    def _handle_voice_note(self, file_id: str) -> str:
+        """Download Telegram `.ogg`, decode via ffmpeg to 16 kHz PCM, transcribe, and process."""
+        _transcript, reply, _route = self._handle_voice_note_routed(file_id)
+        return reply
 
     def poll_once(self) -> int:
         """Run one long-polling cycle and return count of updates processed."""
@@ -841,8 +1182,11 @@ def build_bridge_from_config(
     notes_timers: Optional[NotesAndTimersManager] = None,
     brain: Optional[StandaloneBrain] = None,
     transcriber: Optional[Callable[[np.ndarray], str]] = None,
+    agy_responder: Optional[Callable[..., tuple[bool, str]]] = None,
+    chat_log_path: Optional[str | Path] = None,
+    allow_headless_agy: bool = True,
 ) -> TelegramBridge:
-    """Create a configured `TelegramBridge` wired to Perla's Brain, Memory, and Todos."""
+    """Create a configured `TelegramBridge` wired to agy (with free Brain fallback), Memory, and Todos."""
     mem = memory or PersonalMemoryManager()
     nt = notes_timers or NotesAndTimersManager()
     owns_brain = brain is None
@@ -868,11 +1212,33 @@ def build_bridge_from_config(
         br = brain
     tg_cfg = config.bridge.telegram
     eff_transcriber = transcriber if transcriber is not None else _build_lazy_stt_transcriber(config)
+
+    eff_agy_responder = agy_responder
+    if eff_agy_responder is None and tg_cfg.route_to_agy and allow_headless_agy:
+        agy_spec = config.gateway.backends.get("agy") or {}
+        agy_binary = str(agy_spec.get("binary") or "agy")
+        agy_extra = list(agy_spec.get("extra_args") or [])
+        if _resolve_agy_binary(agy_binary) is not None:
+
+            def _headless_agy(prompt: str, timeout: float = tg_cfg.agy_timeout_seconds) -> tuple[bool, str]:
+                return run_agy_headless_query(
+                    prompt,
+                    timeout=timeout,
+                    binary=agy_binary,
+                    extra_args=agy_extra,
+                )
+
+            eff_agy_responder = _headless_agy
+
     return TelegramBridge(
         secrets_path=config.brain.secrets_file,
         memory=mem,
         notes_timers=nt,
         brain=br,
+        agy_responder=eff_agy_responder,
+        route_to_agy=tg_cfg.route_to_agy,
+        agy_timeout_seconds=tg_cfg.agy_timeout_seconds,
+        chat_log_path=chat_log_path,
         transcriber=eff_transcriber,
         voice_replies=tg_cfg.voice_replies,
         edge_voice=config.tts.edge_voice,

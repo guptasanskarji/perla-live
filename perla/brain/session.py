@@ -92,9 +92,10 @@ class BrainSession:
         session_id: Optional[str] = None,
         max_history_turns: int = 12,
     ) -> None:
-        self.sessions_dir = (
-            Path(sessions_dir).expanduser() if sessions_dir is not None else DEFAULT_SESSIONS_DIR
-        )
+        if sessions_dir is None or str(sessions_dir).strip() == "~/.perla/sessions":
+            self.sessions_dir = Path(DEFAULT_SESSIONS_DIR).expanduser()
+        else:
+            self.sessions_dir = Path(sessions_dir).expanduser()
         self.session_id = session_id or datetime.now().strftime("session-%Y%m%d-%H%M%S")
         self.max_history_turns = max(1, int(max_history_turns))
         self.session_path = self.sessions_dir / f"{self.session_id}.jsonl"

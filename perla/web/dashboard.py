@@ -33,6 +33,12 @@ from typing import Any, Callable, Optional
 from perla.actions.routines import RoutineManager
 from perla.audio.voiceprint import DEFAULT_VOICEPRINT_PATH, OwnerVoiceprintVerifier
 from perla.brain.providers import DEFAULT_SECRETS_PATH, load_secrets_env
+from perla.bridge import (
+    clear_telegram_chat_history,
+    load_telegram_chat_history,
+    resolve_telegram_credentials,
+)
+from perla.bridge import telegram as telegram_mod
 from perla.config import PerlaConfig, load_config
 from perla.mcp import DEFAULT_MCP_CONFIG_PATH, setup_mcp_config
 from perla.memory import PersonalMemoryManager, contains_sensitive_secret
@@ -72,6 +78,7 @@ class DashboardPaths:
     routines_path: Path
     latency_path: Path
     rag_db_path: Optional[Path] = None
+    telegram_chat_path: Optional[Path] = None
 
     @classmethod
     def from_config(cls, config_path: Path, cfg: PerlaConfig) -> "DashboardPaths":
@@ -93,6 +100,7 @@ class DashboardPaths:
             rag_db_path=Path(cfg.rag.db_path).expanduser()
             if cfg.rag.db_path
             else DEFAULT_RAG_DB_PATH,
+            telegram_chat_path=telegram_mod.DEFAULT_TELEGRAM_CHAT_PATH,
         )
 
 
@@ -709,6 +717,39 @@ class DashboardServer:
             "stats": idx.get_stats(),
         }
 
+    def _get_telegram_chat_path(self) -> Path:
+        if self.paths.telegram_chat_path is not None:
+            return Path(self.paths.telegram_chat_path).expanduser()
+        return telegram_mod.DEFAULT_TELEGRAM_CHAT_PATH
+
+    def _get_telegram_chat(self, limit: int = 100) -> dict[str, Any]:
+        chat_path = self._get_telegram_chat_path()
+        messages = load_telegram_chat_history(chat_path, limit=limit)
+        tg_cfg = self.config.bridge.telegram
+        cfg_path = self.paths.config_path if self.paths.config_path is not None else self.config_path
+        if cfg_path is not None and cfg_path.is_file():
+            try:
+                fresh = load_config(str(cfg_path))
+                tg_cfg = fresh.bridge.telegram
+            except Exception:
+                pass
+        tok, cid = resolve_telegram_credentials(secrets_path=self.paths.secrets_path)
+        return {
+            "status": {
+                "enabled": bool(tg_cfg.enabled),
+                "configured": bool(tok and cid),
+                "route_to_agy": bool(tg_cfg.route_to_agy),
+                "agy_timeout_seconds": float(tg_cfg.agy_timeout_seconds),
+                "voice_replies": bool(tg_cfg.voice_replies),
+            },
+            "count": len(messages),
+            "messages": messages,
+        }
+
+    def _clear_telegram_chat(self) -> dict[str, Any]:
+        removed = clear_telegram_chat_history(self._get_telegram_chat_path())
+        return {"ok": True, "cleared": True, "removed": removed}
+
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         dash = self
 
@@ -836,6 +877,14 @@ class DashboardServer:
                 if route == "/api/rag":
                     self._send_json(HTTPStatus.OK, dash._get_rag_status())
                     return
+                if route == "/api/telegram/chat":
+                    raw_limit = (qs.get("limit") or ["100"])[0]
+                    try:
+                        limit = max(1, min(500, int(raw_limit)))
+                    except (TypeError, ValueError):
+                        limit = 100
+                    self._send_json(HTTPStatus.OK, dash._get_telegram_chat(limit=limit))
+                    return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})
 
@@ -907,6 +956,9 @@ class DashboardServer:
                     return
                 parsed = urllib.parse.urlparse(self.path)
                 route = parsed.path
+                if route == "/api/telegram/chat":
+                    self._send_json(HTTPStatus.OK, dash._clear_telegram_chat())
+                    return
                 if route.startswith("/api/tasks/todos/"):
                     mid = route[len("/api/tasks/todos/") :]
                     if mid.isdigit():
