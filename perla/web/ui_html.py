@@ -407,6 +407,21 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
         <div class="row-sub">No scheduled automations yet.</div>
       </div>
     </div>
+    <div class="card" id="neural-models-card" style="margin-bottom:18px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
+        <div>
+          <h2 style="margin:0;">Neural Voice Models</h2>
+          <div class="row-sub" id="models-summary">Loading neural voice pack status…</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="primary" id="models-setup-all-btn" onclick="setupModels()">Activate Neural Pack (~56 MB)</button>
+          <button type="button" onclick="loadModels()">Refresh</button>
+        </div>
+      </div>
+      <div class="list" id="models-list">
+        <div class="row-sub">Loading model status…</div>
+      </div>
+    </div>
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
         <h2 style="margin:0;">Perla Doctor Readiness Checks</h2>
@@ -608,6 +623,7 @@ async function loadOverview() {
     loadTelegramChat();
     loadSessions();
     loadAutomations();
+    loadModels();
   } catch (e) { toast(e.message, true); }
 }
 
@@ -876,6 +892,100 @@ async function deleteAutomation(id) {
     await api('/api/automations/' + id, { method: 'DELETE' });
     toast('Automation #' + id + ' deleted');
     loadAutomations();
+  } catch (e) { toast(e.message, true); }
+}
+
+let __modelsPollTimer = null;
+
+async function loadModels() {
+  try {
+    const data = await api('/api/models');
+    const models = Array.isArray(data.models) ? data.models : [];
+    const downloading = Boolean(data.downloading);
+    const installedCount = models.filter(m => m.installed).length;
+    const sumEl = document.getElementById('models-summary');
+    const setupAllBtn = document.getElementById('models-setup-all-btn');
+    const prog = data.progress || {};
+
+    if (downloading) {
+      const pct = Number.isFinite(Number(prog.percent)) ? (' · ' + Number(prog.percent) + '%') : '';
+      sumEl.textContent = (prog.message || 'Downloading & verifying SHA-256…') + pct;
+      setupAllBtn.disabled = true;
+      setupAllBtn.textContent = 'Downloading…';
+    } else {
+      const errNote = data.last_error ? (' · Last error: ' + String(data.last_error)) : '';
+      sumEl.textContent = `${installedCount}/${models.length} installed · ${data.models_dir || '~/.perla/models'}${errNote}`;
+      setupAllBtn.disabled = false;
+      setupAllBtn.textContent = installedCount === models.length ? 'All Models Installed' : 'Activate Neural Pack (~56 MB)';
+    }
+
+    const listEl = document.getElementById('models-list');
+    listEl.textContent = '';
+    if (!models.length) {
+      const empty = document.createElement('div');
+      empty.className = 'row-sub';
+      empty.textContent = 'No neural models configured.';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (const m of models) {
+      const row = document.createElement('div');
+      row.className = 'row';
+
+      const left = document.createElement('div');
+      left.className = 'row-left';
+
+      const title = document.createElement('div');
+      title.className = 'row-title';
+      title.textContent = String(m.name || m.key || 'Model');
+      left.appendChild(title);
+
+      const sub = document.createElement('div');
+      sub.className = 'row-sub';
+      sub.textContent = `${m.description || ''} · ${m.size_mb || 0} MB · ${m.license || ''}`;
+      left.appendChild(sub);
+
+      const actions = document.createElement('div');
+      actions.style.display = 'flex';
+      actions.style.alignItems = 'center';
+      actions.style.gap = '6px';
+
+      const badge = document.createElement('span');
+      badge.className = 'badge ' + (m.installed ? 'ok' : 'off');
+      badge.textContent = m.installed ? 'Installed' : 'Not Installed';
+      actions.appendChild(badge);
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.dataset.key = String(m.cli_key || m.key || '');
+      btn.disabled = downloading;
+      btn.textContent = m.installed ? 'Re-verify' : 'Download';
+      btn.addEventListener('click', (ev) => {
+        const key = ev.currentTarget.dataset.key;
+        if (key) setupModels([key], Boolean(m.installed));
+      });
+      actions.appendChild(btn);
+
+      row.appendChild(left);
+      row.appendChild(actions);
+      listEl.appendChild(row);
+    }
+
+    clearTimeout(__modelsPollTimer);
+    if (downloading) {
+      __modelsPollTimer = setTimeout(() => loadModels(), 1200);
+    }
+  } catch (e) { toast(e.message, true); }
+}
+
+async function setupModels(keys = null, force = false) {
+  try {
+    const body = { force: Boolean(force) };
+    if (Array.isArray(keys) && keys.length) body.models = keys;
+    await api('/api/models/setup', { method: 'POST', body: JSON.stringify(body) });
+    toast('Started SHA-256 verified neural model download');
+    loadModels();
   } catch (e) { toast(e.message, true); }
 }
 

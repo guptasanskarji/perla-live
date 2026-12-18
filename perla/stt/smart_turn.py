@@ -22,6 +22,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 
 from perla.stt.endpointing import classify_linguistic_turn_cue
+from perla.utils.model_provisioner import discover_smart_turn_model_path
 
 logger = logging.getLogger(__name__)
 
@@ -293,16 +294,16 @@ class SmartTurnDetector:
         return self._status_detail
 
     def _resolve_model_path(self) -> Optional[Path]:
-        if not self.model_path:
+        if self.model_path:
+            cand = Path(self.model_path).expanduser()
+            if cand.is_file():
+                return cand
+            if not cand.is_absolute() and self.base_dir is not None:
+                rel = self.base_dir / cand
+                if rel.is_file():
+                    return rel
             return None
-        cand = Path(self.model_path).expanduser()
-        if cand.is_file():
-            return cand
-        if not cand.is_absolute() and self.base_dir is not None:
-            rel = self.base_dir / cand
-            if rel.is_file():
-                return rel
-        return None
+        return discover_smart_turn_model_path()
 
     def _ensure_onnx_session(self) -> Any:
         if self._onnx_checked:

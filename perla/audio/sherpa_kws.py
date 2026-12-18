@@ -15,12 +15,15 @@ import hashlib
 import logging
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 import numpy as np
+
+from perla.utils.model_provisioner import discover_kws_model_dir
 
 logger = logging.getLogger(__name__)
 
@@ -145,17 +148,219 @@ def parse_keywords_file(path: str | Path) -> list[KeywordRule]:
     return rules
 
 
-def write_sanitized_keywords_file(
+def _normalize_keyword_key(keyword: str) -> str:
+    """Normalize raw, underscore-labeled (`@Hey_Perla`), or BPE (`▁HEY ▁PER LA`) keyword text."""
+    text = (keyword or "").strip()
+    if not text:
+        return ""
+    if "▁" in text:
+        # Detokenize SentencePiece pieces cleanly: "▁HEY ▁PER LA" -> "hey perla"
+        text = "".join(text.split()).replace("▁", " ")
+    text = text.replace("_", " ")
+    return " ".join(text.lower().split())
+
+
+def _load_tokens_vocab(tokens_path: Path) -> tuple[set[str], bool, bool]:
+    """Load token strings from sherpa-onnx `tokens.txt` and detect SentencePiece style & casing."""
+    vocab: set[str] = set()
+    uses_spm = False
+    upper_alpha = 0
+    lower_alpha = 0
+    try:
+        raw_text = tokens_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return vocab, False, True
+
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        token = stripped.split()[0]
+        if not token or (token.startswith("<") and token.endswith(">")):
+            continue
+        vocab.add(token)
+        if "▁" in token:
+            uses_spm = True
+        letters = [ch for ch in token if ch.isalpha()]
+        if letters:
+            if all(ch.isupper() for ch in letters):
+                upper_alpha += 1
+            elif all(ch.islower() for ch in letters):
+                lower_alpha += 1
+
+    prefer_upper = upper_alpha >= lower_alpha
+    return vocab, uses_spm, prefer_upper
+
+
+def _greedy_longest_match(text: str, vocab: set[str]) -> Optional[list[str]]:
+    """Greedy left-to-right longest-match subword tokenization against `vocab`."""
+    if not text or not vocab:
+        return None
+    max_len = min(len(text), max(len(t) for t in vocab))
+    pieces: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        matched: Optional[str] = None
+        end_limit = min(n, pos + max_len)
+        for end in range(end_limit, pos, -1):
+            cand = text[pos:end]
+            if cand in vocab:
+                matched = cand
+                pos = end
+                break
+        if matched is None:
+            return None
+        pieces.append(matched)
+    return pieces
+
+
+def _tokenize_phrase_with_tokens_vocab(
+    phrase: str,
+    vocab: set[str],
+    *,
+    uses_spm_space: bool,
+    prefer_upper: bool,
+) -> Optional[list[str]]:
+    """Pure-Python greedy longest-match BPE/subword tokenizer against `tokens.txt`."""
+    cleaned = re.sub(r"[^A-Za-z0-9'\s]", " ", phrase or "")
+    words = cleaned.split()
+    if not words or not vocab:
+        return None
+
+    all_pieces: list[str] = []
+    for word in words:
+        cased = word.upper() if prefer_upper else word.lower()
+        alt_cased = word.lower() if prefer_upper else word.upper()
+        pieces: Optional[list[str]] = None
+        if uses_spm_space:
+            pieces = _greedy_longest_match("▁" + cased, vocab)
+            if pieces is None:
+                pieces = _greedy_longest_match("▁" + alt_cased, vocab)
+        if pieces is None:
+            pieces = _greedy_longest_match(cased, vocab)
+        if pieces is None:
+            pieces = _greedy_longest_match(alt_cased, vocab)
+        if not pieces:
+            return None
+        all_pieces.extend(pieces)
+    return all_pieces if all_pieces else None
+
+
+def _tokenize_phrase_for_model(phrase: str, model_dir: Path) -> Optional[list[str]]:
+    """Tokenize a plain-text keyword phrase for `sherpa-onnx` KWS using 3-tier BPE resolution.
+
+    Priority:
+      1. `sherpa_onnx.text2token` (when installed and `bpe.model` exists)
+      2. `sentencepiece.SentencePieceProcessor` (when installed and `bpe.model` exists)
+      3. Pure-Python greedy longest-match against `tokens.txt`
+    """
+    tokens_path = model_dir / "tokens.txt"
+    if not tokens_path.is_file():
+        return None
+    vocab, uses_spm_space, prefer_upper = _load_tokens_vocab(tokens_path)
+    if not vocab:
+        return None
+
+    bpe_model = model_dir / "bpe.model"
+    clean_words = " ".join(re.sub(r"[^A-Za-z0-9'\s]", " ", phrase or "").split())
+    if not clean_words:
+        return None
+    cased = clean_words.upper() if prefer_upper else clean_words.lower()
+
+    # Tier 1: sherpa_onnx.text2token
+    if bpe_model.is_file():
+        try:
+            import sherpa_onnx  # type: ignore[import-not-found]
+
+            text2token_fn = getattr(sherpa_onnx, "text2token", None)
+            if callable(text2token_fn):
+                encoded = text2token_fn(
+                    texts=[cased],
+                    tokens=str(tokens_path),
+                    tokens_type="bpe",
+                    bpe_model=str(bpe_model),
+                )
+                if encoded and isinstance(encoded, (list, tuple)):
+                    first = encoded[0]
+                    pieces = first.split() if isinstance(first, str) else [str(t) for t in first]
+                    if pieces and all(p in vocab for p in pieces):
+                        return pieces
+        except Exception:
+            logger.debug("sherpa_onnx.text2token unavailable or failed; trying sentencepiece", exc_info=True)
+
+        # Tier 2: sentencepiece.SentencePieceProcessor
+        try:
+            import sentencepiece as spm  # type: ignore[import-not-found]
+
+            sp = spm.SentencePieceProcessor(model_file=str(bpe_model))
+            pieces = list(sp.encode_as_pieces(cased))
+            if pieces and all(p in vocab for p in pieces):
+                return pieces
+        except Exception:
+            logger.debug("sentencepiece unavailable or failed; using tokens.txt greedy tokenizer", exc_info=True)
+
+    # Tier 3: Pure-Python greedy longest-match against tokens.txt
+    return _tokenize_phrase_with_tokens_vocab(
+        clean_words,
+        vocab,
+        uses_spm_space=uses_spm_space,
+        prefer_upper=prefer_upper,
+    )
+
+
+def _compile_keyword_line(line: str, model_dir: Optional[Path]) -> str:
+    """Compile a single sanitized keyword line into BPE tokens when `model_dir` has a BPE vocab."""
+    stripped = line.strip()
+    if not stripped or "▁" in stripped or model_dir is None:
+        return stripped
+
+    # Separate inline sherpa-onnx directives (:boost, #threshold, @label) from plain phrase
+    boost_tok: Optional[str] = None
+    thresh_tok: Optional[str] = None
+    label_tok: Optional[str] = None
+    phrase_parts: list[str] = []
+    for tok in stripped.split():
+        if re.fullmatch(r":[0-9]+(?:\.[0-9]+)?", tok):
+            boost_tok = tok
+        elif re.fullmatch(r"#[0-9]+(?:\.[0-9]+)?", tok):
+            thresh_tok = tok
+        elif tok.startswith("@") and len(tok) > 1:
+            label_tok = tok
+        else:
+            phrase_parts.append(tok)
+
+    clean_phrase = " ".join(phrase_parts).strip()
+    if not clean_phrase:
+        return stripped
+
+    pieces = _tokenize_phrase_for_model(clean_phrase, model_dir)
+    if not pieces:
+        return stripped
+
+    out_parts = list(pieces)
+    if boost_tok:
+        out_parts.append(boost_tok)
+    if thresh_tok:
+        out_parts.append(thresh_tok)
+    if label_tok:
+        out_parts.append(label_tok)
+    else:
+        safe_label = "_".join(clean_phrase.split())
+        if safe_label:
+            out_parts.append(f"@{safe_label}")
+    return " ".join(out_parts)
+
+
+def _compile_runtime_keywords_file(
     source_path: str | Path,
     *,
+    model_dir: Optional[Path] = None,
     cache_dir: Optional[Path] = None,
 ) -> Path:
-    """
-    Write a sanitized runtime copy of `keywords.txt` stripping `#` comment lines and `| action`
-    suffixes so `sherpa_onnx.KeywordSpotter` only receives valid keyword/token entries.
-    """
+    """Compile `keywords.txt` into a sanitized (and BPE-tokenized when applicable) runtime file."""
     src = Path(source_path).expanduser()
-    sanitized_lines: list[str] = []
+    compiled_lines: list[str] = []
     if src.is_file():
         for raw in src.read_text(encoding="utf-8", errors="replace").splitlines():
             line = raw.strip()
@@ -166,15 +371,16 @@ def write_sanitized_keywords_file(
                 if right.strip().lower() in ("wake", "sleep", "stop"):
                     line = left.strip()
             if line:
-                sanitized_lines.append(line)
+                compiled_lines.append(_compile_keyword_line(line, model_dir))
 
     target_dir = Path(cache_dir).expanduser() if cache_dir is not None else DEFAULT_KWS_CACHE_DIR
-    digest = hashlib.sha1(str(src.resolve(strict=False)).encode("utf-8")).hexdigest()[:12]
+    cache_key = f"{src.resolve(strict=False)}|{model_dir.resolve(strict=False) if model_dir else ''}"
+    digest = hashlib.sha1(cache_key.encode("utf-8")).hexdigest()[:12]
     out_path = target_dir / f"sherpa_keywords_{digest}.txt"
-    content = ("\n".join(sanitized_lines) + "\n") if sanitized_lines else ""
+    content = ("\n".join(compiled_lines) + "\n") if compiled_lines else ""
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
-        tmp = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
+        tmp = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
         tmp.write_text(content, encoding="utf-8")
         os.replace(tmp, out_path)
         return out_path
@@ -182,6 +388,23 @@ def write_sanitized_keywords_file(
         fallback = src.parent / ".sherpa_keywords_runtime.txt"
         fallback.write_text(content, encoding="utf-8")
         return fallback
+
+
+def write_sanitized_keywords_file(
+    source_path: str | Path,
+    *,
+    cache_dir: Optional[Path] = None,
+    model_dir: Optional[Path] = None,
+) -> Path:
+    """
+    Write a sanitized (and optionally BPE-compiled) runtime copy of `keywords.txt` stripping
+    `#` comment lines and `| action` suffixes for `sherpa_onnx.KeywordSpotter`.
+    """
+    return _compile_runtime_keywords_file(
+        source_path,
+        model_dir=model_dir,
+        cache_dir=cache_dir,
+    )
 
 
 def _to_float32_mono(chunk: np.ndarray) -> np.ndarray:
@@ -262,8 +485,10 @@ class SherpaKWSDetector:
         self._ready: bool = False
         self._resolved_model_dir: Optional[Path] = None
         self._resolved_keywords_path: Optional[Path] = None
+        self._runtime_keywords_path: Optional[Path] = None
         self._rules: list[KeywordRule] = []
         self._action_lookup: dict[str, str] = {}
+        self._display_lookup: dict[str, str] = {}
         self._status_detail: str = "Disabled (sherpa-onnx KWS not loaded)"
         self._last_trigger_ts: float = -1e9
         self._last_keyword: str = ""
@@ -286,6 +511,10 @@ class SherpaKWSDetector:
         return self._resolved_keywords_path
 
     @property
+    def runtime_keywords_path(self) -> Optional[Path]:
+        return self._runtime_keywords_path
+
+    @property
     def resolved_model_dir(self) -> Optional[Path]:
         return self._resolved_model_dir
 
@@ -305,43 +534,69 @@ class SherpaKWSDetector:
             if not p.is_absolute() and self.base_dir is not None:
                 candidates.append(self.base_dir / p)
         else:
+            discovered = discover_kws_model_dir()
+            if discovered is not None:
+                return discovered
             if self.base_dir is not None:
                 candidates.append(self.base_dir / "models" / "sherpa-kws")
-            candidates.append(Path.home() / ".perla" / "models" / "sherpa-kws")
+                candidates.append(
+                    self.base_dir / "models" / "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+                )
 
         for cand in candidates:
             if _find_sherpa_model_files(cand) is not None:
                 return cand
         return None
 
-    def _build_action_lookup(self, rules: list[KeywordRule]) -> dict[str, str]:
-        lookup: dict[str, str] = {}
+    def _build_action_lookup(self, rules: list[KeywordRule]) -> tuple[dict[str, str], dict[str, str]]:
+        action_lookup: dict[str, str] = {}
+        display_lookup: dict[str, str] = {}
         for r in rules:
-            norm = " ".join(r.keyword.lower().split())
+            norm = _normalize_keyword_key(r.keyword)
             if norm:
-                lookup[norm] = r.action
-        return lookup
+                action_lookup[norm] = r.action
+                display_lookup[norm] = r.keyword
+                compact = re.sub(r"[^a-z0-9\s]", " ", norm)
+                compact = " ".join(compact.split())
+                if compact and compact not in action_lookup:
+                    action_lookup[compact] = r.action
+                    display_lookup[compact] = r.keyword
+        return action_lookup, display_lookup
 
     def _action_for_keyword(self, keyword: str) -> str:
-        norm = " ".join((keyword or "").lower().split())
+        norm = _normalize_keyword_key(keyword)
         if norm in self._action_lookup:
             return self._action_lookup[norm]
-        return classify_keyword_action(keyword)
+        compact = " ".join(re.sub(r"[^a-z0-9\s]", " ", norm).split())
+        if compact in self._action_lookup:
+            return self._action_lookup[compact]
+        return classify_keyword_action(norm or keyword)
+
+    def _resolve_display_keyword(self, raw_keyword: str) -> str:
+        norm = _normalize_keyword_key(raw_keyword)
+        if norm in self._display_lookup:
+            return self._display_lookup[norm]
+        compact = " ".join(re.sub(r"[^a-z0-9\s]", " ", norm).split())
+        if compact in self._display_lookup:
+            return self._display_lookup[compact]
+        if "▁" in raw_keyword:
+            return " ".join("".join(raw_keyword.split()).replace("▁", " ").split())
+        return raw_keyword.replace("_", " ").strip()
 
     def load(self) -> bool:
-        """Load `sherpa_onnx.KeywordSpotter` and parse `keywords.txt`; never fakes missing files."""
+        """Load `sherpa_onnx.KeywordSpotter` and compile `keywords.txt`; never fakes missing files."""
         self._ready = False
         self._spotter = None
         self._stream = None
         self._resolved_model_dir = None
+        self._runtime_keywords_path = None
 
-        # Always ensure starter keywords.txt exists and write a sanitized runtime copy for sherpa-onnx
+        # Always ensure starter keywords.txt exists and parse configured rules
         try:
             kw_path = ensure_keywords_file(self.keywords_file)
             self._resolved_keywords_path = kw_path
             self._rules = parse_keywords_file(kw_path)
-            self._action_lookup = self._build_action_lookup(self._rules)
-            runtime_kw_path = write_sanitized_keywords_file(kw_path)
+            self._action_lookup, self._display_lookup = self._build_action_lookup(self._rules)
         except OSError as exc:
             self._status_detail = f"sherpa-onnx KWS keywords file error ({exc})"
             logger.warning("%s", self._status_detail)
@@ -350,7 +605,7 @@ class SherpaKWSDetector:
         resolved_dir = self._resolve_model_dir()
         if resolved_dir is None:
             self._status_detail = (
-                f"sherpa-onnx KWS model directory not found ({self.model_dir or '~/.perla/models/sherpa-kws'}); "
+                f"sherpa-onnx KWS model directory not found ({self.model_dir or '~/.perla/models'}); "
                 "falling back"
             )
             logger.info("%s", self._status_detail)
@@ -362,6 +617,14 @@ class SherpaKWSDetector:
                 f"sherpa-onnx KWS model directory incomplete ({resolved_dir}); falling back"
             )
             logger.info("%s", self._status_detail)
+            return False
+
+        try:
+            runtime_kw_path = _compile_runtime_keywords_file(kw_path, model_dir=resolved_dir)
+            self._runtime_keywords_path = runtime_kw_path
+        except OSError as exc:
+            self._status_detail = f"sherpa-onnx KWS keywords compile error ({exc})"
+            logger.warning("%s", self._status_detail)
             return False
 
         try:
@@ -461,15 +724,16 @@ class SherpaKWSDetector:
             return SherpaKWSResult(triggered=False)
 
         if isinstance(raw_res, str):
-            keyword = raw_res.strip()
+            raw_keyword = raw_res.strip()
         else:
-            keyword = str(getattr(raw_res, "keyword", "") or "").strip()
+            raw_keyword = str(getattr(raw_res, "keyword", "") or "").strip()
 
-        if not keyword:
+        if not raw_keyword:
             return SherpaKWSResult(triggered=False)
 
         ts = time.monotonic() if now is None else float(now)
-        action = self._action_for_keyword(keyword)
+        action = self._action_for_keyword(raw_keyword)
+        keyword = self._resolve_display_keyword(raw_keyword)
 
         # Always reset stream after a spotted keyword so it doesn't repeat on subsequent frames
         if hasattr(self._spotter, "reset_stream"):

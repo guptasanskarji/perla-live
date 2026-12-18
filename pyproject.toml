@@ -48,6 +48,10 @@ dev = [
     "pytest-mock>=3.12",
     "ruff>=0.4.0",
 ]
+neural = [
+    "sherpa-onnx>=1.10.0",
+    "sentencepiece>=0.2.0",
+]
 
 [project.scripts]
 perla = "perla.live_pty:main"

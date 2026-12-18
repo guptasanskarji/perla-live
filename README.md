@@ -245,10 +245,18 @@ perla-bridge --config /path/to/config.yaml
 ### `perla-doctor` (Diagnostics, Voiceprint, Second Brain RAG, MCP Setup & Opt-In Autostart)
 
 ```bash
-# Full 18-check readiness & latency report (permissions, audio, STT/VAD/TTS, KWS/Voiceprint, Smart Turn, RAG, HUD, memory, MCP, bridge & logs)
+# Full 19-check readiness & latency report (permissions, audio, STT/VAD/TTS, KWS/Voiceprint, Smart Turn, RAG, HUD, memory, MCP, bridge & logs)
 perla-doctor
 perla-doctor --json
 perla-doctor --no-screen-check
+
+# Zero-Friction Neural Voice Pack (~55.9 MB, SHA-256 verified -> ~/.perla/models/, auto-discovered)
+# Installs: streaming KWS Zipformer (~17.6 MB), 3D-Speaker CAM++ voiceprint (~29.6 MB), Smart Turn v3.2 INT8 (~8.7 MB)
+perla-doctor --setup-models                        # Download & verify all 3 models (idempotent)
+perla-doctor --setup-models kws smart-turn         # Download specific model(s) only
+perla-doctor --setup-models --force                # Force re-download & re-verify
+# Optional Python runtime for sherpa-onnx KWS + CAM++ voiceprint (Smart Turn already runs on core onnxruntime):
+uv pip install -e ".[neural]"                      # or: pip install -e ".[neural]"
 
 # Owner Voiceprint Lock: record 3 short local voice samples (~/.perla/voiceprint.npy) or remove voiceprint
 perla-doctor --enroll-voice
@@ -350,9 +358,10 @@ Supports text queries, `.ogg` Opus voice notes (decoded via `ffmpeg` -> STT -> o
 
 Say `"diagnostics chalao"`, `"audio check karo"`, or `"run diagnostics"` anytime to run `perla-doctor` checks safely in-process and hear a concise spoken health summary of your mic, VAD, STT, TTS, and HUD.
 
-### 9. Zero-Training Custom KWS (`sherpa-onnx`) & Owner Voiceprint Lock (V2-1)
+### 9. Zero-Training Custom KWS (`sherpa-onnx`), Owner Voiceprint Lock & Model Provisioner (V2-1 / V3-1)
 
-- **Plain-Text Custom Keywords (`~/.perla/keywords.txt`)**: With `wake.kws_engine: "auto"` (or `"sherpa"`), Perla uses `sherpa-onnx` streaming keyword spotting when installed alongside a transducer model directory (`wake.sherpa_kws_model_dir` or `~/.perla/models/sherpa-kws`), gracefully falling back to `openWakeWord` or Silero VAD + Whisper. Edit `~/.perla/keywords.txt` with one phrase per line and optional `| wake`, `| sleep`, or `| stop` action overrides (starter entries: `Hey Perla`, `Perla sleep`, `Stop Perla`) — zero model retraining needed.
+- **1-Command Neural Voice Pack (`perla-doctor --setup-models`, ~55.9 MB, SHA-256 Verified)**: Automatically downloads, SHA-256 verifies, and extracts all three local neural models into `~/.perla/models/` (auto-discovered by `SherpaKWSDetector`, `OwnerVoiceprintVerifier`, and `SmartTurnDetector` even when `config.yaml` model paths are `null` — or click **Activate Neural Pack** in the Dashboard **Neural Voice Models** card). Install optional `sherpa-onnx` + `sentencepiece` via `pip install -e ".[neural]"` (`uv pip install -e ".[neural]"`).
+- **Plain-Text Custom Keywords (`~/.perla/keywords.txt`) + Automatic BPE Compiler**: With `wake.kws_engine: "auto"` (or `"sherpa"`), Perla uses `sherpa-onnx` streaming keyword spotting when installed alongside a transducer model directory (`wake.sherpa_kws_model_dir` or auto-discovered `~/.perla/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01`), automatically compiling plain-text phrases (`Hey Perla`, `Perla sleep`, `Stop Perla`) into SentencePiece BPE tokens (`bpe.model` / `tokens.txt`), and gracefully falling back to `openWakeWord` or Silero VAD + Whisper. Edit `~/.perla/keywords.txt` with one phrase per line and optional `| wake`, `| sleep`, or `| stop` action overrides — zero model retraining needed.
 - **100% Local Owner Voiceprint Lock (`~/.perla/voiceprint.npy`)**: Stops TV, YouTube, or roommates from hijacking Perla. Uses `sherpa-onnx` **3D-Speaker CAM++ ONNX** (`wake.voiceprint_model_path`) when configured, with an automatic zero-extra-dependency offline pure-NumPy **DSP MFCC + pitch** speaker embedding fallback:
   ```bash
   perla-doctor --enroll-voice       # Records 3 short local voice samples -> ~/.perla/voiceprint.npy (0600)

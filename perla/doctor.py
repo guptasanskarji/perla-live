@@ -36,6 +36,12 @@ from perla.stt.smart_turn import SmartTurnDetector
 from perla.utils.autostart import install_autostart, uninstall_autostart
 from perla.utils.latency import LatencyProfiler
 from perla.utils.logging_manager import get_log_health
+from perla.utils.model_provisioner import (
+    discover_kws_model_dir,
+    discover_voiceprint_model_path,
+    get_models_dir,
+    provision_models,
+)
 from perla.utils.notes_timers import NotesAndTimersManager
 from perla.utils.screen import capture_screen
 from perla.vision.documents import is_sensitive_document_path
@@ -73,6 +79,18 @@ def _check_apple_foundation_models(base_dir: Path) -> dict[str, Any]:
 
 def _check_kws_and_voiceprint(cfg: PerlaConfig) -> dict[str, Any]:
     sherpa_installed = importlib.util.find_spec("sherpa_onnx") is not None
+    kws_dir = (
+        Path(cfg.wake.sherpa_kws_model_dir).expanduser()
+        if cfg.wake.sherpa_kws_model_dir
+        else discover_kws_model_dir()
+    )
+    kws_model_ready = bool(kws_dir is not None and kws_dir.is_dir())
+    vp_model_path = (
+        Path(cfg.wake.voiceprint_model_path).expanduser()
+        if cfg.wake.voiceprint_model_path
+        else discover_voiceprint_model_path()
+    )
+    vp_model_ready = bool(vp_model_path is not None and vp_model_path.is_file())
     vp = OwnerVoiceprintVerifier(
         voiceprint_path=cfg.wake.voiceprint_path,
         enabled=cfg.wake.voiceprint_enabled,
@@ -88,9 +106,11 @@ def _check_kws_and_voiceprint(cfg: PerlaConfig) -> dict[str, Any]:
     else:
         vp_str = "not enrolled (run `perla-doctor --enroll-voice`)"
 
+    kws_model_lbl = kws_dir.name if kws_model_ready and kws_dir is not None else "missing (run `perla-doctor --setup-models`)"
+    vp_model_lbl = "ready" if vp_model_ready else "optional"
     kws_str = (
         f"engine={cfg.wake.kws_engine}, sherpa-onnx={'installed' if sherpa_installed else 'optional'}, "
-        f"keywords={cfg.wake.keywords_file}"
+        f"kws_model={kws_model_lbl}, cam++={vp_model_lbl}, keywords={cfg.wake.keywords_file}"
     )
     return {
         "name": "Custom KWS & Voiceprint",
@@ -98,6 +118,62 @@ def _check_kws_and_voiceprint(cfg: PerlaConfig) -> dict[str, Any]:
         "detail": f"{kws_str} | voiceprint: {vp_str}",
         "fix": "",
     }
+
+
+def _setup_models_cli(
+    keys: list[str] | None,
+    *,
+    models_dir: Path | None = None,
+    force: bool = False,
+    allow_http_localhost: bool = False,
+    specs: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Download and SHA-256 verify Perla's neural voice models into `~/.perla/models/`."""
+    target_dir = get_models_dir(models_dir)
+    last_stage: dict[str, str] = {}
+
+    def _progress(ev: dict[str, Any]) -> None:
+        key = str(ev.get("key") or "")
+        stage = str(ev.get("stage") or "")
+        if stage == "downloading":
+            pct = int(ev.get("percent") or 0)
+            bucket = f"dl-{pct // 25}"
+            if last_stage.get(key) == bucket:
+                return
+            last_stage[key] = bucket
+            print(f"  [{key}] {ev.get('message', '')} ({pct}%)")
+        elif stage in ("extracting", "verifying"):
+            if last_stage.get(key) != stage:
+                last_stage[key] = stage
+                print(f"  [{key}] {ev.get('message', '')}")
+
+    try:
+        results = provision_models(
+            keys or None,
+            models_dir=target_dir,
+            force=force,
+            on_progress=_progress,
+            specs=specs,
+            allow_http_localhost=allow_http_localhost,
+        )
+    except ValueError as exc:
+        return False, str(exc)
+
+    lines = [f"Perla Neural Model Provisioner -> {target_dir}"]
+    all_ok = True
+    for r in results:
+        tag = "OK  " if r.ok else "FAIL"
+        if not r.ok:
+            all_ok = False
+        lines.append(f"[{tag}] {r.key} ({r.status}): {r.message}")
+
+    sherpa_installed = importlib.util.find_spec("sherpa_onnx") is not None
+    if all_ok and not sherpa_installed:
+        lines.append(
+            "Tip: Install optional neural runtime for KWS & CAM++ voiceprint: "
+            'uv pip install -e ".[neural]" (Smart Turn ONNX already works out-of-the-box on onnxruntime)'
+        )
+    return all_ok, "\n".join(lines)
 
 
 def _enroll_voice_cli(
@@ -1068,9 +1144,25 @@ def main() -> None:
         default=None,
         help="Add a local folder to rag.folders in config.yaml and incrementally index it for Second Brain RAG",
     )
+    parser.add_argument(
+        "--setup-models",
+        nargs="*",
+        metavar="MODEL",
+        default=None,
+        help="Download & SHA-256 verify neural voice models into ~/.perla/models/ (kws, voiceprint, smart-turn; default: all)",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-download and overwrite already installed models (used with --setup-models)",
+    )
     args = parser.parse_args()
 
     cfg_path = Path(args.config)
+    if args.setup_models is not None:
+        ok, msg = _setup_models_cli(args.setup_models, force=args.force)
+        print(msg)
+        sys.exit(0 if ok else 1)
     if args.index_folder:
         ok, msg = _index_folder_cli(cfg_path, args.index_folder)
         print(msg)

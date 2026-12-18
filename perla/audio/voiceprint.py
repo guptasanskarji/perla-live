@@ -17,6 +17,8 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
+from perla.utils.model_provisioner import discover_voiceprint_model_path
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_VOICEPRINT_PATH = Path.home() / ".perla" / "voiceprint.npy"
@@ -280,10 +282,10 @@ class OwnerVoiceprintVerifier:
         self._load_cached_voiceprint()
 
     def _resolve_sherpa_model(self) -> Optional[Path]:
-        if not self.sherpa_model_path:
-            return None
-        p = Path(self.sherpa_model_path).expanduser()
-        return p if p.is_file() else None
+        if self.sherpa_model_path:
+            p = Path(self.sherpa_model_path).expanduser()
+            return p if p.is_file() else None
+        return discover_voiceprint_model_path()
 
     def _ensure_sherpa_extractor(self) -> Any:
         if self._sherpa_checked:

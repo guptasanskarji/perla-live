@@ -48,6 +48,12 @@ from perla.proactive.automations import PersonalAutomationManager
 from perla.rag import DEFAULT_RAG_DB_PATH, SecondBrainIndex
 from perla.utils.latency import LatencyProfiler
 from perla.utils.logging_manager import SECRET_PATTERNS
+from perla.utils.model_provisioner import (
+    get_models_dir,
+    get_models_status,
+    normalize_model_keys,
+    provision_models,
+)
 from perla.web.ui_html import render_dashboard_html
 
 logger = logging.getLogger(__name__)
@@ -83,6 +89,7 @@ class DashboardPaths:
     rag_db_path: Optional[Path] = None
     telegram_chat_path: Optional[Path] = None
     automations_path: Optional[Path] = None
+    models_dir: Optional[Path] = None
     agy_brain_dir: Optional[Path] = None
     claude_projects_dir: Optional[Path] = None
 
@@ -108,6 +115,7 @@ class DashboardPaths:
             else DEFAULT_RAG_DB_PATH,
             telegram_chat_path=telegram_mod.DEFAULT_TELEGRAM_CHAT_PATH,
             automations_path=automations_mod.DEFAULT_AUTOMATIONS_PATH,
+            models_dir=get_models_dir(),
         )
 
 
@@ -250,6 +258,7 @@ class DashboardServer:
         heartbeat_interval_s: float = 5.0,
         session_watcher: Optional[MultiSessionManager] = None,
         automations: Optional[PersonalAutomationManager] = None,
+        provision_models_fn: Optional[Callable[..., list[Any]]] = None,
     ) -> None:
         self.config_path = (
             Path(config_path)
@@ -261,11 +270,18 @@ class DashboardServer:
         self.paths = paths if paths is not None else DashboardPaths.from_config(self.config_path, self.config)
         self._requested_port = int(port)
         self._doctor_fn = doctor_fn
+        self._provision_models_fn = provision_models_fn or provision_models
         self._heartbeat_interval_s = max(0.2, float(heartbeat_interval_s))
         self.csrf_token: str = secrets.token_urlsafe(32)
 
         self._lock = threading.Lock()
         self._rag_lock = threading.Lock()
+        self._models_lock = threading.Lock()
+        self._models_downloading: bool = False
+        self._models_progress: dict[str, Any] = {}
+        self._models_last_results: list[dict[str, Any]] = []
+        self._models_last_error: str = ""
+        self._models_thread: Optional[threading.Thread] = None
         self._owns_session_watcher: bool = session_watcher is None
         self._automations: Optional[PersonalAutomationManager] = automations
         self._session_watcher: MultiSessionManager = (
@@ -827,6 +843,124 @@ class DashboardServer:
         msg = self._session_watcher.unwatch_session()
         return HTTPStatus.OK, {"ok": True, "message": msg, **self._get_sessions(limit=10)}
 
+    def _get_models_dir(self) -> Path:
+        if self.paths.models_dir is not None:
+            return Path(self.paths.models_dir).expanduser()
+        return get_models_dir()
+
+    def _get_models(self) -> dict[str, Any]:
+        mdir = self._get_models_dir()
+        items = get_models_status(models_dir=mdir)
+        with self._models_lock:
+            downloading = bool(self._models_downloading)
+            progress = dict(self._models_progress)
+            last_results = list(self._models_last_results)
+            last_error = str(self._models_last_error)
+        return {
+            "models_dir": str(mdir),
+            "downloading": downloading,
+            "progress": progress,
+            "last_results": last_results,
+            "last_error": last_error,
+            "models": items,
+        }
+
+    def _start_models_setup(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        raw_keys = payload.get("models")
+        if raw_keys is None:
+            raw_keys = payload.get("keys")
+        if isinstance(raw_keys, str):
+            raw_list: Optional[list[str]] = [raw_keys]
+        elif isinstance(raw_keys, list):
+            raw_list = [str(k) for k in raw_keys if str(k).strip()]
+        elif raw_keys is None:
+            raw_list = None
+        else:
+            return HTTPStatus.BAD_REQUEST, {"error": "Expected 'models' to be a list or string."}
+
+        try:
+            selected_keys = normalize_model_keys(raw_list)
+        except ValueError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+
+        force = bool(payload.get("force", False))
+        target_dir = self._get_models_dir()
+
+        with self._models_lock:
+            if self._models_downloading:
+                return (
+                    HTTPStatus.CONFLICT,
+                    {"error": "Model download already in progress.", "downloading": True},
+                )
+            self._models_downloading = True
+            self._models_last_error = ""
+            self._models_last_results = []
+            self._models_progress = {
+                "stage": "starting",
+                "keys": list(selected_keys),
+                "percent": 0,
+                "message": "Starting neural model provisioning...",
+            }
+
+        def _on_progress(ev: dict[str, Any]) -> None:
+            with self._models_lock:
+                self._models_progress = dict(ev)
+
+        def _worker() -> None:
+            try:
+                results = self._provision_models_fn(
+                    selected_keys,
+                    models_dir=target_dir,
+                    force=force,
+                    on_progress=_on_progress,
+                    cancel_event=self._stop_event,
+                )
+                serialized = [
+                    r.to_dict() if hasattr(r, "to_dict") else dict(r)
+                    for r in (results or [])
+                ]
+                failures = [r for r in serialized if not r.get("ok")]
+                with self._models_lock:
+                    self._models_last_results = serialized
+                    self._models_last_error = (
+                        "; ".join(str(f.get("message") or "failed") for f in failures)
+                        if failures
+                        else ""
+                    )
+                    self._models_progress = {
+                        "stage": "error" if failures else "done",
+                        "percent": 100 if not failures else 0,
+                        "message": (
+                            self._models_last_error
+                            if failures
+                            else f"Ready ({len(serialized)} model(s) verified)"
+                        ),
+                    }
+            except Exception as exc:
+                logger.warning("Background model setup failed: %s", exc)
+                with self._models_lock:
+                    self._models_last_error = str(exc)
+                    self._models_progress = {
+                        "stage": "error",
+                        "percent": 0,
+                        "message": str(exc),
+                    }
+            finally:
+                with self._models_lock:
+                    self._models_downloading = False
+
+        worker = threading.Thread(target=_worker, name="perla-models-setup", daemon=True)
+        with self._models_lock:
+            self._models_thread = worker
+        worker.start()
+        return HTTPStatus.ACCEPTED, {
+            "ok": True,
+            "started": True,
+            "downloading": True,
+            "keys": selected_keys,
+            "models_dir": str(target_dir),
+        }
+
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         dash = self
 
@@ -973,6 +1107,9 @@ class DashboardServer:
                         limit = 10
                     self._send_json(HTTPStatus.OK, dash._get_sessions(limit=limit))
                     return
+                if route == "/api/models":
+                    self._send_json(HTTPStatus.OK, dash._get_models())
+                    return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})
 
@@ -1052,6 +1189,10 @@ class DashboardServer:
                     status, data = dash._unwatch_session()
                     self._send_json(status, data)
                     return
+                if route == "/api/models/setup":
+                    status, data = dash._start_models_setup(body)
+                    self._send_json(status, data)
+                    return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})
 
@@ -1111,6 +1252,10 @@ class DashboardServer:
     def stop(self) -> None:
         """Shut down the local dashboard server cleanly."""
         self._stop_event.set()
+        with self._models_lock:
+            models_thread = self._models_thread
+        if models_thread is not None and models_thread.is_alive():
+            models_thread.join(timeout=2.0)
         if self._owns_session_watcher and self._session_watcher is not None:
             try:
                 self._session_watcher.stop(timeout=2.0)
