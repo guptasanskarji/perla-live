@@ -64,18 +64,56 @@ class AudioCapture:
         self._queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=self.max_queue_chunks)
         self._lock = threading.Lock()
         self._queue_lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
         self._stream: Optional[sd.InputStream] = None
         self._aec_proc: Optional[subprocess.Popen[bytes]] = None
         self._aec_thread: Optional[threading.Thread] = None
         self._stop_aec = threading.Event()
         self._using_hardware_aec: bool = False
+        self._started: bool = False
+        self._start_ts: float = 0.0
+        self._last_chunk_ts: float = 0.0
 
     @property
     def using_hardware_aec(self) -> bool:
         return self._using_hardware_aec
 
-    def _enqueue_chunk(self, chunk: np.ndarray) -> None:
+    @property
+    def is_running(self) -> bool:
+        """Return True while an active PortAudio stream or live hardware AEC subprocess/reader is running."""
+        with self._lifecycle_lock:
+            stream = self._stream
+            proc = self._aec_proc
+            thread = self._aec_thread
+        if stream is not None:
+            try:
+                return bool(getattr(stream, "active", True))
+            except Exception:
+                return False
+        if proc is not None:
+            return proc.poll() is None and thread is not None and thread.is_alive()
+        return False
+
+    def is_stalled(self, max_silence_seconds: float = 4.0) -> bool:
+        """Return True when capture was started but stopped running or delivered no chunks recently."""
+        with self._lifecycle_lock:
+            if not self._started:
+                return False
+            running = self.is_running
+            start_ts = self._start_ts
+        if not running:
+            return True
         with self._queue_lock:
+            last_chunk_ts = self._last_chunk_ts
+        ref_ts = max(start_ts, last_chunk_ts)
+        if ref_ts <= 0.0:
+            return False
+        return (time.monotonic() - ref_ts) > max(0.0, float(max_silence_seconds))
+
+    def _enqueue_chunk(self, chunk: np.ndarray) -> None:
+        now = time.monotonic()
+        with self._queue_lock:
+            self._last_chunk_ts = now
             try:
                 self._queue.put_nowait(chunk)
             except queue.Full:
@@ -242,35 +280,59 @@ class AudioCapture:
 
     def start(self) -> None:
         """Start microphone capture (macOS VoiceProcessingIO hardware AEC when on speakers, else PortAudio)."""
-        if self._stream is not None or self._aec_proc is not None:
-            return
+        with self._lifecycle_lock:
+            if self.is_running:
+                return
+            if self._stream is not None or self._aec_proc is not None or self._aec_thread is not None:
+                self.stop()
 
-        self.drain()
-        if self._should_use_hardware_aec() and self._start_hardware_aec():
-            return
+            self.drain()
+            with self._queue_lock:
+                self._last_chunk_ts = 0.0
+            self._start_ts = time.monotonic()
+            if self._should_use_hardware_aec() and self._start_hardware_aec():
+                self._started = True
+                return
 
-        dev = self._resolve_input_device()
-        hw_rate = self.sample_rate
-        try:
-            info = sd.query_devices(dev, kind="input")
-            default_sr = int(round(float(info.get("default_samplerate", self.sample_rate))))
-            if default_sr > 0:
-                hw_rate = default_sr
-        except Exception as exc:
-            logger.debug("Falling back to %d Hz capture rate: %s", self.sample_rate, exc)
+            dev = self._resolve_input_device()
+            hw_rate = self.sample_rate
+            try:
+                info = sd.query_devices(dev, kind="input")
+                default_sr = int(round(float(info.get("default_samplerate", self.sample_rate))))
+                if default_sr > 0:
+                    hw_rate = default_sr
+            except Exception as exc:
+                logger.debug("Falling back to %d Hz capture rate: %s", self.sample_rate, exc)
 
-        self._hw_sample_rate = hw_rate
-        self._using_hardware_aec = False
-        self._stream = sd.InputStream(
-            device=dev,
-            samplerate=hw_rate,
-            channels=self.channels,
-            dtype="int16",
-            blocksize=0,
-            callback=self._audio_callback,
-        )
-        self._stream.start()
-        logger.info("AudioCapture started via PortAudio (device=%s, hw_rate=%d -> %d Hz)", dev, hw_rate, self.sample_rate)
+            self._hw_sample_rate = hw_rate
+            self._using_hardware_aec = False
+            stream = sd.InputStream(
+                device=dev,
+                samplerate=hw_rate,
+                channels=self.channels,
+                dtype="int16",
+                blocksize=0,
+                callback=self._audio_callback,
+            )
+            try:
+                self._start_ts = time.monotonic()
+                stream.start()
+            except Exception:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+                self._started = False
+                raise
+            self._stream = stream
+            self._started = True
+            logger.info("AudioCapture started via PortAudio (device=%s, hw_rate=%d -> %d Hz)", dev, hw_rate, self.sample_rate)
+
+    def restart(self) -> None:
+        """Thread-safely stop and restart audio capture to recover from mute, sleep, or route changes."""
+        with self._lifecycle_lock:
+            self.stop()
+            self.start()
 
     def read_chunk(self, timeout: float = 0.0) -> Optional[np.ndarray]:
         """Pop the next fixed-size ``int16`` chunk, or return ``None`` if unavailable."""
@@ -315,51 +377,56 @@ class AudioCapture:
 
     def stop(self) -> None:
         """Stop and close the active AEC subprocess or PortAudio input stream cleanly."""
-        self._stop_aec.set()
-        proc = self._aec_proc
-        self._aec_proc = None
-        self._using_hardware_aec = False
-        if proc is not None:
-            try:
-                if proc.stdin:
-                    proc.stdin.close()
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=0.8)
-            except Exception:
+        with self._lifecycle_lock:
+            self._started = False
+            self._start_ts = 0.0
+            self._stop_aec.set()
+            proc = self._aec_proc
+            self._aec_proc = None
+            self._using_hardware_aec = False
+            if proc is not None:
                 try:
-                    proc.terminate()
-                    proc.wait(timeout=0.3)
+                    if proc.stdin:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=0.8)
                 except Exception:
                     try:
-                        proc.kill()
-                        proc.wait(timeout=0.5)
+                        proc.terminate()
+                        proc.wait(timeout=0.3)
                     except Exception:
-                        pass
-            try:
-                if proc.stdout:
-                    proc.stdout.close()
-            except Exception:
-                pass
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=0.5)
+                        except Exception:
+                            pass
+                try:
+                    if proc.stdout:
+                        proc.stdout.close()
+                except Exception:
+                    pass
 
-        thread = self._aec_thread
-        self._aec_thread = None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=0.5)
+            thread = self._aec_thread
+            self._aec_thread = None
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=0.5)
 
-        stream = self._stream
-        self._stream = None
-        if stream is not None:
-            try:
-                stream.stop()
-            except Exception:
-                pass
-            try:
-                stream.close()
-            except Exception:
-                pass
-        self.drain()
+            stream = self._stream
+            self._stream = None
+            if stream is not None:
+                try:
+                    stream.stop()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            self.drain()
+            with self._queue_lock:
+                self._last_chunk_ts = 0.0
 
     @staticmethod
     def check_microphone() -> tuple[bool, str]:

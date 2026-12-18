@@ -630,6 +630,7 @@ class PerlaLivePTY:
         self._tts_fetching = threading.Event()
         self._barge_in_event = threading.Event()
         self._muted_event = threading.Event()
+        self._capture_needs_restart = threading.Event()
         self._ptt_event = threading.Event()
         self._follow_up_event = threading.Event()
         self._brain_cancel_event = threading.Event()
@@ -1161,15 +1162,52 @@ class PerlaLivePTY:
     def is_muted(self) -> bool:
         return self._muted_event.is_set()
 
+    def _reset_wake_detectors(self) -> None:
+        """Reset streaming VAD and KWS state cleanly (safe on mock objects)."""
+        try:
+            self.vad.reset()
+        except Exception:
+            pass
+        if hasattr(self.kws, "reset"):
+            try:
+                self.kws.reset()
+            except Exception:
+                pass
+
+    def _restart_capture_safely(self, reason: str) -> bool:
+        """Restart microphone capture cleanly on the voice thread (with fallback for mocks)."""
+        self._reset_wake_detectors()
+        try:
+            if hasattr(self.capture, "restart"):
+                self.capture.restart()
+            else:
+                self.capture.stop()
+                self.capture.start()
+            self.capture.drain()
+            if reason == "unmute":
+                logger.info("AudioCapture restarted after unmute")
+            elif reason == "stalled":
+                logger.warning("AudioCapture restarted after stall")
+            else:
+                logger.info("AudioCapture restarted (%s)", reason)
+            log_event("capture_restarted", reason=reason)
+            return True
+        except Exception as exc:
+            logger.warning("AudioCapture restart failed (%s): %s", reason, exc)
+            log_event("capture_restart_failed", level="WARNING", reason=reason, error=str(exc))
+            return False
+
     def toggle_mute(self, muted: Optional[bool] = None) -> bool:
         """Toggle or explicitly set global Perla mute (pauses mic + stops TTS)."""
         target = (not self._muted_event.is_set()) if muted is None else bool(muted)
         if target:
             self._muted_event.set()
+            self._capture_needs_restart.clear()
             self._disarm_barge_in()
             self._reset_turn_timing()
             self._consecutive_empty_follow_ups = 0
             self._follow_up_event.clear()
+            self._barge_in_audio = None
             self._barge_in_event.set()
             self._brain_cancel_event.set()
             self._cancel_backchannel()
@@ -1180,8 +1218,20 @@ class PerlaLivePTY:
             self._hud("muted", "Perla · Muted", "Press ⌥⇧M or click menu bar to unmute")
             logger.info("Perla muted")
         else:
-            self._muted_event.clear()
             self._barge_in_event.clear()
+            self._brain_cancel_event.clear()
+            self._follow_up_event.clear()
+            self._barge_in_audio = None
+            self._consecutive_empty_follow_ups = 0
+            self._reset_wake_detectors()
+            if (
+                self._is_speaking.is_set()
+                and not bool(getattr(self.playback, "is_playing", False))
+                and not self._tts_fetching.is_set()
+            ):
+                self._is_speaking.clear()
+            self._capture_needs_restart.set()
+            self._muted_event.clear()
             self.capture.drain()
             self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}" · ⌥⇧M mute')
             logger.info("Perla unmuted")
@@ -1190,7 +1240,15 @@ class PerlaLivePTY:
     def trigger_push_to_talk(self) -> None:
         """Start listening immediately via ⌥Space hotkey without needing 'Hey Perla'."""
         if self._muted_event.is_set():
+            self._reset_wake_detectors()
+            self._capture_needs_restart.set()
             self._muted_event.clear()
+        if (
+            self._is_speaking.is_set()
+            and not bool(getattr(self.playback, "is_playing", False))
+            and not self._tts_fetching.is_set()
+        ):
+            self._is_speaking.clear()
         self._disarm_barge_in()
         self._reset_turn_timing()
         self._consecutive_empty_follow_ups = 0
@@ -2711,9 +2769,9 @@ class PerlaLivePTY:
             )
         )
 
-    def _monitor_barge_in(self) -> None:
+    def _monitor_barge_in(self, *, stale_timeout: float = 2.0) -> None:
         """While Perla speaks, watch mic for user speech (adaptive echo-safe on MacBook Speakers)."""
-        if self._barge_in_event.is_set():
+        if self._barge_in_event.is_set() or self._muted_event.is_set():
             return
         conv = self.config.conversation
         on_speakers = is_using_builtin_speakers()
@@ -2727,12 +2785,41 @@ class PerlaLivePTY:
         pre_roll: list[np.ndarray] = []
         max_pre_roll = max(4, conv.barge_in_frames + 3)
         self.vad.reset()
+        inactive_since: Optional[float] = None
+        stale_limit = max(0.0, float(stale_timeout))
 
         while (
             self._is_speaking.is_set()
             and not self._stop_event.is_set()
             and not self._barge_in_event.is_set()
+            and not self._muted_event.is_set()
         ):
+            is_inactive = (
+                not self._barge_in_armed.is_set()
+                and not self._tts_fetching.is_set()
+                and self._current_tts_rms <= 0.0
+                and not bool(getattr(self.playback, "is_playing", False))
+            )
+            if is_inactive:
+                now_ts = time.monotonic()
+                if inactive_since is None:
+                    inactive_since = now_ts
+                elif (now_ts - inactive_since) > stale_limit:
+                    elapsed_inactive = now_ts - inactive_since
+                    logger.warning(
+                        "Clearing stale _is_speaking state in barge-in monitor after %.2fs of inactive playback",
+                        elapsed_inactive,
+                    )
+                    log_event(
+                        "stale_speaking_cleared",
+                        level="WARNING",
+                        elapsed_s=round(elapsed_inactive, 2),
+                    )
+                    self._is_speaking.clear()
+                    return
+            else:
+                inactive_since = None
+
             chunk = self.capture.read_chunk()
             if chunk is None:
                 time.sleep(0.01)
@@ -2793,14 +2880,33 @@ class PerlaLivePTY:
         self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}" · ⌥⇧M mute')
         wake_pre_roll: list[np.ndarray] = []
         idle_silence_chunks = 0
+        was_muted = False
+        last_capture_restart_ts = -1e9
 
         while not self._stop_event.is_set():
             try:
                 if self._muted_event.is_set():
-                    wake_pre_roll.clear()
-                    self.capture.drain()
+                    if not was_muted:
+                        was_muted = True
+                        wake_pre_roll.clear()
+                        idle_silence_chunks = 0
+                        self._reset_wake_detectors()
+                        try:
+                            self.capture.stop()
+                        except Exception as exc:
+                            logger.debug("AudioCapture stop on mute ignored error: %s", exc)
                     time.sleep(0.08)
                     continue
+
+                restarted_this_iter = False
+                if was_muted or self._capture_needs_restart.is_set():
+                    was_muted = False
+                    self._capture_needs_restart.clear()
+                    wake_pre_roll.clear()
+                    idle_silence_chunks = 0
+                    if self._restart_capture_safely(reason="unmute"):
+                        last_capture_restart_ts = time.monotonic()
+                    restarted_this_iter = True
 
                 cfg = self.config
                 wake_cfg = cfg.wake
@@ -2822,6 +2928,17 @@ class PerlaLivePTY:
                     idle_silence_chunks = 0
                     self._ptt_event.clear()
                     self._barge_in_event.clear()
+                    if not restarted_this_iter and (
+                        self._capture_needs_restart.is_set()
+                        or (
+                            hasattr(self.capture, "is_running")
+                            and getattr(self.capture, "_started", True)
+                            and not self.capture.is_running
+                        )
+                    ):
+                        self._capture_needs_restart.clear()
+                        if self._restart_capture_safely(reason="ptt"):
+                            last_capture_restart_ts = time.monotonic()
                     if not is_using_builtin_speakers():
                         self.cues.play_wake(blocking=False)
                     self.capture.drain()
@@ -2932,6 +3049,16 @@ class PerlaLivePTY:
                 #    Mode B: Automatic fallback -> 320ms pre-roll + auto-resetting Silero VAD + Whisper wake
                 chunk = self.capture.read_chunk()
                 if chunk is None:
+                    if (
+                        hasattr(self.capture, "is_stalled")
+                        and self.capture.is_stalled(max_silence_seconds=5.0)
+                        and (time.monotonic() - last_capture_restart_ts) >= 8.0
+                    ):
+                        logger.warning("AudioCapture stalled in standby; restarting capture")
+                        last_capture_restart_ts = time.monotonic()
+                        wake_pre_roll.clear()
+                        idle_silence_chunks = 0
+                        self._restart_capture_safely(reason="stalled")
                     time.sleep(0.01)
                     continue
 
