@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from perla.actions.safety import SafetyGate
+from perla.utils.subprocess_utils import win_no_window_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -324,6 +325,7 @@ def get_battery_status() -> tuple[bool, str]:
                 capture_output=True,
                 text=True,
                 timeout=3.0,
+                **win_no_window_kwargs(),
             )
             raw = (proc.stdout or "").strip()
             if proc.returncode == 0 and raw:
@@ -788,7 +790,7 @@ class InstantCommandEngine:
         if k_low in key_codes:
             script = f'tell application "System Events" to key code {key_codes[k_low]}{using_clause}'
         else:
-            safe_k = key.replace('"', '\\"')
+            safe_k = key.replace("\\", "\\\\").replace('"', '\\"')
             script = f'tell application "System Events" to keystroke "{safe_k}"{using_clause}'
         return self._run_osascript(script)
 
@@ -1090,6 +1092,7 @@ class InstantCommandEngine:
                 capture_output=True,
                 text=True,
                 timeout=3.0,
+                **win_no_window_kwargs(),
             )
             if proc.returncode == 0:
                 return True, "Dark mode ON kar diya." if enabled else "Light mode ON kar diya."
@@ -1110,6 +1113,7 @@ class InstantCommandEngine:
                 capture_output=True,
                 text=True,
                 timeout=3.0,
+                **win_no_window_kwargs(),
             )
             if proc.returncode == 0:
                 return True, "Brightness badha di." if direction == "up" else "Brightness kam kar di."

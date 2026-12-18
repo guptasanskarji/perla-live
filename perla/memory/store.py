@@ -10,6 +10,7 @@ Storage layout (default ``~/.perla/memory/``):
 from __future__ import annotations
 
 import logging
+import os
 import re
 import sqlite3
 import threading
@@ -282,6 +283,16 @@ class MemoryResult:
     speak: bool = True
 
 
+def _is_missing_fts5_error(exc: sqlite3.OperationalError) -> bool:
+    """Return True only when FTS5 module/table is genuinely absent (NOT on transient lock errors)."""
+    msg = str(exc).lower()
+    return (
+        "no such module: fts5" in msg
+        or "no such table: memories_fts" in msg
+        or "fts5" in msg and "unavailable" in msg
+    )
+
+
 class PersonalMemoryManager:
     """
     Persistent local personal memory stored as human-editable Markdown + SQLite FTS5 index.
@@ -305,6 +316,11 @@ class PersonalMemoryManager:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+        except sqlite3.OperationalError:
+            pass
         return conn
 
     def _init_schema(self, conn: sqlite3.Connection) -> None:
@@ -328,8 +344,9 @@ class PersonalMemoryManager:
                     """
                 )
                 self._fts5_available = True
-            except sqlite3.OperationalError:
-                self._fts5_available = False
+            except sqlite3.OperationalError as exc:
+                if _is_missing_fts5_error(exc):
+                    self._fts5_available = False
         self._semantic.ensure_schema(conn)
         conn.commit()
 
@@ -352,7 +369,11 @@ class PersonalMemoryManager:
             date_part = str(row["created_at"])[:10]
             lines.append(f"- [{date_part}] {row['fact']}")
         content = "\n".join(lines) + "\n"
-        self.memory_path.write_text(content, encoding="utf-8")
+        tmp_path = self.memory_path.with_name(
+            f".{self.memory_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        tmp_path.write_text(content, encoding="utf-8")
+        os.replace(tmp_path, self.memory_path)
 
     def _append_daily_log(self, verb: str, fact: str, now: Optional[datetime] = None) -> None:
         ts = now or datetime.now()
@@ -455,8 +476,9 @@ class PersonalMemoryManager:
                 ).fetchall()
                 if rows:
                     return [int(r["id"]) for r in rows]
-            except sqlite3.OperationalError:
-                self._fts5_available = False
+            except sqlite3.OperationalError as exc:
+                if _is_missing_fts5_error(exc):
+                    self._fts5_available = False
 
         # LIKE fallback (when FTS5 unavailable or substring-only topic match)
         search_terms = keywords or ([clean_raw] if len(clean_raw) >= 2 else [])
@@ -733,8 +755,9 @@ class PersonalMemoryManager:
                                 "INSERT INTO memories_fts (rowid, fact) VALUES (?, ?)",
                                 (row_id, fact),
                             )
-                        except sqlite3.OperationalError:
-                            self._fts5_available = False
+                        except sqlite3.OperationalError as exc:
+                            if _is_missing_fts5_error(exc):
+                                self._fts5_available = False
                     if row_id is not None:
                         self._semantic.upsert_vector(conn, int(row_id), fact)
                     conn.commit()
@@ -806,8 +829,9 @@ class PersonalMemoryManager:
                 if self._has_fts5_table(conn):
                     try:
                         conn.execute("DELETE FROM memories_fts")
-                    except sqlite3.OperationalError:
-                        self._fts5_available = False
+                    except sqlite3.OperationalError as exc:
+                        if _is_missing_fts5_error(exc):
+                            self._fts5_available = False
                 try:
                     conn.execute("DELETE FROM memory_vectors")
                 except sqlite3.OperationalError:
@@ -832,8 +856,9 @@ class PersonalMemoryManager:
                                 "INSERT INTO memories_fts (rowid, fact) VALUES (?, ?)",
                                 (row_id, fact),
                             )
-                        except sqlite3.OperationalError:
-                            self._fts5_available = False
+                        except sqlite3.OperationalError as exc:
+                            if _is_missing_fts5_error(exc):
+                                self._fts5_available = False
                     if row_id is not None:
                         self._semantic.upsert_vector(conn, int(row_id), fact)
 
@@ -909,8 +934,9 @@ class PersonalMemoryManager:
                     if self._has_fts5_table(conn):
                         try:
                             conn.execute("DELETE FROM memories_fts WHERE rowid = ?", (row_id,))
-                        except sqlite3.OperationalError:
-                            self._fts5_available = False
+                        except sqlite3.OperationalError as exc:
+                            if _is_missing_fts5_error(exc):
+                                self._fts5_available = False
                     self._semantic.delete_vectors(conn, [row_id])
                     conn.commit()
                     self._rewrite_memory_markdown(conn)
@@ -963,8 +989,9 @@ class PersonalMemoryManager:
                                 f"DELETE FROM memories_fts WHERE rowid IN ({placeholders})",
                                 ids,
                             )
-                        except sqlite3.OperationalError:
-                            self._fts5_available = False
+                        except sqlite3.OperationalError as exc:
+                            if _is_missing_fts5_error(exc):
+                                self._fts5_available = False
                     self._semantic.delete_vectors(conn, ids)
                     conn.commit()
                     self._rewrite_memory_markdown(conn)

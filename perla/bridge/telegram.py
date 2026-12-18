@@ -45,10 +45,24 @@ from perla.config import PerlaConfig, load_config
 from perla.memory import PersonalMemoryManager
 from perla.utils.logging_manager import init_logging, log_event, redact_secrets, shutdown_logging
 from perla.utils.notes_timers import NotesAndTimersManager
+from perla.utils.subprocess_utils import win_no_window_kwargs
 
 logger = logging.getLogger(__name__)
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
+
+# Safe remote Brain tool allowlist for Telegram (blocks local screen/clipboard/document/MCP exfil)
+REMOTE_SAFE_BRAIN_TOOLS: frozenset[str] = frozenset(
+    {
+        "remember_fact",
+        "recall_memory",
+        "add_todo",
+        "list_todos",
+        "set_timer",
+        "get_weather",
+        "get_current_time",
+    }
+)
 
 _REMOTE_BLOCKED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -157,6 +171,7 @@ def decode_ogg_to_pcm16k(ogg_path: Path, *, timeout: float = 20.0) -> Optional[n
             capture_output=True,
             timeout=timeout,
             check=False,
+            **win_no_window_kwargs(),
         )
         if proc.returncode != 0 or not proc.stdout:
             return None
@@ -216,6 +231,7 @@ def synthesize_voice_note_ogg(
             capture_output=True,
             timeout=20.0,
             check=False,
+            **win_no_window_kwargs(),
         )
         if proc.returncode == 0 and ogg_path.is_file() and ogg_path.stat().st_size > 0:
             return ogg_path
@@ -276,6 +292,27 @@ class TelegramHTTPClient:
     def __init__(self, bot_token: str, *, base_url: str = TELEGRAM_API_BASE) -> None:
         self._token = (bot_token or "").strip()
         self._base_url = base_url.rstrip("/")
+        self._resp_lock = threading.Lock()
+        self._active_resp: Any = None
+
+    def abort_active(self) -> None:
+        """Interrupt any in-flight long-polling HTTP response so stop() returns promptly."""
+        with self._resp_lock:
+            resp = self._active_resp
+            self._active_resp = None
+        if resp is not None:
+            try:
+                fp = getattr(resp, "fp", None)
+                raw = getattr(fp, "raw", None)
+                sock = getattr(raw, "_sock", None)
+                if sock is not None:
+                    sock.shutdown(2)
+            except Exception:
+                pass
+            try:
+                resp.close()
+            except Exception:
+                pass
 
     def _api_url(self, method: str) -> str:
         return f"{self._base_url}/bot{self._token}/{method}"
@@ -300,7 +337,14 @@ class TelegramHTTPClient:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
+                with self._resp_lock:
+                    self._active_resp = resp
+                try:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                finally:
+                    with self._resp_lock:
+                        if self._active_resp is resp:
+                            self._active_resp = None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise TelegramAPIError(redact_secrets(f"Telegram API {method} failed: {exc}")) from exc
 
@@ -398,12 +442,14 @@ class TelegramBridge:
         self.memory = memory or PersonalMemoryManager()
         self.notes_timers = notes_timers or NotesAndTimersManager()
         self.brain = brain
+        if self.brain is not None and hasattr(self.brain, "tools"):
+            self.brain.tools.allowed_tools = REMOTE_SAFE_BRAIN_TOOLS
         self.transcriber = transcriber
         self.voice_replies = bool(voice_replies)
         self.edge_voice = edge_voice
         self.edge_rate = edge_rate
         self.default_city = default_city
-        self.poll_timeout = max(1, min(50, int(poll_timeout)))
+        self.poll_timeout = max(1, min(15, int(poll_timeout)))
         self.api = api_client or (
             TelegramHTTPClient(self._bot_token) if self._bot_token else None
         )
@@ -632,13 +678,23 @@ class TelegramBridge:
             return True
 
     def stop(self, timeout: float = 3.0) -> None:
-        """Stop the background long-polling daemon thread cleanly."""
+        """Stop the background long-polling daemon thread and close Brain/MCP resources cleanly."""
         self._stop_event.set()
+        if self.api is not None and hasattr(self.api, "abort_active"):
+            try:
+                self.api.abort_active()
+            except Exception:
+                pass
         with self._lock:
             t = self._thread
             self._thread = None
         if t is not None and t.is_alive():
             t.join(timeout=timeout)
+        if self.brain is not None and hasattr(self.brain, "close"):
+            try:
+                self.brain.close()
+            except Exception:
+                pass
 
 
 def _build_lazy_stt_transcriber(config: PerlaConfig) -> Callable[[np.ndarray], str]:

@@ -21,6 +21,7 @@ from html.parser import HTMLParser
 from typing import Optional
 
 from perla.actions.commands import has_accessibility_permission
+from perla.utils.subprocess_utils import win_no_window_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -784,10 +785,11 @@ def _read_windows_clipboard(timeout: float = 1.5) -> str:
     """Read plain text from Windows clipboard via PowerShell Get-Clipboard with tkinter fallback."""
     try:
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", "Get-Clipboard"],
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", "Get-Clipboard"],
             capture_output=True,
             text=True,
             timeout=timeout,
+            **win_no_window_kwargs(),
         )
         if proc.returncode == 0:
             return (proc.stdout or "").rstrip("\r\n")
@@ -837,10 +839,22 @@ def _write_clipboard(text: str) -> None:
         pass
 
 
+def _macos_clipboard_has_non_text_data() -> bool:
+    """Return True if macOS clipboard contains non-text data (images, PDFs, files) that pbcopy would clobber."""
+    if sys.platform != "darwin":
+        return False
+    info = _run_osascript("clipboard info", timeout=1.0).lower()
+    if not info:
+        return False
+    return any(tok in info for tok in ("pngf", "tiff", "jpeg", "gif", "pdf ", "furl", "hfs ", "picture", "rtfd"))
+
+
 def read_selected_or_clipboard(max_chars: int = 2800) -> tuple[str, str]:
     """
     Grab currently highlighted text (if macOS Accessibility is enabled, using non-destructive
     clipboard save/restore) or gracefully fall back to the existing clipboard text.
+
+    Avoids clobbering non-text clipboard contents (images, files, PDFs).
 
     Returns:
         (snippet, source) where source is "selection", "clipboard", or "".
@@ -848,14 +862,15 @@ def read_selected_or_clipboard(max_chars: int = 2800) -> tuple[str, str]:
     previous_clip = read_clipboard()
 
     if sys.platform == "darwin" and has_accessibility_permission():
-        marker = f"__PERLA_SEL_PROBE_{int(time.time() * 1000)}__"
-        _write_clipboard(marker)
-        _run_osascript('tell application "System Events" to keystroke "c" using {command down}')
-        time.sleep(0.08)
-        grabbed = read_clipboard()
-        _write_clipboard(previous_clip)
-        if grabbed and grabbed != marker and grabbed.strip():
-            return _clean_snippet(grabbed, max_chars=max_chars), "selection"
+        if not _macos_clipboard_has_non_text_data():
+            marker = f"__PERLA_SEL_PROBE_{int(time.time() * 1000)}__"
+            _write_clipboard(marker)
+            _run_osascript('tell application "System Events" to keystroke "c" using {command down}')
+            time.sleep(0.08)
+            grabbed = read_clipboard()
+            _write_clipboard(previous_clip)
+            if grabbed and grabbed != marker and grabbed.strip():
+                return _clean_snippet(grabbed, max_chars=max_chars), "selection"
 
     if previous_clip and previous_clip.strip():
         return _clean_snippet(previous_clip, max_chars=max_chars), "clipboard"

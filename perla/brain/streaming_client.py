@@ -99,6 +99,9 @@ def parse_sse_stream(
         except json.JSONDecodeError:
             continue
 
+        if not isinstance(payload, dict):
+            continue
+
         choices = payload.get("choices")
         if not isinstance(choices, list) or not choices:
             continue
@@ -238,6 +241,12 @@ class OpenAICompatStreamingClient:
             def _watch_cancel() -> None:
                 while not watcher_stop.is_set():
                     if cancel_event.is_set():
+                        sock = getattr(conn, "sock", None)
+                        if sock is not None:
+                            try:
+                                sock.shutdown(socket.SHUT_RDWR)
+                            except OSError:
+                                pass
                         try:
                             conn.close()
                         except Exception:

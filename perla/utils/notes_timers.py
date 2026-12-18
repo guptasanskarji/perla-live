@@ -15,6 +15,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from perla.utils.subprocess_utils import reap_popen_async
+
 logger = logging.getLogger(__name__)
 
 MAX_TIMER_SECONDS = 24 * 3600  # 24 hours safety cap for duration timers
@@ -298,7 +300,12 @@ def parse_clock_time_seconds(
     if not text:
         return None, ""
 
-    ref = now or datetime.now()
+    if now is None:
+        ref = datetime.now().astimezone()
+    elif now.tzinfo is None:
+        ref = now.astimezone()
+    else:
+        ref = now
     hour: Optional[int] = None
     minute = 0
     ampm: Optional[str] = None
@@ -343,6 +350,7 @@ def parse_clock_time_seconds(
     day_match = _DAY_WORD_RE.search(text)
     day_word = day_match.group("day").lower() if day_match else None
 
+    midnight_end_of_day = False
     if ampm is not None:
         if hour < 1 or hour > 12:
             return None, text
@@ -368,6 +376,7 @@ def parse_clock_time_seconds(
                 hour += 12
             elif hour == 12:
                 hour = 0
+                midnight_end_of_day = True
         is_12h_ambiguous = False
     else:
         if hour < 0 or hour > 23:
@@ -381,7 +390,8 @@ def parse_clock_time_seconds(
     elif day_word in ("aaj", "today"):
         day_offset = 0
 
-    base_date = ref.date() + timedelta(days=day_offset or 0)
+    eff_day_offset = (day_offset or 0) + (1 if midnight_end_of_day else 0)
+    base_date = ref.date() + timedelta(days=eff_day_offset)
     target = datetime(
         year=base_date.year,
         month=base_date.month,
@@ -390,6 +400,7 @@ def parse_clock_time_seconds(
         minute=minute,
         second=0,
         microsecond=0,
+        tzinfo=ref.tzinfo,
     )
 
     if day_offset is None or day_offset == 0:
@@ -505,10 +516,11 @@ def send_windows_notification(title: str, message: str) -> None:
         create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         if create_no_window:
             popen_kwargs["creationflags"] = create_no_window
-        subprocess.Popen(
+        proc = subprocess.Popen(
             ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
             **popen_kwargs,  # type: ignore[arg-type]
         )
+        reap_popen_async(proc, timeout=10.0)
     except Exception as e:
         logger.debug("Windows notification failed: %s", e)
 
@@ -536,7 +548,7 @@ class ActiveTimer:
     duration_seconds: float
     fire_at: float
     fire_at_epoch: float
-    handle: threading.Timer
+    handle: Optional[threading.Timer] = None
 
 
 @dataclass
@@ -577,6 +589,49 @@ class NotesAndTimersManager:
         self._next_id: int = 1
         self._next_todo_id: int = 1
         self._loaded_state_path: Optional[Path] = None
+        self._sched_stop = threading.Event()
+        self._sched_wake = threading.Event()
+        self._sched_thread: Optional[threading.Thread] = None
+
+    def _ensure_scheduler_locked(self) -> None:
+        """Start the lightweight wall-clock alarm scheduler thread (sleep-resilient on macOS)."""
+        if self._sched_thread is not None and self._sched_thread.is_alive():
+            return
+        self._sched_stop.clear()
+        self._sched_thread = threading.Thread(
+            target=self._scheduler_loop,
+            name="perla-timer-scheduler",
+            daemon=True,
+        )
+        self._sched_thread.start()
+
+    def _scheduler_loop(self) -> None:
+        """Wall-clock `fire_at_epoch` loop so OS sleep never delays pending alarms."""
+        while not self._sched_stop.is_set():
+            due_ids: list[int] = []
+            wait_sec = 0.5
+            now_epoch = time.time()
+            with self._lock:
+                if not self._timers:
+                    self._sched_thread = None
+                    return
+                soonest = float("inf")
+                for tid, entry in list(self._timers.items()):
+                    rem = entry.fire_at_epoch - now_epoch
+                    if rem <= 0.0:
+                        due_ids.append(tid)
+                    elif rem < soonest:
+                        soonest = rem
+                if not due_ids and soonest < float("inf"):
+                    # Cap wake interval to 0.5s so macOS sleep wakeups fire alarms within <=0.5s
+                    wait_sec = max(0.01, min(0.5, soonest))
+
+            for tid in due_ids:
+                self._on_fire(tid)
+
+            if not due_ids:
+                self._sched_wake.wait(timeout=wait_sec)
+                self._sched_wake.clear()
 
     @property
     def state_path(self) -> Path:
@@ -678,7 +733,8 @@ class NotesAndTimersManager:
         with self._lock:
             # Cancel any existing RAM handles before re-arming from disk
             for existing in self._timers.values():
-                existing.handle.cancel()
+                if existing.handle is not None:
+                    existing.handle.cancel()
             self._timers.clear()
 
             # Reload todos
@@ -725,18 +781,19 @@ class NotesAndTimersManager:
 
                     label = re.sub(r"\s+", " ", str(entry.get("label") or "")).strip()
                     self._next_id = max(self._next_id, tid + 1)
-                    handle = threading.Timer(remaining, self._on_fire, args=(tid,))
-                    handle.daemon = True
                     self._timers[tid] = ActiveTimer(
                         timer_id=tid,
                         label=label,
                         duration_seconds=duration_seconds if duration_seconds > 0 else remaining,
                         fire_at=now_mono + remaining,
                         fire_at_epoch=fire_at_epoch,
-                        handle=handle,
+                        handle=None,
                     )
-                    handle.start()
                     restored += 1
+
+            if restored > 0:
+                self._ensure_scheduler_locked()
+                self._sched_wake.set()
 
             if pruned_expired and path.is_file():
                 self._save_state_locked()
@@ -745,10 +802,17 @@ class NotesAndTimersManager:
 
     def shutdown(self) -> None:
         """Cancel in-memory timer handles on exit WITHOUT wiping future entries from tasks_state.json."""
+        self._sched_stop.set()
+        self._sched_wake.set()
         with self._lock:
             for entry in self._timers.values():
-                entry.handle.cancel()
+                if entry.handle is not None:
+                    entry.handle.cancel()
             self._timers.clear()
+            sched = self._sched_thread
+            self._sched_thread = None
+        if sched is not None and sched.is_alive():
+            sched.join(timeout=1.0)
 
     def saved_future_timer_count(self) -> int:
         """Read-only count of future persisted timers/alarms (for perla-doctor)."""
@@ -993,18 +1057,17 @@ class NotesAndTimersManager:
             self._next_id += 1
             fire_at = time.monotonic() + duration_seconds
             fire_at_epoch = time.time() + duration_seconds
-            handle = threading.Timer(duration_seconds, self._on_fire, args=(tid,))
-            handle.daemon = True
             self._timers[tid] = ActiveTimer(
                 timer_id=tid,
                 label=clean_label,
                 duration_seconds=duration_seconds,
                 fire_at=fire_at,
                 fire_at_epoch=fire_at_epoch,
-                handle=handle,
+                handle=None,
             )
             self._save_state_locked()
-            handle.start()
+            self._ensure_scheduler_locked()
+            self._sched_wake.set()
 
         dur_str = format_duration(duration_seconds)
         if clock_time_hint:
@@ -1045,9 +1108,9 @@ class NotesAndTimersManager:
                 logger.debug("Timer callback error: %s", e)
 
     def timer_status(self) -> NoteTimerResult:
-        now = time.monotonic()
+        now_epoch = time.time()
         with self._lock:
-            active = sorted(self._timers.values(), key=lambda t: t.fire_at)
+            active = sorted(self._timers.values(), key=lambda t: t.fire_at_epoch)
         if not active:
             return NoteTimerResult(
                 matched=True,
@@ -1056,7 +1119,7 @@ class NotesAndTimersManager:
             )
         parts: list[str] = []
         for entry in active:
-            rem = max(0.0, entry.fire_at - now)
+            rem = max(0.0, entry.fire_at_epoch - now_epoch)
             rem_str = format_duration(rem)
             if entry.label:
                 parts.append(f"{entry.label} mein {rem_str} bache hain")
@@ -1073,10 +1136,12 @@ class NotesAndTimersManager:
             self._ensure_todos_loaded_locked()
             count = len(self._timers)
             for entry in self._timers.values():
-                entry.handle.cancel()
+                if entry.handle is not None:
+                    entry.handle.cancel()
             self._timers.clear()
             if count > 0 or self.state_path.is_file():
                 self._save_state_locked()
+            self._sched_wake.set()
         if count == 0:
             return NoteTimerResult(
                 matched=True,
@@ -1096,16 +1161,15 @@ class NotesAndTimersManager:
 
     def get_upcoming_timers(self, within_seconds: Optional[float] = None) -> list[dict[str, Any]]:
         """Return active timers/alarms sorted by soonest firing time."""
-        now_mono = time.monotonic()
         now_wall = time.time()
         with self._lock:
-            entries = sorted(self._timers.values(), key=lambda t: t.fire_at)
+            entries = sorted(self._timers.values(), key=lambda t: t.fire_at_epoch)
             out: list[dict[str, Any]] = []
             for entry in entries:
-                rem = max(0.0, entry.fire_at - now_mono)
+                rem = max(0.0, entry.fire_at_epoch - now_wall)
                 if within_seconds is not None and rem > within_seconds:
                     continue
-                fire_epoch = getattr(entry, "fire_at_epoch", 0.0) or (now_wall + rem)
+                fire_epoch = entry.fire_at_epoch or (now_wall + rem)
                 out.append(
                     {
                         "id": f"timer:{entry.timer_id}:{int(fire_epoch)}",
@@ -1167,7 +1231,7 @@ class NotesAndTimersManager:
             clock_secs, _ = parse_clock_time_seconds(cleaned)
             if clock_secs is not None:
                 label = _extract_reminder_label(cleaned)
-                fire_dt = datetime.now() + timedelta(seconds=clock_secs)
+                fire_dt = datetime.now().astimezone() + timedelta(seconds=clock_secs)
                 clock_str = fire_dt.strftime("%I:%M %p").lstrip("0")
                 return self.set_timer(
                     clock_secs,

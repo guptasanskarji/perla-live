@@ -10,6 +10,7 @@ from typing import Optional
 
 from perla.audio.playback import AudioPlayback
 from perla.config import CuesConfig
+from perla.utils.subprocess_utils import reap_popen_async
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,8 @@ class AudioCues:
                 )
                 if blocking:
                     proc.wait(timeout=3.0)
+                else:
+                    reap_popen_async(proc, timeout=5.0)
             except Exception as exc:
                 logger.debug("Cue playback failed for %s: %s", path, exc)
             return

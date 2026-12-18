@@ -44,12 +44,16 @@ class BrainToolRegistry:
         mcp_manager: Optional[MCPManager] = None,
         brain_config: Optional[BrainConfig] = None,
         vision_client: Optional[Any] = None,
+        allowed_tools: Optional[frozenset[str] | set[str] | tuple[str, ...]] = None,
     ) -> None:
         self.memory = memory or PersonalMemoryManager()
         self.notes_timers = notes_timers or NotesAndTimersManager()
         self.default_city = default_city
         self.brain_config: Optional[BrainConfig] = brain_config
         self.vision_client: Optional[Any] = vision_client
+        self.allowed_tools: Optional[frozenset[str]] = (
+            frozenset(allowed_tools) if allowed_tools is not None else None
+        )
         if mcp_manager is not None:
             self.mcp_manager: Optional[MCPManager] = mcp_manager
         elif DEFAULT_MCP_CONFIG_PATH.is_file():
@@ -238,11 +242,17 @@ class BrainToolRegistry:
                 },
             },
         ]
-        if self.mcp_manager is not None:
+        if self.mcp_manager is not None and self.allowed_tools is None:
             try:
                 builtin.extend(self.mcp_manager.get_openai_tool_schemas())
             except Exception as exc:
                 logger.warning("Failed loading MCP tool schemas: %s", exc)
+        if self.allowed_tools is not None:
+            builtin = [
+                schema
+                for schema in builtin
+                if str((schema.get("function") or {}).get("name") or "") in self.allowed_tools
+            ]
         return builtin
 
     @staticmethod
@@ -264,6 +274,9 @@ class BrainToolRegistry:
         """Execute a registered safe local tool and return a bounded string result."""
         tool_name = (name or "").strip()
         args = self._parse_args(arguments)
+        if self.allowed_tools is not None and tool_name not in self.allowed_tools:
+            log_event("brain_tool_blocked", level="WARNING", tool=tool_name)
+            return f"Tool '{tool_name}' is disabled in remote safety mode."
         ok = True
         try:
             result = self._dispatch(tool_name, args)

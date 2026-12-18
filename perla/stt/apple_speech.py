@@ -966,6 +966,12 @@ class AppleSpeechStreamSession:
                     proc.wait(timeout=0.5)
                 except OSError:
                     pass
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
         self._done_event.set()
 
 

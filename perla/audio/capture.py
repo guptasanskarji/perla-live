@@ -59,8 +59,11 @@ class AudioCapture:
 
         self._hw_sample_rate: int = self.sample_rate
         self._pending: np.ndarray = np.empty(0, dtype=np.int16)
+        self._resample_phase: float = 0.0
+        self._resample_prev_sample: Optional[float] = None
         self._queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=self.max_queue_chunks)
         self._lock = threading.Lock()
+        self._queue_lock = threading.Lock()
         self._stream: Optional[sd.InputStream] = None
         self._aec_proc: Optional[subprocess.Popen[bytes]] = None
         self._aec_thread: Optional[threading.Thread] = None
@@ -72,17 +75,18 @@ class AudioCapture:
         return self._using_hardware_aec
 
     def _enqueue_chunk(self, chunk: np.ndarray) -> None:
-        try:
-            self._queue.put_nowait(chunk)
-        except queue.Full:
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                pass
+        with self._queue_lock:
             try:
                 self._queue.put_nowait(chunk)
             except queue.Full:
-                pass
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self._queue.put_nowait(chunk)
+                except queue.Full:
+                    pass
 
     def _resolve_input_device(self) -> Optional[int | str]:
         """Select input device; when ``prefer_builtin_mic`` is set, prefer Mac's built-in mic."""
@@ -106,19 +110,49 @@ class AudioCapture:
         return None
 
     def _push_samples(self, samples: np.ndarray) -> None:
-        """Resample incoming int16 mono samples to ``self.sample_rate`` and slice exact chunks."""
+        """Phase-continuously resample incoming int16 mono samples to `self.sample_rate` and slice chunks."""
         arr = np.asarray(samples, dtype=np.int16).reshape(-1)
         if arr.size == 0:
             return
 
-        if self._hw_sample_rate != self.sample_rate and self._hw_sample_rate > 0:
-            target_len = max(1, int(round(arr.size * self.sample_rate / self._hw_sample_rate)))
-            src_x = np.linspace(0.0, float(arr.size - 1), num=arr.size, dtype=np.float64)
-            dst_x = np.linspace(0.0, float(arr.size - 1), num=target_len, dtype=np.float64)
-            resampled = np.interp(dst_x, src_x, arr.astype(np.float64))
-            arr = np.clip(np.rint(resampled), -32768, 32767).astype(np.int16)
-
         with self._lock:
+            if self._hw_sample_rate != self.sample_rate and self._hw_sample_rate > 0:
+                step = float(self._hw_sample_rate) / float(self.sample_rate)
+                n_in = arr.size
+                prev = float(arr[0]) if self._resample_prev_sample is None else self._resample_prev_sample
+                # Pad one previous sample at index -1 for click-free boundary interpolation
+                padded = np.empty(n_in + 1, dtype=np.float64)
+                padded[0] = prev
+                padded[1:] = arr.astype(np.float64)
+
+                phase = self._resample_phase
+                if phase < float(n_in):
+                    count = int(np.floor((float(n_in) - phase) / step)) + 1
+                    positions = phase + np.arange(count, dtype=np.float64) * step
+                    # Guard floating-point rounding right on boundary n_in
+                    valid_mask = positions < float(n_in)
+                    positions = positions[valid_mask]
+                    if positions.size > 0:
+                        # Shifted by +1 into `padded` so position 0 -> padded[1], position -0.5 -> between prev & arr[0]
+                        p_idx = positions + 1.0
+                        idx0 = np.floor(p_idx).astype(np.intp)
+                        idx0 = np.clip(idx0, 0, n_in - 1)
+                        frac = p_idx - idx0
+                        resampled = padded[idx0] * (1.0 - frac) + padded[idx0 + 1] * frac
+                        out_arr = np.clip(np.rint(resampled), -32768, 32767).astype(np.int16)
+                        self._resample_phase = float(positions[-1] + step) - float(n_in)
+                    else:
+                        out_arr = np.empty(0, dtype=np.int16)
+                        self._resample_phase = phase - float(n_in)
+                else:
+                    out_arr = np.empty(0, dtype=np.int16)
+                    self._resample_phase = phase - float(n_in)
+                self._resample_prev_sample = float(arr[-1])
+                arr = out_arr
+
+            if arr.size == 0:
+                return
+
             buf = np.concatenate((self._pending, arr)) if self._pending.size else arr
             offset = 0
             limit = buf.size - self.chunk_size
@@ -176,6 +210,16 @@ class AudioCapture:
             time.sleep(0.08)
             if proc.poll() is not None:
                 logger.warning("perla-aec exited early (rc=%s); falling back to PortAudio", proc.returncode)
+                try:
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+                for pipe in (proc.stdin, proc.stdout):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
                 return False
 
             self._stop_aec.clear()
@@ -241,11 +285,14 @@ class AudioCapture:
         """Discard all queued and pending audio samples."""
         with self._lock:
             self._pending = np.empty(0, dtype=np.int16)
-        while True:
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                break
+            self._resample_phase = 0.0
+            self._resample_prev_sample = None
+        with self._queue_lock:
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
 
     def drain_keep_tail(self, keep_chunks: int = 4) -> None:
         """Drain stale queued chunks while keeping only the latest ``keep_chunks`` chunks."""
@@ -253,14 +300,18 @@ class AudioCapture:
         if keep == 0:
             self.drain()
             return
-        chunks: list[np.ndarray] = []
-        while True:
-            try:
-                chunks.append(self._queue.get_nowait())
-            except queue.Empty:
-                break
-        for chunk in chunks[-keep:]:
-            self._enqueue_chunk(chunk)
+        with self._queue_lock:
+            chunks: list[np.ndarray] = []
+            while True:
+                try:
+                    chunks.append(self._queue.get_nowait())
+                except queue.Empty:
+                    break
+            for chunk in chunks[-keep:]:
+                try:
+                    self._queue.put_nowait(chunk)
+                except queue.Full:
+                    break
 
     def stop(self) -> None:
         """Stop and close the active AEC subprocess or PortAudio input stream cleanly."""
@@ -283,6 +334,7 @@ class AudioCapture:
                 except Exception:
                     try:
                         proc.kill()
+                        proc.wait(timeout=0.5)
                     except Exception:
                         pass
             try:

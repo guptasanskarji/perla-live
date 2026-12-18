@@ -1073,6 +1073,7 @@ class PerlaLivePTY:
         self._brain_cancel_event.set()
         self._cancel_backchannel()
         self.playback.stop()
+        MacOSFallbackTTS.stop()
         self._drain_speak_queue()
         log_event("barge_in", backend=self.backend)
 
@@ -1093,6 +1094,7 @@ class PerlaLivePTY:
             self._brain_cancel_event.set()
             self._cancel_backchannel()
             self.playback.stop()
+            MacOSFallbackTTS.stop()
             self._drain_speak_queue()
             self.capture.drain()
             self._hud("muted", "Perla · Muted", "Press ⌥⇧M or click menu bar to unmute")
@@ -1116,6 +1118,7 @@ class PerlaLivePTY:
         self._brain_cancel_event.set()
         self._cancel_backchannel()
         self.playback.stop()
+        MacOSFallbackTTS.stop()
         self._drain_speak_queue()
         self._follow_up_event.clear()
         self._ptt_event.set()
@@ -1132,6 +1135,7 @@ class PerlaLivePTY:
         self._follow_up_event.clear()
         self._ptt_event.clear()
         self.playback.stop()
+        MacOSFallbackTTS.stop()
         self._drain_speak_queue()
         if self.commands.has_pending_confirmation:
             self.commands.handle("cancel")
@@ -1801,7 +1805,9 @@ class PerlaLivePTY:
                     cleaned,
                     voice=cfg.tts.macos_voice,
                     rate=cfg.tts.macos_rate,
+                    cancel_event=self._barge_in_event,
                 )
+                interrupted = interrupted or self._barge_in_event.is_set()
         finally:
             self._finish_speaking_state(interrupted=interrupted)
 
@@ -1923,6 +1929,7 @@ class PerlaLivePTY:
                 cleaned,
                 voice=cfg.tts.macos_voice,
                 rate=cfg.tts.macos_rate,
+                cancel_event=self._barge_in_event,
             )
         return not self._barge_in_event.is_set()
 
@@ -2856,7 +2863,13 @@ class PerlaLivePTY:
                 wake_pre_roll.clear()
                 speech_elapsed = len(recorded) * chunk_sec
                 silence_elapsed = 0.0
-                while not self._stop_event.is_set() and speech_elapsed < 12.0:
+                while (
+                    not self._stop_event.is_set()
+                    and not self._muted_event.is_set()
+                    and not self._ptt_event.is_set()
+                    and not self._is_speaking.is_set()
+                    and speech_elapsed < 12.0
+                ):
                     nxt = self.capture.read_chunk()
                     if nxt is None:
                         time.sleep(0.01)
@@ -2876,6 +2889,13 @@ class PerlaLivePTY:
                             break
 
                 self.vad.reset()
+                if (
+                    self._stop_event.is_set()
+                    or self._muted_event.is_set()
+                    or self._ptt_event.is_set()
+                    or self._is_speaking.is_set()
+                ):
+                    continue
                 if (speech_elapsed - silence_elapsed) < wake_cfg.min_speech_seconds:
                     logger.warning(
                         "Dropped utterance (%s)",
@@ -3067,6 +3087,7 @@ class PerlaLivePTY:
         self.notes_timers.shutdown()
         self.capture.stop()
         self.playback.stop()
+        MacOSFallbackTTS.stop()
         with self._tts_lock:
             tts_engine = self.tts
         if tts_engine is not None and hasattr(tts_engine, "close"):

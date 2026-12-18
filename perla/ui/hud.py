@@ -177,17 +177,32 @@ class PerlaHUD:
             self._send(payload)
 
     def stop(self) -> None:
-        """Cleanly terminate the floating HUD overlay."""
-        if not self._proc:
+        """Cleanly terminate the floating HUD overlay and close IPC pipes."""
+        proc = self._proc
+        self._proc = None
+        if not proc:
             return
         try:
-            if self._proc.stdin:
-                self._proc.stdin.close()
-            self._proc.wait(timeout=1.5)
+            if proc.stdin:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            proc.wait(timeout=1.5)
         except Exception:
             try:
-                self._proc.terminate()
+                proc.terminate()
+                proc.wait(timeout=0.8)
             except Exception:
-                pass
+                try:
+                    proc.kill()
+                    proc.wait(timeout=0.8)
+                except Exception:
+                    pass
         finally:
-            self._proc = None
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass

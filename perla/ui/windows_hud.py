@@ -549,6 +549,7 @@ class WindowsPerlaHUD:
         self._drag_moved = False
 
         self._inbox: queue.Queue[Optional[dict[str, Any]]] = queue.Queue()
+        self._emit_lock = threading.Lock()
 
         self.root = tk.Tk()
         self.root.overrideredirect(True)
@@ -670,11 +671,12 @@ class WindowsPerlaHUD:
             self._inbox.put(None)
 
     def _emit(self, action: str, value: Optional[str] = None) -> None:
-        try:
-            sys.stdout.write(format_action_event(action, value) + "\n")
-            sys.stdout.flush()
-        except Exception:
-            pass
+        with self._emit_lock:
+            try:
+                sys.stdout.write(format_action_event(action, value) + "\n")
+                sys.stdout.flush()
+            except Exception:
+                pass
 
     def _stdin_reader(self) -> None:
         try:

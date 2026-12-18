@@ -15,6 +15,8 @@ from typing import Any, Callable, Iterable, Optional
 
 import numpy as np
 
+from perla.utils.subprocess_utils import reap_popen_async
+
 logger = logging.getLogger(__name__)
 
 
@@ -439,6 +441,8 @@ class AudioPlayback:
                 )
                 if blocking:
                     proc.wait()
+                else:
+                    reap_popen_async(proc, timeout=30.0)
             except OSError as exc:
                 logger.debug("Failed to play file %s: %s", target, exc)
             return
