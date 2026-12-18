@@ -177,6 +177,7 @@ class TestProactiveSchedulerFeatures:
         t0 = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
         delivered: list[ProactiveNotification] = []
         sched = ProactiveScheduler(
+            morning_briefing=False,
             break_interval_minutes=90,
             state_path=tmp_path / "proactive_state.json",
             on_notify=delivered.append,
@@ -185,19 +186,32 @@ class TestProactiveSchedulerFeatures:
             clock_fn=lambda: t0,
         )
 
+        # Simulate active user work every 15 minutes during the stretch
+        for m in (0, 15, 30, 45, 60):
+            sched.record_user_activity(now=t0 + timedelta(minutes=m))
+
         # At 60 minutes -> too early
         assert sched.check_break_coach(now=t0 + timedelta(minutes=60)) is None
 
-        # At 91 minutes -> fires once
+        for m in (75, 85):
+            sched.record_user_activity(now=t0 + timedelta(minutes=m))
+
+        # At 91 minutes (user active 6 min ago) -> fires once
         note = sched.check_break_coach(now=t0 + timedelta(minutes=91))
         assert note is not None
         assert note.kind == "break_coach"
         assert note.delivery == SPEAK
 
+        for m in (105, 118):
+            sched.record_user_activity(now=t0 + timedelta(minutes=m))
+
         # At 120 minutes (only 29 min since last nudge) -> cooldown prevents spam
         assert sched.check_break_coach(now=t0 + timedelta(minutes=120)) is None
 
-        # At 185 minutes (94 min after last nudge) -> fires again
+        for m in (135, 150, 165, 180):
+            sched.record_user_activity(now=t0 + timedelta(minutes=m))
+
+        # At 185 minutes (94 min after last nudge, user still active) -> fires again
         note2 = sched.check_break_coach(now=t0 + timedelta(minutes=185))
         assert note2 is not None
 

@@ -52,6 +52,7 @@ class AudioPlayback:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._stream_op_lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
         self._temp_file: Optional[str] = None
         self._sd_playing: bool = False
@@ -150,31 +151,79 @@ class AudioPlayback:
                 on_audio_start=on_audio_start,
             )
 
-        # Write in ~40ms sub-blocks so stop()/barge-in responds in <5ms while driving orb RMS smoothly
-        sub_block = max(256, int(sr * 0.04))
+        active_sr = sr
+        sub_block = max(256, int(active_sr * 0.04))
         stream = None
-        fallback_chunks: list[np.ndarray] = []
+        closed_streams: list[Any] = []
+        fallback_chunks: list[tuple[np.ndarray, int]] = []
         used_stream = False
         audio_started = False
 
-        try:
-            stream = output_stream_cls(samplerate=sr, channels=1, dtype="float32")
-            stream.start()
-            used_stream = True
-            with self._lock:
-                self._out_stream = stream
-                self._stream_playing = True
+        def _close_stream_once(target_stream: Any, *, aborted: bool) -> None:
+            """Idempotent sole-owner stream shutdown/close, serialized against stop()'s abort()."""
+            if target_stream is None:
+                return
+            with self._stream_op_lock:
+                if any(s is target_stream for s in closed_streams):
+                    return
+                closed_streams.append(target_stream)
+                with self._lock:
+                    if self._out_stream is target_stream:
+                        self._out_stream = None
+                        self._stream_playing = False
+                try:
+                    if aborted:
+                        target_stream.abort()
+                    else:
+                        target_stream.stop()
+                except Exception:
+                    pass
+                try:
+                    target_stream.close()
+                except Exception:
+                    pass
 
+        def _open_stream(target_sr: int) -> Any:
+            new_stream = output_stream_cls(samplerate=target_sr, channels=1, dtype="float32")
+            new_stream.start()
+            with self._stream_op_lock:
+                with self._lock:
+                    self._out_stream = new_stream
+                    self._stream_playing = True
+            return new_stream
+
+        try:
             for item in chunk_iter:
                 if _aborted():
                     return False
-                if isinstance(item, tuple):
+                if isinstance(item, tuple) and len(item) >= 2:
                     raw_samples = item[0]
+                    chunk_sr = max(1, int(item[1])) if item[1] else active_sr
+                elif isinstance(item, tuple):
+                    raw_samples = item[0]
+                    chunk_sr = active_sr
                 else:
                     raw_samples = item
+                    chunk_sr = active_sr
+
                 f32 = _to_float32(raw_samples).reshape(-1)
                 if f32.size == 0:
                     continue
+
+                if stream is None or chunk_sr != active_sr:
+                    if stream is not None:
+                        _close_stream_once(stream, aborted=False)
+                        stream = None
+                    active_sr = chunk_sr
+                    sub_block = max(256, int(active_sr * 0.04))
+                    try:
+                        stream = _open_stream(active_sr)
+                        used_stream = True
+                    except Exception:
+                        if not used_stream:
+                            fallback_chunks.append((f32, active_sr))
+                            raise
+                        raise
 
                 for start in range(0, f32.size, sub_block):
                     if _aborted():
@@ -202,14 +251,19 @@ class AudioPlayback:
                 for item in chunk_iter:
                     if _aborted():
                         return False
-                    raw_samples = item[0] if isinstance(item, tuple) else item
+                    if isinstance(item, tuple) and len(item) >= 2:
+                        raw_samples, item_sr = item[0], max(1, int(item[1]))
+                    elif isinstance(item, tuple):
+                        raw_samples, item_sr = item[0], active_sr
+                    else:
+                        raw_samples, item_sr = item, active_sr
                     arr = _to_float32(raw_samples).reshape(-1)
                     if arr.size > 0:
-                        fallback_chunks.append(arr)
+                        fallback_chunks.append((arr, item_sr))
                 if fallback_chunks:
                     return self._fallback_play_chunks(
                         fallback_chunks,
-                        sr,
+                        active_sr,
                         on_level=on_level,
                         cancel_event=cancel_event,
                         on_audio_start=on_audio_start,
@@ -223,22 +277,9 @@ class AudioPlayback:
                     on_level(0.0)
                 except Exception:
                     pass
+            _close_stream_once(stream, aborted=_aborted())
             with self._lock:
-                if self._out_stream is stream:
-                    self._out_stream = None
                 self._stream_playing = False
-            if stream is not None:
-                try:
-                    if _aborted():
-                        stream.abort()
-                    else:
-                        stream.stop()
-                except Exception:
-                    pass
-                try:
-                    stream.close()
-                except Exception:
-                    pass
 
     def _fallback_play_chunks(
         self,
@@ -416,21 +457,17 @@ class AudioPlayback:
     def stop(self) -> None:
         """Immediately halt active playback (~2 ms) and clean up any temporary WAV file."""
         self._stream_stop_event.set()
-        out_stream = None
-        with self._lock:
-            out_stream = self._out_stream
-            self._out_stream = None
-            self._stream_playing = False
-
-        if out_stream is not None:
-            try:
-                out_stream.abort()
-            except Exception:
-                pass
-            try:
-                out_stream.close()
-            except Exception:
-                pass
+        # Only abort() here under _stream_op_lock; play_pcm_stream's finally owns close()
+        # so PortAudio never suffers concurrent close() during stream.write() or double-close UB.
+        with self._stream_op_lock:
+            with self._lock:
+                out_stream = self._out_stream
+                self._stream_playing = False
+            if out_stream is not None:
+                try:
+                    out_stream.abort()
+                except Exception:
+                    pass
 
         if sys.platform == "darwin":
             with self._lock:
@@ -443,6 +480,7 @@ class AudioPlayback:
                     except Exception:
                         try:
                             proc.kill()
+                            proc.wait(timeout=0.5)
                         except Exception:
                             pass
                 self._cleanup_temp_locked()

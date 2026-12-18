@@ -335,7 +335,7 @@ class BrainToolRegistry:
             if not query:
                 return "No search query provided."
             max_results = max(1, min(10, int(args.get("max_results") or 5)))
-            matches = search_local_files(query, max_results=max_results)
+            matches = search_local_files(query, limit=max_results)
             if not matches:
                 return f"No local files found matching '{query}'."
             return "Found files:\n" + "\n".join(f"- {p}" for p in matches)

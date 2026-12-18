@@ -325,10 +325,23 @@ class DashboardServer:
                 {"error": "Refused: sensitive secret/API key/token detected. Store secrets in ~/.perla/secrets.env instead."},
             )
         mem = PersonalMemoryManager(memory_dir=self.paths.memory_dir)
-        target = mem.user_path if kind == "user" else mem.memory_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-        return HTTPStatus.OK, {"ok": True, "path": str(target)}
+        if kind == "user":
+            target = mem.user_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            return HTTPStatus.OK, {"ok": True, "path": str(target)}
+
+        sync_res = mem.import_memory_markdown(content)
+        if not sync_res.get("ok"):
+            return (
+                HTTPStatus.BAD_REQUEST,
+                {"error": str(sync_res.get("error") or "Failed to sync MEMORY.md.")},
+            )
+        return HTTPStatus.OK, {
+            "ok": True,
+            "path": str(mem.memory_path),
+            "fact_count": int(sync_res.get("count", 0)),
+        }
 
     def _remember_fact(self, fact: str) -> tuple[int, dict[str, Any]]:
         clean = (fact or "").strip()

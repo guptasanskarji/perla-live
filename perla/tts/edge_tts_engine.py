@@ -8,6 +8,7 @@ import logging
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -22,6 +23,15 @@ logger = logging.getLogger(__name__)
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
 _DEVANAGARI_FALLBACK_VOICE = "hi-IN-SwaraNeural"
 _DEFAULT_SAMPLE_RATE = 24000
+
+
+def _win_subprocess_kwargs() -> dict[str, Any]:
+    """Suppress console window flashes on Windows without passing creationflags on POSIX."""
+    if sys.platform == "win32":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if flags:
+            return {"creationflags": flags}
+    return {}
 
 
 class EdgeTTSEngine:
@@ -153,6 +163,7 @@ class EdgeTTSEngine:
                 ],
                 capture_output=True,
                 check=True,
+                **_win_subprocess_kwargs(),
             )
             samples = np.frombuffer(proc.stdout, dtype=np.float32).copy()
             return samples, sample_rate
@@ -162,13 +173,18 @@ class EdgeTTSEngine:
         text: str,
         *,
         chunk_bytes: int = 9600,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Iterator[tuple[np.ndarray, int]]:
         """
         Stream decoded float32 PCM chunks at 24kHz mono directly from edge-tts -> ffmpeg pipe.
 
-        Zero temp MP3 files are written to disk; closing the generator aborts ffmpeg immediately.
+        Zero temp MP3 files are written to disk; closing the generator or setting `cancel_event`
+        terminates ffmpeg cleanly and unblocks reads immediately.
         """
         import edge_tts
+
+        if cancel_event is not None and cancel_event.is_set():
+            return
 
         clean_text = (text or "").strip()
         if not clean_text:
@@ -183,7 +199,7 @@ class EdgeTTSEngine:
         comm = edge_tts.Communicate(spoken_text, voice=target_voice, rate=self.rate)
         if not hasattr(comm, "stream"):
             samples, sr = self._synthesize_via_save_fallback(comm, ffmpeg_bin, sample_rate)
-            if samples.size > 0:
+            if samples.size > 0 and not (cancel_event is not None and cancel_event.is_set()):
                 yield samples, sr
             return
 
@@ -212,45 +228,95 @@ class EdgeTTSEngine:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            **_win_subprocess_kwargs(),
         )
 
         abort_flag = threading.Event()
+        done_event = threading.Event()
+        stdin_lock = threading.Lock()
+        stdin_closed = False
         producer_error: list[BaseException] = []
+
+        def _close_stdin_safe() -> None:
+            nonlocal stdin_closed
+            with stdin_lock:
+                if stdin_closed or proc.stdin is None:
+                    return
+                stdin_closed = True
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        def _write_stdin_blocking(data: bytes) -> bool:
+            """Blocking pipe write executed off the asyncio loop thread to prevent deadlocks."""
+            with stdin_lock:
+                if stdin_closed or abort_flag.is_set() or proc.stdin is None:
+                    return False
+                try:
+                    proc.stdin.write(data)
+                    proc.stdin.flush()
+                    return True
+                except (BrokenPipeError, OSError, ValueError):
+                    return False
+
+        def _is_cancelled() -> bool:
+            return abort_flag.is_set() or (cancel_event is not None and cancel_event.is_set())
 
         async def _stream_mp3_to_ffmpeg() -> None:
             try:
-                assert proc.stdin is not None
                 async for item in comm.stream():
-                    if abort_flag.is_set():
+                    if _is_cancelled():
                         break
                     if item.get("type") == "audio":
                         data = item.get("data")
                         if data:
-                            try:
-                                proc.stdin.write(data)
-                                proc.stdin.flush()
-                            except (BrokenPipeError, OSError, ValueError):
+                            ok = await loop.run_in_executor(None, _write_stdin_blocking, data)
+                            if not ok:
                                 break
             except asyncio.CancelledError:
                 pass
             except BaseException as exc:
                 producer_error.append(exc)
             finally:
-                if proc.stdin is not None:
-                    try:
-                        proc.stdin.close()
-                    except OSError:
-                        pass
+                await loop.run_in_executor(None, _close_stdin_safe)
 
         fut: concurrent.futures.Future = asyncio.run_coroutine_threadsafe(_stream_mp3_to_ffmpeg(), loop)
+
+        cancel_watcher: Optional[threading.Thread] = None
+        if cancel_event is not None:
+            def _watch_cancel() -> None:
+                while not done_event.is_set():
+                    if cancel_event.wait(timeout=0.02):
+                        abort_flag.set()
+                        if not fut.done():
+                            fut.cancel()
+                        _close_stdin_safe()
+                        if proc.poll() is None:
+                            try:
+                                proc.terminate()
+                            except OSError:
+                                pass
+                        return
+
+            cancel_watcher = threading.Thread(
+                target=_watch_cancel,
+                name="perla-edge-tts-cancel",
+                daemon=True,
+            )
+            cancel_watcher.start()
 
         yielded_any = False
         remainder = b""
         try:
             assert proc.stdout is not None
             while True:
+                if _is_cancelled():
+                    break
                 raw = proc.stdout.read(read_size)
                 if not raw:
+                    break
+                if _is_cancelled():
                     break
                 buf = remainder + raw
                 aligned_len = (len(buf) // 4) * 4
@@ -261,11 +327,14 @@ class EdgeTTSEngine:
                         yielded_any = True
                         yield samples, sample_rate
 
+            if _is_cancelled():
+                return
+
             # Wait for producer and ffmpeg exit
             try:
                 fut.result(timeout=5.0)
             except Exception as exc:
-                if not yielded_any:
+                if not yielded_any and not _is_cancelled():
                     raise RuntimeError(f"Edge TTS stream failed: {exc}") from exc
 
             stderr_bytes = b""
@@ -276,20 +345,17 @@ class EdgeTTSEngine:
                     pass
             ret = proc.wait(timeout=5.0)
 
-            if producer_error and not yielded_any:
+            if producer_error and not yielded_any and not _is_cancelled():
                 raise RuntimeError(f"Edge TTS stream error: {producer_error[0]}") from producer_error[0]
-            if ret != 0 and not yielded_any:
+            if ret != 0 and not yielded_any and not _is_cancelled():
                 err_txt = stderr_bytes.decode("utf-8", errors="replace").strip()
                 raise RuntimeError(f"ffmpeg decode failed (rc={ret}): {err_txt}")
         finally:
+            done_event.set()
             abort_flag.set()
             if not fut.done():
                 fut.cancel()
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
+            _close_stdin_safe()
             if proc.poll() is None:
                 try:
                     proc.terminate()
@@ -299,12 +365,18 @@ class EdgeTTSEngine:
                         proc.kill()
                     except Exception:
                         pass
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
             for pipe in (proc.stdout, proc.stderr):
                 if pipe is not None:
                     try:
                         pipe.close()
                     except OSError:
                         pass
+            if cancel_watcher is not None and cancel_watcher.is_alive():
+                cancel_watcher.join(timeout=0.2)
 
     def synthesize(self, text: str) -> tuple[np.ndarray, int]:
         """Convert text to (float32_samples, sample_rate) at 24kHz mono with zero disk files."""

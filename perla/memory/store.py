@@ -757,6 +757,92 @@ class PersonalMemoryManager:
             message=f"Yaad rakh liya: {fact}",
         )
 
+    def import_memory_markdown(self, markdown_text: str) -> dict[str, Any]:
+        """
+        Reconcile human-edited `MEMORY.md` back into SQLite `memory.db`, FTS5, and semantic vectors.
+
+        Guarded by `contains_sensitive_secret()` so secrets are never persisted.
+        """
+        raw = markdown_text or ""
+        if contains_sensitive_secret(raw):
+            return {"ok": False, "error": SECRET_REFUSAL_MESSAGE, "count": 0}
+
+        bullet_dated_re = re.compile(r"^[-*•]\s*\[(\d{4}-\d{2}-\d{2})\]\s*(.+)$")
+        parsed: list[tuple[Optional[str], str]] = []
+        seen_keys: set[str] = set()
+
+        for raw_line in raw.splitlines():
+            s = raw_line.strip()
+            if not s or s.startswith("#") or s.startswith("<!--") or s.startswith("---"):
+                continue
+            date_prefix: Optional[str] = None
+            m = bullet_dated_re.match(s)
+            if m:
+                date_prefix = m.group(1)
+                fact = re.sub(r"\s+", " ", m.group(2)).strip()
+            else:
+                fact = re.sub(r"\s+", " ", s.lstrip("-*• ").strip())
+            if not fact:
+                continue
+            if contains_sensitive_secret(fact):
+                return {"ok": False, "error": SECRET_REFUSAL_MESSAGE, "count": 0}
+            norm = _normalize_fact_key(fact)
+            if not norm or norm in seen_keys:
+                continue
+            seen_keys.add(norm)
+            parsed.append((date_prefix, fact))
+
+        with self._lock:
+            self._ensure_store()
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with closing(self._connect()) as conn:
+                self._init_schema(conn)
+                existing_rows = conn.execute("SELECT created_at, fact FROM memories").fetchall()
+                existing_dates = {
+                    _normalize_fact_key(str(r["fact"])): str(r["created_at"])
+                    for r in existing_rows
+                }
+
+                conn.execute("DELETE FROM memories")
+                if self._has_fts5_table(conn):
+                    try:
+                        conn.execute("DELETE FROM memories_fts")
+                    except sqlite3.OperationalError:
+                        self._fts5_available = False
+                try:
+                    conn.execute("DELETE FROM memory_vectors")
+                except sqlite3.OperationalError:
+                    pass
+
+                for date_prefix, fact in parsed:
+                    norm = _normalize_fact_key(fact)
+                    if norm in existing_dates:
+                        created_at = existing_dates[norm]
+                    elif date_prefix:
+                        created_at = f"{date_prefix} 00:00:00"
+                    else:
+                        created_at = now_str
+                    cur = conn.execute(
+                        "INSERT INTO memories (created_at, fact) VALUES (?, ?)",
+                        (created_at, fact),
+                    )
+                    row_id = cur.lastrowid
+                    if self._has_fts5_table(conn) and row_id is not None:
+                        try:
+                            conn.execute(
+                                "INSERT INTO memories_fts (rowid, fact) VALUES (?, ?)",
+                                (row_id, fact),
+                            )
+                        except sqlite3.OperationalError:
+                            self._fts5_available = False
+                    if row_id is not None:
+                        self._semantic.upsert_vector(conn, int(row_id), fact)
+
+                conn.commit()
+                self._rewrite_memory_markdown(conn)
+
+        return {"ok": True, "count": len(parsed)}
+
     def recall_all(self, limit: int = 5) -> MemoryResult:
         entries = self.list_facts(limit=limit)
         if not entries:

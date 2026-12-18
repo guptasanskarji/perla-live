@@ -431,8 +431,14 @@ class ProactiveScheduler:
         ref_now = now or self._now()
         now_ts = ref_now.timestamp()
         threshold_sec = float(self.break_interval_minutes) * 60.0
+        idle_reset_sec = 20.0 * 60.0
 
         with self._lock:
+            idle_sec = now_ts - self._last_activity_epoch
+            if (not self._user_interacted_today) or idle_sec > idle_reset_sec:
+                self._session_start_epoch = now_ts
+                return None
+
             worked_sec = now_ts - self._session_start_epoch
             last_break = float(self._state.get("last_break_nudge_epoch", 0.0) or 0.0)
             since_last_break = now_ts - last_break if last_break > 0 else threshold_sec + 1.0

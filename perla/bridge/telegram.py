@@ -458,7 +458,7 @@ class TelegramBridge:
         m_file = _FILE_FIND_RE.match(clean)
         if m_file:
             query = m_file.group(1).strip()
-            matches = search_local_files(query, max_results=5)
+            matches = search_local_files(query, limit=5)
             if not matches:
                 return f"'{query}' naam ki koi local file nahi mili."
             return "Found files:\n" + "\n".join(f"- {p}" for p in matches)

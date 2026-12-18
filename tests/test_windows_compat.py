@@ -337,11 +337,12 @@ class TestWindowsDesktopActions:
         monkeypatch.setattr(sys, "platform", "win32")
         assert cmd_mod.has_accessibility_permission() is True
 
-        launched: list[list[str]] = []
+        launched: list[str] = []
         monkeypatch.setattr(
-            cmd_mod.subprocess,
-            "Popen",
-            lambda cmd, **kw: launched.append(list(cmd)) or MagicMock(),
+            cmd_mod.os,
+            "startfile",
+            lambda target: launched.append(str(target)),
+            raising=False,
         )
 
         gui_events: list[tuple] = []
@@ -356,21 +357,21 @@ class TestWindowsDesktopActions:
 
         eng = cmd_mod.InstantCommandEngine(SafetyGate(dry_run=False))
 
-        # App launches
+        # App launches (via os.startfile, zero cmd.exe shell parsing)
         assert eng.handle("open Chrome").executed is True
-        assert launched[-1] == ["cmd", "/c", "start", "", "chrome"]
+        assert launched[-1] == "chrome"
 
         assert eng.handle("open Edge").executed is True
-        assert launched[-1] == ["cmd", "/c", "start", "", "msedge"]
+        assert launched[-1] == "msedge"
 
         assert eng.handle("VS Code khol do").executed is True
-        assert launched[-1] == ["cmd", "/c", "start", "", "code"]
+        assert launched[-1] == "code"
 
         assert eng.handle("open Notepad").executed is True
-        assert launched[-1] == ["cmd", "/c", "start", "", "notepad"]
+        assert launched[-1] == "notepad"
 
         assert eng.handle("open Settings").executed is True
-        assert launched[-1] == ["cmd", "/c", "start", "", "ms-settings:"]
+        assert launched[-1] == "ms-settings:"
 
         # Scroll, click, double-click, type, hotkeys
         assert eng.handle("scroll down").executed is True

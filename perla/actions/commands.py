@@ -383,11 +383,14 @@ def search_local_files(
     query: str,
     roots: Optional[list[Path]] = None,
     limit: int = 3,
+    *,
+    max_results: Optional[int] = None,
 ) -> list[Path]:
     """Search for matching files under Desktop, Documents, and Downloads (Spotlight `mdfind` on macOS)."""
     clean_q = (query or "").strip()
     if not clean_q:
         return []
+    eff_limit = max(1, int(max_results if max_results is not None else limit))
     search_roots = roots if roots is not None else [
         Path.home() / "Desktop",
         Path.home() / "Documents",
@@ -430,9 +433,9 @@ def search_local_files(
                         continue
                     if q_low in fname.lower():
                         candidates.append(cur / fname)
-                        if len(candidates) >= limit * 4:
+                        if len(candidates) >= eff_limit * 4:
                             break
-                if len(candidates) >= limit * 4:
+                if len(candidates) >= eff_limit * 4:
                     break
 
     # Deduplicate and rank by closeness of basename match then shallowest path
@@ -451,7 +454,7 @@ def search_local_files(
             len(p.name),
         )
     )
-    return unique[:limit]
+    return unique[:eff_limit]
 
 
 def parse_weather_command(text: str, default_city: str = "New Delhi") -> Optional[str]:
@@ -955,13 +958,15 @@ class InstantCommandEngine:
     # ------------------------------------------------------------------
 
     def _win_open_app(self, target: str) -> tuple[bool, str]:
-        """Launch a Windows application or URI target non-blockingly."""
+        """Launch a Windows application, file, or URI target safely without cmd.exe shell parsing."""
+        clean = (target or "").strip()
+        if not clean:
+            return False, "Empty target."
         try:
-            subprocess.Popen(
-                ["cmd", "/c", "start", "", target],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            startfile = getattr(os, "startfile", None)
+            if startfile is None:
+                return False, "os.startfile is unavailable on this platform."
+            startfile(clean)
             return True, ""
         except Exception as e:
             return False, str(e)
