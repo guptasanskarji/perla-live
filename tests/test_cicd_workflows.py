@@ -121,6 +121,7 @@ class TestCIWorkflowContract:
         assert "ui/PerlaAEC.swift" in swift_runs
         assert "ui/PerlaMeetingAudio.swift" in swift_runs
         assert "ui/PerlaSTT.swift" in swift_runs
+        assert "ui/PerlaAppleLLM.swift" in swift_runs
         assert "xcrun --show-sdk-version" in swift_runs
 
         assert "build-package" in jobs

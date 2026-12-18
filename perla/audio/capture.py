@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import logging
 import os
 import queue
@@ -23,8 +24,38 @@ _BUILTIN_SPEAKER_KEYWORDS = ("macbook", "built-in", "internal", "speakers")
 _DEFAULT_AEC_BINARY = Path(__file__).resolve().parent.parent.parent / "ui" / "perla-aec"
 
 
+def _query_live_coreaudio_output_device(aec_binary: Optional[Path] = None) -> Optional[str]:
+    """Query live macOS CoreAudio default output device name via `perla-aec --check` (0.5s timeout)."""
+    if sys.platform != "darwin":
+        return None
+    binary = Path(aec_binary) if aec_binary is not None else _DEFAULT_AEC_BINARY
+    if not (binary.is_file() and os.access(binary, os.X_OK)):
+        return None
+    try:
+        proc = subprocess.run(
+            [str(binary), "--check"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=0.5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            data = json.loads(proc.stdout.strip())
+            if isinstance(data, dict):
+                name = str(data.get("output_device") or "").strip()
+                if name:
+                    return name
+    except Exception:
+        return None
+    return None
+
+
 def _is_builtin_speaker_output() -> bool:
     """Return True when default macOS output is built-in MacBook Speakers (where hardware AEC shines)."""
+    live_name = _query_live_coreaudio_output_device()
+    if live_name:
+        return any(kw in live_name.lower() for kw in _BUILTIN_SPEAKER_KEYWORDS)
     try:
         out_dev = sd.default.device[1] if isinstance(sd.default.device, (list, tuple)) else sd.default.device
         info = sd.query_devices(out_dev, kind="output")
@@ -221,12 +252,12 @@ class AudioCapture:
         # Keep Bluetooth earbuds in crisp A2DP stereo by using hardware AEC only on built-in speakers
         return _is_builtin_speaker_output()
 
-    def _aec_reader_loop(self, proc: subprocess.Popen[bytes]) -> None:
+    def _aec_reader_loop(self, proc: subprocess.Popen[bytes], stop_event: threading.Event) -> None:
         assert proc.stdout is not None
         bytes_per_chunk = self.chunk_size * 2
         raw_buf = bytearray()
         try:
-            while not self._stop_aec.is_set():
+            while not stop_event.is_set():
                 data = proc.stdout.read(bytes_per_chunk)
                 if not data:
                     break
@@ -239,15 +270,19 @@ class AudioCapture:
         except Exception as exc:
             logger.debug("Hardware AEC reader exited: %s", exc)
         finally:
-            if not self._stop_aec.is_set():
+            if not stop_event.is_set():
                 rc = proc.poll()
                 if rc is None:
                     try:
                         rc = proc.wait(timeout=0.2)
                     except Exception:
                         rc = proc.poll()
-                self._aec_exited.set()
-                logger.warning("perla-aec exited unexpectedly (rc=%s)", rc)
+                with self._lifecycle_lock:
+                    is_current = self._aec_proc is proc
+                    if is_current and not stop_event.is_set():
+                        self._aec_exited.set()
+                if is_current:
+                    logger.warning("perla-aec exited unexpectedly (rc=%s)", rc)
 
     def _start_hardware_aec(self) -> bool:
         """Start native macOS VoiceProcessingIO AEC subprocess. Returns True on success."""
@@ -275,14 +310,15 @@ class AudioCapture:
                             pass
                 return False
 
-            self._stop_aec.clear()
+            stop_event = threading.Event()
+            self._stop_aec = stop_event
             self._aec_exited.clear()
             self._aec_proc = proc
             self._hw_sample_rate = self.sample_rate
             self._using_hardware_aec = True
             self._aec_thread = threading.Thread(
                 target=self._aec_reader_loop,
-                args=(proc,),
+                args=(proc, stop_event),
                 name="perla-aec-reader",
                 daemon=True,
             )

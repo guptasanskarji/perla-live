@@ -281,6 +281,8 @@ class AppleFoundationModelsClient:
     def _extract_parts(
         self,
         messages: list[dict[str, Any]],
+        *,
+        max_instructions_tokens: int = MAX_INSTRUCTIONS_TOKENS,
     ) -> tuple[str, list[dict[str, Any]], str]:
         system_parts: list[str] = []
         convo: list[dict[str, Any]] = []
@@ -297,8 +299,9 @@ class AppleFoundationModelsClient:
                 convo.append({"role": role, "content": content})
 
         instructions = "\n".join(system_parts).strip()
-        if estimate_tokens(instructions) > MAX_INSTRUCTIONS_TOKENS:
-            instructions = _truncate_to_tokens(instructions, MAX_INSTRUCTIONS_TOKENS)
+        instr_cap = max(64, int(max_instructions_tokens))
+        if estimate_tokens(instructions) > instr_cap:
+            instructions = _truncate_to_tokens(instructions, instr_cap)
 
         if not convo:
             return instructions, [], ""
@@ -318,10 +321,19 @@ class AppleFoundationModelsClient:
         messages: list[dict[str, Any]],
         *,
         force_rotate: bool = False,
+        compact_retry: bool = False,
     ) -> tuple[dict[str, Any], int, bool, str]:
-        instructions, prior_turns, latest_user = self._extract_parts(messages)
+        eff_soft_cap = max(512, self.soft_token_cap // 2) if compact_retry else self.soft_token_cap
+        eff_instr_cap = max(64, MAX_INSTRUCTIONS_TOKENS // 2) if compact_retry else MAX_INSTRUCTIONS_TOKENS
+        eff_summary_cap = max(64, self.summary_max_tokens // 2) if compact_retry else self.summary_max_tokens
+        prev_summary = "" if compact_retry else self._rolling_summary
+
+        instructions, prior_turns, latest_user = self._extract_parts(
+            messages,
+            max_instructions_tokens=eff_instr_cap,
+        )
         instr_tokens = estimate_tokens(instructions)
-        user_budget = max(128, self.soft_token_cap - instr_tokens - self.summary_max_tokens - 256)
+        user_budget = max(128, eff_soft_cap - instr_tokens - eff_summary_cap - 256)
         if estimate_tokens(latest_user) > user_budget:
             latest_user = _truncate_to_tokens(latest_user, user_budget)
 
@@ -342,8 +354,9 @@ class AppleFoundationModelsClient:
         )
         should_rotate = (
             force_rotate
+            or compact_retry
             or instructions_changed
-            or (projected_session_tokens > self.soft_token_cap)
+            or (projected_session_tokens > eff_soft_cap)
         )
 
         summary_used = ""
@@ -354,14 +367,14 @@ class AppleFoundationModelsClient:
             reset_flag = True
             summary_used = compact_messages_to_summary(
                 prior_turns,
-                previous_summary=self._rolling_summary,
-                max_tokens=self.summary_max_tokens,
+                previous_summary=prev_summary,
+                max_tokens=eff_summary_cap,
             )
             if summary_used:
                 prompt_text = f"Context summary: {summary_used}\n\nUser: {latest_user}"
         elif not self._session_primed and prior_turns:
             # First turn on a newly spawned session with existing history
-            if prior_text_tokens <= self.summary_max_tokens:
+            if prior_text_tokens <= eff_summary_cap:
                 history_lines = [
                     f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}"
                     for m in prior_turns
@@ -370,8 +383,8 @@ class AppleFoundationModelsClient:
             else:
                 summary_used = compact_messages_to_summary(
                     prior_turns,
-                    previous_summary=self._rolling_summary,
-                    max_tokens=self.summary_max_tokens,
+                    previous_summary=prev_summary,
+                    max_tokens=eff_summary_cap,
                 )
                 if summary_used:
                     prompt_text = f"Context summary: {summary_used}\n\nUser: {latest_user}"
@@ -406,21 +419,30 @@ class AppleFoundationModelsClient:
         cancelled_by_watcher = threading.Event()
         deadline = time.monotonic() + max(1.0, float(timeout))
 
+        def _terminate_with_escalation() -> None:
+            try:
+                proc.terminate()
+            except OSError:
+                return
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            except OSError:
+                pass
+
         def _watch() -> None:
             while not watcher_stop.is_set():
                 if cancel_event is not None and cancel_event.is_set():
                     cancelled_by_watcher.set()
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
+                    _terminate_with_escalation()
                     return
                 if time.monotonic() >= deadline:
                     timed_out.set()
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
+                    _terminate_with_escalation()
                     return
                 watcher_stop.wait(timeout=0.025)
 
@@ -562,6 +584,7 @@ class AppleFoundationModelsClient:
                 payload, est_req_tokens, rotated, summary_used = self._prepare_request(
                     messages,
                     force_rotate=force_rotate,
+                    compact_retry=(attempt == 1),
                 )
                 if rotated:
                     self._reset_local_session_state()

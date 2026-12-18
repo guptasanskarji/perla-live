@@ -846,6 +846,7 @@ class PerlaLivePTY:
                 config=config,
                 port=config.dashboard.port,
                 session_watcher=self.session_watcher,
+                automations=self.automations,
             )
             if config.dashboard.enabled
             else None

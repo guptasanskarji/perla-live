@@ -792,7 +792,16 @@ class BrowserActionGuard:
                 level="WARNING",
                 tool=base,
             )
-        if base in ("browser_snapshot", "browser_navigate", "browser_click"):
+        if base in (
+            "browser_snapshot",
+            "browser_navigate",
+            "browser_click",
+            "browser_type",
+            "browser_press_key",
+            "browser_fill_form",
+            "browser_navigate_back",
+            "browser_navigate_forward",
+        ):
             self.update_snapshot(sanitized)
         if _CAPTCHA_MFA_RE.search(sanitized):
             return f"{HUMAN_HANDOFF_MESSAGE}\n\n{sanitized}"

@@ -26,7 +26,7 @@ private func installSignalHandlers() -> [DispatchSourceSignal] {
     for sig in [SIGTERM, SIGINT] {
         let src = DispatchSource.makeSignalSource(signal: sig, queue: DispatchQueue.global(qos: .utility))
         src.setEventHandler {
-            exit(0)
+            _exit(0)
         }
         src.resume()
         sources.append(src)

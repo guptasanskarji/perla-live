@@ -74,7 +74,7 @@ DEFAULT_DOCUMENT_PROMPT = (
     "Summarize this document concisely with key points and action items."
 )
 _OUTBOUND_BLOCKED_EXTENSIONS: frozenset[str] = frozenset(
-    {".pem", ".key", ".p12", ".pfx", ".kdbx", ".db", ".sqlite", ".sqlite3", ".npy"}
+    {".env", ".pem", ".key", ".p12", ".pfx", ".kdbx", ".db", ".sqlite", ".sqlite3", ".npy"}
 )
 _OUTBOUND_BLOCKED_DIR_NAMES: frozenset[str] = frozenset(
     {".ssh", ".aws", ".gnupg", ".kube", ".perla"}
@@ -494,8 +494,8 @@ def _path_has_blocked_outbound_component(p: Path) -> Optional[str]:
     name_low = p.name.lower()
     if (
         name_low in _OUTBOUND_BLOCKED_FILENAMES
-        or name_low.startswith(".env.")
-        or name_low.startswith("secrets.")
+        or name_low.startswith((".env", "secrets.", ".netrc", ".npmrc", ".pypirc"))
+        or name_low.endswith(".env")
     ):
         return f"Blocked sensitive file '{p.name}'."
     if p.suffix.lower() in _OUTBOUND_BLOCKED_EXTENSIONS:
@@ -773,6 +773,8 @@ def _build_multipart_form(
     file_field: str,
     file_path: Path,
     content_type: str = "audio/ogg",
+    *,
+    max_bytes: int = MAX_OUTBOUND_FILE_BYTES,
 ) -> tuple[bytes, str]:
     boundary = f"----PerlaBoundary{uuid.uuid4().hex}"
     chunks: list[bytes] = []
@@ -780,12 +782,20 @@ def _build_multipart_form(
         chunks.append(f"--{boundary}\r\n".encode("utf-8"))
         chunks.append(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode("utf-8"))
         chunks.append(f"{v}\r\n".encode("utf-8"))
-    file_bytes = file_path.read_bytes()
+    cap = max(1, int(max_bytes))
+    with open(file_path, "rb") as fh:
+        file_bytes = fh.read(cap + 1)
+    if len(file_bytes) > cap:
+        limit_mb = max(1, cap // (1024 * 1024))
+        raise TelegramAPIError(
+            f"File '{file_path.name}' exceeded the {limit_mb} MB upload safety limit while reading."
+        )
+    safe_filename = re.sub(r'[\r\n"\\]+', "_", file_path.name).strip() or "file"
     chunks.append(f"--{boundary}\r\n".encode("utf-8"))
     chunks.append(
         (
             f'Content-Disposition: form-data; name="{file_field}"; '
-            f'filename="{file_path.name}"\r\n'
+            f'filename="{safe_filename}"\r\n'
             f"Content-Type: {content_type}\r\n\r\n"
         ).encode("utf-8")
     )
@@ -1783,12 +1793,16 @@ class TelegramBridge:
                 log_event("telegram_remote_safety_blocked", reason=block_reason)
                 return (in_label, block_reason, "local")
 
+        is_image_doc = safe_ext in _IMAGE_DOC_MIME_TYPES
+        eff_doc_cap = MAX_INCOMING_PHOTO_BYTES if is_image_doc else MAX_INCOMING_DOC_BYTES
+        eff_limit_mb = 10 if is_image_doc else 15
+
         raw_size = doc_meta.get("file_size")
-        if isinstance(raw_size, (int, float)) and int(raw_size) > MAX_INCOMING_DOC_BYTES:
+        if isinstance(raw_size, (int, float)) and int(raw_size) > eff_doc_cap:
             size_mb = round(int(raw_size) / (1024 * 1024), 1)
             return (
                 in_label,
-                f"Document '{safe_name}' ({size_mb} MB) 15 MB safety limit se bada hai; reject kar diya.",
+                f"Document '{safe_name}' ({size_mb} MB) {eff_limit_mb} MB safety limit se bada hai; reject kar diya.",
                 "local",
             )
 
@@ -1810,17 +1824,17 @@ class TelegramBridge:
             os.close(fd)
             tmp_doc = Path(raw_tmp)
 
-            self.api.download_file(remote_path, tmp_doc, max_bytes=MAX_INCOMING_DOC_BYTES)
+            self.api.download_file(remote_path, tmp_doc, max_bytes=eff_doc_cap)
             actual_size = tmp_doc.stat().st_size
-            if actual_size > MAX_INCOMING_DOC_BYTES:
+            if actual_size > eff_doc_cap:
                 return (
                     in_label,
-                    f"Document '{safe_name}' 15 MB safety limit se bada hai; reject kar diya.",
+                    f"Document '{safe_name}' {eff_limit_mb} MB safety limit se bada hai; reject kar diya.",
                     "local",
                 )
 
             # Route image documents (.png/.jpg/.jpeg/.webp) directly to VisionClient
-            if safe_ext in _IMAGE_DOC_MIME_TYPES:
+            if is_image_doc:
                 img_bytes = tmp_doc.read_bytes()
                 reply, route = self._analyze_image_bytes(
                     img_bytes,

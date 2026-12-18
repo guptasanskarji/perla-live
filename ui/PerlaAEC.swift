@@ -89,19 +89,77 @@ final class CaptureContext {
     let maxRenderFrames: Int = 16384
     let renderBuf: UnsafeMutablePointer<Int16>
     let ring: LockFreePCMRingBuffer
-    var stopFlag: Int32 = 0
-    var callbackCount: Int32 = 0
+    let stopFlag: UnsafeMutablePointer<Int32>
+    let callbackCount: UnsafeMutablePointer<Int32>
 
     init(_ u: AudioUnit) {
         self.unit = u
         self.renderBuf = UnsafeMutablePointer<Int16>.allocate(capacity: maxRenderFrames)
         self.renderBuf.initialize(repeating: 0, count: maxRenderFrames)
         self.ring = LockFreePCMRingBuffer(powerOfTwoCapacity: 65536)
+        self.stopFlag = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+        self.stopFlag.initialize(to: 0)
+        self.callbackCount = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+        self.callbackCount.initialize(to: 0)
     }
 
     deinit {
         renderBuf.deinitialize(count: maxRenderFrames)
         renderBuf.deallocate()
+        stopFlag.deinitialize(count: 1)
+        stopFlag.deallocate()
+        callbackCount.deinitialize(count: 1)
+        callbackCount.deallocate()
+    }
+}
+
+private func queryDefaultOutputDeviceName() -> String {
+    var deviceID = AudioDeviceID(kAudioObjectUnknown)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    let st1 = AudioObjectGetPropertyData(
+        AudioObjectID(kAudioObjectSystemObject),
+        &addr,
+        0,
+        nil,
+        &size,
+        &deviceID
+    )
+    guard st1 == noErr, deviceID != AudioDeviceID(kAudioObjectUnknown) else {
+        return ""
+    }
+    var nameAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioObjectPropertyName,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var cfName: Unmanaged<CFString>? = nil
+    var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    let st2 = AudioObjectGetPropertyData(
+        deviceID,
+        &nameAddr,
+        0,
+        nil,
+        &nameSize,
+        &cfName
+    )
+    guard st2 == noErr, let retained = cfName else {
+        return ""
+    }
+    return retained.takeRetainedValue() as String
+}
+
+private func printCheckJSON(_ payload: [String: Any]) {
+    if let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
+       let line = String(data: data, encoding: .utf8)
+    {
+        print(line)
+    } else {
+        print("{\"available\": true, \"mode\": \"rt-ringbuffer\", \"output_device\": \"\"}")
     }
 }
 
@@ -122,7 +180,11 @@ var desc = AudioComponentDescription(
 
 guard let comp = AudioComponentFindNext(nil, &desc) else {
     if checkOnly {
-        print("{\"available\": false, \"reason\": \"VoiceProcessingIO component not found\"}")
+        printCheckJSON([
+            "available": false,
+            "reason": "VoiceProcessingIO component not found",
+            "output_device": queryDefaultOutputDeviceName(),
+        ])
     } else {
         fputs("VoiceProcessingIO component not found\n", stderr)
     }
@@ -130,7 +192,11 @@ guard let comp = AudioComponentFindNext(nil, &desc) else {
 }
 
 if checkOnly {
-    print("{\"available\": true, \"mode\": \"rt-ringbuffer\"}")
+    printCheckJSON([
+        "available": true,
+        "mode": "rt-ringbuffer",
+        "output_device": queryDefaultOutputDeviceName(),
+    ])
     exit(0)
 }
 
@@ -271,13 +337,13 @@ let ctxPtr = Unmanaged.passRetained(ctx).toOpaque()
 let sigQueue = DispatchQueue(label: "perla.aec.signals")
 let sigIntSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
 sigIntSrc.setEventHandler {
-    OSAtomicCompareAndSwap32Barrier(0, 1, &ctx.stopFlag)
+    OSAtomicCompareAndSwap32Barrier(0, 1, ctx.stopFlag)
 }
 sigIntSrc.resume()
 
 let sigTermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
 sigTermSrc.setEventHandler {
-    OSAtomicCompareAndSwap32Barrier(0, 1, &ctx.stopFlag)
+    OSAtomicCompareAndSwap32Barrier(0, 1, ctx.stopFlag)
 }
 sigTermSrc.resume()
 
@@ -285,7 +351,7 @@ sigTermSrc.resume()
 var inCb = AURenderCallbackStruct(
     inputProc: { inRefCon, ioActionFlags, inTimeStamp, _, inNumberFrames, _ in
         let c = Unmanaged<CaptureContext>.fromOpaque(inRefCon).takeUnretainedValue()
-        if c.stopFlag != 0 {
+        if OSAtomicAdd32Barrier(0, c.stopFlag) != 0 {
             return noErr
         }
         let frames = Int(inNumberFrames)
@@ -302,7 +368,7 @@ var inCb = AURenderCallbackStruct(
         )
         let status = AudioUnitRender(c.unit, ioActionFlags, inTimeStamp, 1, inNumberFrames, &abl)
         if status == noErr {
-            OSAtomicIncrement32(&c.callbackCount)
+            OSAtomicIncrement32Barrier(c.callbackCount)
             c.ring.push(from: c.renderBuf, count: frames)
         }
         return status
@@ -347,14 +413,13 @@ DispatchQueue(label: "perla.aec.writer", qos: .userInteractive).async {
             while written < totalBytes {
                 let n = write(STDOUT_FILENO, rawPtr.advanced(by: written), totalBytes - written)
                 if n <= 0 {
-                    OSAtomicCompareAndSwap32Barrier(0, 1, &ctx.stopFlag)
+                    OSAtomicCompareAndSwap32Barrier(0, 1, ctx.stopFlag)
                     return
                 }
                 written += n
             }
         } else {
-            OSMemoryBarrier()
-            if ctx.stopFlag != 0 {
+            if OSAtomicAdd32Barrier(0, ctx.stopFlag) != 0 {
                 return
             }
             usleep(4_000)  // 4 ms idle poll (~0.1% CPU)
@@ -364,7 +429,7 @@ DispatchQueue(label: "perla.aec.writer", qos: .userInteractive).async {
 
 st = AudioOutputUnitStart(au)
 guard st == noErr else {
-    OSAtomicCompareAndSwap32Barrier(0, 1, &ctx.stopFlag)
+    OSAtomicCompareAndSwap32Barrier(0, 1, ctx.stopFlag)
     fputs("AudioOutputUnitStart failed: \(st)\n", stderr)
     exit(11)
 }
@@ -385,7 +450,7 @@ var defaultOutAddr = AudioObjectPropertyAddress(
 let routeQueue = DispatchQueue(label: "perla.aec.route")
 let routeListener: AudioObjectPropertyListenerBlock = { _, _ in
     fputs("CoreAudio default device changed; exiting for restart\n", stderr)
-    OSAtomicCompareAndSwap32Barrier(0, 1, &ctx.stopFlag)
+    OSAtomicCompareAndSwap32Barrier(0, 1, ctx.stopFlag)
 }
 let inListenerStatus = AudioObjectAddPropertyListenerBlock(
     systemObject,
@@ -405,28 +470,30 @@ if maxDuration == nil {
     DispatchQueue.global(qos: .utility).async {
         var byte: UInt8 = 0
         while read(STDIN_FILENO, &byte, 1) > 0 {}
-        OSAtomicCompareAndSwap32Barrier(0, 1, &ctx.stopFlag)
+        OSAtomicCompareAndSwap32Barrier(0, 1, ctx.stopFlag)
     }
 }
 
-let startTime = Date()
-var lastSeenCallbacks: Int32 = OSAtomicAdd32Barrier(0, &ctx.callbackCount)
-var lastCallbackAdvanceTime = startTime
+let startNs = DispatchTime.now().uptimeNanoseconds
+let durationNs: UInt64? = maxDuration.map { UInt64(max(0.0, $0) * 1_000_000_000.0) }
+let stallLimitNs: UInt64 = 3_000_000_000  // 3.0s monotonic stall threshold
+var lastSeenCallbacks: Int32 = OSAtomicAdd32Barrier(0, ctx.callbackCount)
+var lastCallbackAdvanceNs: UInt64 = startNs
 var exitCode: Int32 = 0
-while OSAtomicAdd32Barrier(0, &ctx.stopFlag) == 0 {
-    let now = Date()
-    if let dur = maxDuration, now.timeIntervalSince(startTime) >= dur {
-        OSAtomicCompareAndSwap32Barrier(0, 1, &ctx.stopFlag)
+while OSAtomicAdd32Barrier(0, ctx.stopFlag) == 0 {
+    let nowNs = DispatchTime.now().uptimeNanoseconds
+    if let durNs = durationNs, (nowNs &- startNs) >= durNs {
+        OSAtomicCompareAndSwap32Barrier(0, 1, ctx.stopFlag)
         break
     }
-    let curCallbacks = OSAtomicAdd32Barrier(0, &ctx.callbackCount)
+    let curCallbacks = OSAtomicAdd32Barrier(0, ctx.callbackCount)
     if curCallbacks != lastSeenCallbacks {
         lastSeenCallbacks = curCallbacks
-        lastCallbackAdvanceTime = now
-    } else if maxDuration == nil && now.timeIntervalSince(lastCallbackAdvanceTime) >= 3.0 {
+        lastCallbackAdvanceNs = nowNs
+    } else if maxDuration == nil && (nowNs &- lastCallbackAdvanceNs) >= stallLimitNs {
         fputs("CoreAudio input stalled; exiting for restart\n", stderr)
         exitCode = 12
-        OSAtomicCompareAndSwap32Barrier(0, 1, &ctx.stopFlag)
+        OSAtomicCompareAndSwap32Barrier(0, 1, ctx.stopFlag)
         break
     }
     usleep(20_000)

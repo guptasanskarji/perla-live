@@ -13,7 +13,7 @@ import os
 import re
 import threading
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -474,15 +474,37 @@ def _parse_create_automation(text: str, *, source: str = "voice") -> Optional[di
     }
 
 
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[Path, threading.RLock] = {}
+
+
+def _get_path_lock(path: Path) -> threading.RLock:
+    """Return a canonical per-path RLock so all managers sharing an automations file serialize cleanly."""
+    try:
+        key = path.expanduser().resolve(strict=False)
+    except OSError:
+        key = path.expanduser()
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
 class PersonalAutomationManager:
     """Manages persistent recurring daily/weekly automations for Voice and Telegram."""
 
     def __init__(self, path: Optional[str | Path] = None) -> None:
         self._explicit_path = Path(path).expanduser() if path is not None else None
-        self._lock = threading.RLock()
         self._rules: list[AutomationRule] = []
         self._last_mtime_ns: int = -1
-        self._load_locked(force=True)
+        with self._lock:
+            self._load_locked(force=True)
+
+    @property
+    def _lock(self) -> threading.RLock:
+        return _get_path_lock(self.path)
 
     @property
     def path(self) -> Path:
@@ -744,6 +766,8 @@ class PersonalAutomationManager:
         if ref_now.tzinfo is None:
             ref_now = ref_now.astimezone()
         today_iso = ref_now.strftime("%Y-%m-%d")
+        yesterday_dt = ref_now - timedelta(days=1)
+        yesterday_iso = yesterday_dt.strftime("%Y-%m-%d")
 
         due: list[AutomationRule] = []
         changed = False
@@ -752,20 +776,38 @@ class PersonalAutomationManager:
             for rule in self._rules:
                 if not rule.enabled:
                     continue
-                if rule.last_run_date == today_iso:
+                is_midnight_rollover = (
+                    rule.hour == 23
+                    and rule.minute >= 58
+                    and ref_now.hour == 0
+                    and ref_now.minute < 2
+                )
+                if is_midnight_rollover:
+                    run_date_iso = yesterday_iso
+                    run_weekday = yesterday_dt.weekday()
+                    target_dt = yesterday_dt.replace(
+                        hour=rule.hour,
+                        minute=rule.minute,
+                        second=0,
+                        microsecond=0,
+                    )
+                else:
+                    run_date_iso = today_iso
+                    run_weekday = ref_now.weekday()
+                    target_dt = ref_now.replace(
+                        hour=rule.hour,
+                        minute=rule.minute,
+                        second=0,
+                        microsecond=0,
+                    )
+                if rule.last_run_date == run_date_iso:
                     continue
                 if rule.schedule_kind == "weekly":
-                    if rule.weekday is None or rule.weekday != ref_now.weekday():
+                    if rule.weekday is None or rule.weekday != run_weekday:
                         continue
-                target_dt = ref_now.replace(
-                    hour=rule.hour,
-                    minute=rule.minute,
-                    second=0,
-                    microsecond=0,
-                )
                 delta_sec = (ref_now - target_dt).total_seconds()
                 if 0.0 <= delta_sec < 120.0:
-                    rule.last_run_date = today_iso
+                    rule.last_run_date = run_date_iso
                     changed = True
                     due.append(AutomationRule(**asdict(rule)))
             if changed:

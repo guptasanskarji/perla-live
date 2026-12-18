@@ -74,7 +74,7 @@ swiftc -O ui/PerlaHUD.swift -o ui/perla-hud -framework Cocoa -framework Carbon -
 swiftc -O ui/PerlaAEC.swift -o ui/perla-aec -framework AudioToolbox -framework CoreAudio -framework Foundation
 swiftc -parse-as-library -O ui/PerlaSTT.swift -o ui/perla-stt -framework Speech -framework AVFAudio -framework Foundation
 swiftc -parse-as-library -O ui/PerlaAppleLLM.swift -o ui/perla-apple-llm -framework FoundationModels -framework Foundation
-swiftc -parse-as-library -O ui/PerlaMeetingAudio.swift -o ui/perla-meeting-audio -framework ScreenCaptureKit -framework AVFoundation -framework CoreMedia -framework CoreGraphics -framework Foundation
+swiftc -parse-as-library -O ui/PerlaMeetingAudio.swift -o ui/perla-meeting-audio -framework ScreenCaptureKit -framework AVFoundation -framework AudioToolbox -framework CoreMedia -framework CoreGraphics -framework Foundation
 
 # 5. Check permissions, audio devices, models, KWS/Voiceprint, Smart Turn, RAG & subsystems (18/18 checks)
 perla-doctor

@@ -435,13 +435,15 @@ class TestPerlaAecSwiftWatchdogInvariants:
         swift_path = REPO_ROOT / "ui" / "PerlaAEC.swift"
         src = swift_path.read_text(encoding="utf-8")
 
-        # Atomic callback counter incremented on successful AudioUnitRender
-        assert "var callbackCount: Int32 = 0" in src
-        assert "OSAtomicIncrement32(&c.callbackCount)" in src
-        # 3.0s callback stall watchdog exiting with code 12
+        # Heap-allocated atomic callback counter incremented on successful AudioUnitRender
+        assert "let callbackCount: UnsafeMutablePointer<Int32>" in src
+        assert "let stopFlag: UnsafeMutablePointer<Int32>" in src
+        assert "OSAtomicIncrement32Barrier(c.callbackCount)" in src
+        # Monotonic 3.0s callback stall watchdog exiting with code 12
+        assert "DispatchTime.now().uptimeNanoseconds" in src
         assert "CoreAudio input stalled; exiting for restart" in src
         assert "exitCode = 12" in src
-        assert "3.0" in src
+        assert "3_000_000_000" in src
         # CoreAudio default input + output route-change listeners and clean removal on exit
         assert "kAudioObjectSystemObject" in src
         assert "kAudioHardwarePropertyDefaultInputDevice" in src

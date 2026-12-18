@@ -347,7 +347,7 @@ def _humanize_project_folder(fp: Path, cwd_hint: str = "") -> str:
     if not raw:
         return ""
     if raw.startswith("-"):
-        # Claude encodes `/Users/apple/Desktop/foo` as `-Users-apple-Desktop-foo`
+        # Claude encodes `/Users/user/projects/foo` as `-Users-user-projects-foo`
         trimmed = raw.lstrip("-")
         parts = [p for p in trimmed.split("-") if p]
         if len(parts) >= 2:
@@ -404,6 +404,7 @@ class MultiSessionManager:
         self._claude_binary = str(claude_binary or "claude")
 
         self._lock = threading.RLock()
+        self._watch_lifecycle_lock = threading.Lock()
         self._last_sessions: list[SessionInfo] = []
         self._watched_session: Optional[SessionInfo] = None
         self._last_summary: str = ""
@@ -738,6 +739,8 @@ class MultiSessionManager:
                             )
                             now_ts = time.time()
                             with self._lock:
+                                if stop_event.is_set() or self._watched_session is not info:
+                                    break
                                 info.updated_epoch = now_ts
                                 info.active_recently = True
                                 self._last_summary = update_text
@@ -758,68 +761,71 @@ class MultiSessionManager:
 
     def watch_session(self, ref: str) -> tuple[bool, str]:
         """Resolve a session, start/switch a single background tailer from EOF, and return immediate status."""
-        info = self.resolve_session(ref)
-        if info is None:
-            return (
-                False,
-                f"Session '{ref}' nahi mila. 'sessions batao' bolkar list check karo.",
+        with self._watch_lifecycle_lock:
+            info = self.resolve_session(ref)
+            if info is None:
+                return (
+                    False,
+                    f"Session '{ref}' nahi mila. 'sessions batao' bolkar list check karo.",
+                )
+            if not info.transcript_path.is_file():
+                return (False, f"Session #{info.index} ka transcript file nahi mila.")
+
+            # Stop previous watcher cleanly before starting new one
+            self._stop_watcher_thread(timeout=2.0)
+
+            try:
+                initial_offset = info.transcript_path.stat().st_size
+            except OSError:
+                initial_offset = 0
+
+            ok, summary = self.summarize_session(info)
+            last_summary = summary if ok else ""
+
+            stop_ev = threading.Event()
+            thread = threading.Thread(
+                target=self._tail_loop,
+                args=(info, initial_offset, stop_ev),
+                name=f"perla-session-watch-{info.kind}",
+                daemon=True,
             )
-        if not info.transcript_path.is_file():
-            return (False, f"Session #{info.index} ka transcript file nahi mila.")
+            with self._lock:
+                self._watched_session = info
+                self._last_summary = last_summary
+                self._watch_stop_event = stop_ev
+                self._watch_thread = thread
+            thread.start()
 
-        # Stop previous watcher cleanly before starting new one
-        self._stop_watcher_thread(timeout=2.0)
-
-        try:
-            initial_offset = info.transcript_path.stat().st_size
-        except OSError:
-            initial_offset = 0
-
-        ok, summary = self.summarize_session(info)
-        last_summary = summary if ok else ""
-
-        stop_ev = threading.Event()
-        thread = threading.Thread(
-            target=self._tail_loop,
-            args=(info, initial_offset, stop_ev),
-            name=f"perla-session-watch-{info.kind}",
-            daemon=True,
-        )
-        with self._lock:
-            self._watched_session = info
-            self._last_summary = last_summary
-            self._watch_stop_event = stop_ev
-            self._watch_thread = thread
-        thread.start()
-
-        log_event(
-            "session_watcher_started",
-            kind=info.kind,
-            session_id=info.session_id[:16],
-            index=info.index,
-        )
-        msg = f"Watching [{info.kind}] #{info.index} ({redact_secrets(info.title)})."
-        if last_summary:
-            msg = f"{msg}\n{last_summary}"
-        return (True, redact_secrets(msg))
+            log_event(
+                "session_watcher_started",
+                kind=info.kind,
+                session_id=info.session_id[:16],
+                index=info.index,
+            )
+            msg = f"Watching [{info.kind}] #{info.index} ({redact_secrets(info.title)})."
+            if last_summary:
+                msg = f"{msg}\n{last_summary}"
+            return (True, redact_secrets(msg))
 
     def unwatch_session(self) -> str:
         """Stop watching the currently watched session cleanly."""
-        with self._lock:
-            prev = self._watched_session
-            self._watched_session = None
-            self._last_summary = ""
-        self._stop_watcher_thread(timeout=2.0)
-        if prev is None:
-            return "Abhi koi session watch nahi ho raha hai."
-        log_event("session_watcher_stopped", kind=prev.kind, session_id=prev.session_id[:16])
-        return redact_secrets(f"Stopped watching [{prev.kind}] #{prev.index} ({prev.title}).")
+        with self._watch_lifecycle_lock:
+            with self._lock:
+                prev = self._watched_session
+                self._watched_session = None
+                self._last_summary = ""
+            self._stop_watcher_thread(timeout=2.0)
+            if prev is None:
+                return "Abhi koi session watch nahi ho raha hai."
+            log_event("session_watcher_stopped", kind=prev.kind, session_id=prev.session_id[:16])
+            return redact_secrets(f"Stopped watching [{prev.kind}] #{prev.index} ({prev.title}).")
 
     def stop(self, timeout: float = 2.0) -> None:
         """Stop any running watcher thread cleanly with zero leaks."""
-        with self._lock:
-            self._watched_session = None
-        self._stop_watcher_thread(timeout=timeout)
+        with self._watch_lifecycle_lock:
+            with self._lock:
+                self._watched_session = None
+            self._stop_watcher_thread(timeout=timeout)
 
     def send_prompt(
         self,

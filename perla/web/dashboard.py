@@ -249,6 +249,7 @@ class DashboardServer:
         doctor_fn: Optional[Callable[[Path, bool], dict[str, Any]]] = None,
         heartbeat_interval_s: float = 5.0,
         session_watcher: Optional[MultiSessionManager] = None,
+        automations: Optional[PersonalAutomationManager] = None,
     ) -> None:
         self.config_path = (
             Path(config_path)
@@ -266,6 +267,7 @@ class DashboardServer:
         self._lock = threading.Lock()
         self._rag_lock = threading.Lock()
         self._owns_session_watcher: bool = session_watcher is None
+        self._automations: Optional[PersonalAutomationManager] = automations
         self._session_watcher: MultiSessionManager = (
             session_watcher
             if session_watcher is not None
@@ -772,8 +774,19 @@ class DashboardServer:
             return Path(self.paths.automations_path).expanduser()
         return automations_mod.DEFAULT_AUTOMATIONS_PATH
 
+    def _get_automations_manager(self) -> PersonalAutomationManager:
+        target_path = self._get_automations_path()
+        if self._automations is not None:
+            try:
+                if self._automations.path.resolve(strict=False) == target_path.resolve(strict=False):
+                    return self._automations
+            except OSError:
+                if self._automations.path == target_path:
+                    return self._automations
+        return PersonalAutomationManager(path=target_path)
+
     def _get_automations(self) -> dict[str, Any]:
-        mgr = PersonalAutomationManager(path=self._get_automations_path())
+        mgr = self._get_automations_manager()
         rules = [r.to_dict() for r in mgr.list_rules()]
         return {
             "path": str(mgr.path),
@@ -783,7 +796,7 @@ class DashboardServer:
 
     def _toggle_automation(self, rule_id: int) -> tuple[int, dict[str, Any]]:
         with self._lock:
-            mgr = PersonalAutomationManager(path=self._get_automations_path())
+            mgr = self._get_automations_manager()
             updated = mgr.toggle_rule(rule_id)
         if updated is None:
             return HTTPStatus.NOT_FOUND, {"error": f"Automation #{rule_id} not found."}
@@ -791,7 +804,7 @@ class DashboardServer:
 
     def _delete_automation(self, rule_id: int) -> tuple[int, dict[str, Any]]:
         with self._lock:
-            mgr = PersonalAutomationManager(path=self._get_automations_path())
+            mgr = self._get_automations_manager()
             removed = mgr.delete_rule(rule_id)
         if not removed:
             return HTTPStatus.NOT_FOUND, {"error": f"Automation #{rule_id} not found."}
