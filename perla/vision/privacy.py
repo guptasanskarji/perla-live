@@ -144,7 +144,10 @@ def check_active_screen_privacy() -> tuple[VisionPrivacyDecision, dict[str, str]
             frontmost_app=app_name,
             only_if_frontmost=True,
         )
-    window_title = tab_title or front_title or app_name
+    window_title = (
+        " | ".join(p for p in dict.fromkeys([tab_title.strip(), front_title.strip()]) if p)
+        or app_name
+    )
     effective_app = browser or app_name
     decision = check_vision_privacy(
         app_name=effective_app,

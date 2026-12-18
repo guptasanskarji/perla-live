@@ -711,6 +711,7 @@ class PerlaLivePTY:
         self._last_stream_volatile_churn: Optional[float] = None
         self._last_stream_finalize_ms: Optional[float] = None
         self._active_backchannel: Optional[BackchannelTimer] = None
+        self._active_bc_cancel: Optional[threading.Event] = None
         self._backchannel_lock = threading.Lock()
         self._stdout_lock = threading.Lock()
         self._remote_agy_lock = threading.Lock()
@@ -849,6 +850,7 @@ class PerlaLivePTY:
                 port=config.dashboard.port,
                 session_watcher=self.session_watcher,
                 automations=self.automations,
+                notes_timers=self.notes_timers,
             )
             if config.dashboard.enabled
             else None
@@ -1048,18 +1050,17 @@ class PerlaLivePTY:
         self.kws.threshold = float(new_cfg.wake.kws_threshold)
         self.kws.cooldown_seconds = max(0.0, float(new_cfg.wake.kws_cooldown_seconds))
         self.kws.kws_engine = (new_cfg.wake.kws_engine or "auto").strip().lower()
+        if hasattr(self.kws, "model_path"):
+            self.kws.model_path = new_cfg.wake.kws_model_path or None
         if hasattr(self.kws, "keywords_file"):
             self.kws.keywords_file = new_cfg.wake.keywords_file or None
         if hasattr(self.kws, "sherpa_model_dir"):
             self.kws.sherpa_model_dir = new_cfg.wake.sherpa_kws_model_dir or None
         if new_kws_sig != old_kws_sig:
-            if self.kws.kws_engine not in ("off", "none", "disabled"):
-                try:
-                    self.kws.load()
-                except Exception as exc:
-                    logger.warning("Hot KWS reload failed (%s)", exc)
-            else:
-                self.kws.reset()
+            try:
+                self.kws.load()
+            except Exception as exc:
+                logger.warning("Hot KWS reload failed (%s)", exc)
         self.voiceprint.enabled = bool(new_cfg.wake.voiceprint_enabled)
         self.voiceprint.threshold = float(new_cfg.wake.voiceprint_threshold)
         self.smart_turn.enabled = bool(new_cfg.stt.smart_turn_enabled)
@@ -1190,6 +1191,10 @@ class PerlaLivePTY:
         with self._backchannel_lock:
             bc = self._active_backchannel
             self._active_backchannel = None
+            bc_cancel = self._active_bc_cancel
+            self._active_bc_cancel = None
+        if bc_cancel is not None:
+            bc_cancel.set()
         if bc is not None:
             bc.cancel()
 
@@ -1823,6 +1828,8 @@ class PerlaLivePTY:
 
         # Subtle 0ms cached Roman-Hinglish backchannel if LLM takes >750ms before first spoken clause
         bc_timer: Optional[BackchannelTimer] = None
+        bc_cancel_event = threading.Event()
+        first_clause_seen = False
         if (
             self.config.brain.backchannels_enabled
             and not self._muted_event.is_set()
@@ -1830,7 +1837,9 @@ class PerlaLivePTY:
         ):
             def _should_suppress() -> bool:
                 return (
-                    self._muted_event.is_set()
+                    first_clause_seen
+                    or bc_cancel_event.is_set()
+                    or self._muted_event.is_set()
                     or self._stop_event.is_set()
                     or cancel_event.is_set()
                     or self._barge_in_event.is_set()
@@ -1839,8 +1848,18 @@ class PerlaLivePTY:
                 )
 
             def _play_bc(samples: np.ndarray, sr: int) -> None:
-                if not _should_suppress():
-                    self.playback.play_pcm(samples, sr, cancel_event=cancel_event)
+                with self._backchannel_lock:
+                    if (
+                        first_clause_seen
+                        or bc_cancel_event.is_set()
+                        or _should_suppress()
+                        or not self._speak_queue.empty()
+                    ):
+                        return
+                    play_cancel = bc_cancel_event
+                if play_cancel.is_set() or _should_suppress():
+                    return
+                self.playback.play_pcm(samples, sr, cancel_event=play_cancel)
 
             bc_timer = BackchannelTimer(
                 bank=self.backchannels,
@@ -1850,11 +1869,12 @@ class PerlaLivePTY:
             )
             with self._backchannel_lock:
                 self._active_backchannel = bc_timer
+                self._active_bc_cancel = bc_cancel_event
             bc_timer.start()
 
         def _worker() -> None:
+            nonlocal first_clause_seen
             printed_header = False
-            first_clause_seen = False
 
             def _on_token(tok: str) -> None:
                 nonlocal printed_header
@@ -1872,13 +1892,15 @@ class PerlaLivePTY:
 
             def _on_clause(clause: str) -> None:
                 nonlocal first_clause_seen
-                if bc_timer is not None:
-                    bc_timer.mark_first_clause()
-                if cancel_event.is_set() or self._stop_event.is_set() or self._muted_event.is_set():
-                    return
-                if not first_clause_seen:
-                    first_clause_seen = True
-                self._speak_queue.put(("__clause__", clause))
+                with self._backchannel_lock:
+                    bc_cancel_event.set()
+                    if bc_timer is not None:
+                        bc_timer.mark_first_clause()
+                    if cancel_event.is_set() or self._stop_event.is_set() or self._muted_event.is_set():
+                        return
+                    if not first_clause_seen:
+                        first_clause_seen = True
+                    self._speak_queue.put(("__clause__", clause))
 
             try:
                 assert self.brain is not None
@@ -1905,6 +1927,7 @@ class PerlaLivePTY:
                 logger.exception("StandaloneBrain turn crashed: %s", exc)
                 log_event("brain_turn_crash", level="ERROR", backend=self.backend, error=str(exc))
             finally:
+                bc_cancel_event.set()
                 if bc_timer is not None:
                     bc_timer.cancel()
                 self._stream_turn_active.clear()
@@ -1916,6 +1939,7 @@ class PerlaLivePTY:
                         self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}"')
 
         if self._stop_event.is_set():
+            bc_cancel_event.set()
             if bc_timer is not None:
                 bc_timer.cancel()
             self._stream_turn_active.clear()
@@ -2249,16 +2273,19 @@ class PerlaLivePTY:
         if not cleaned:
             return True
 
-        if not self._is_speaking.is_set():
-            self._barge_in_event.clear()
-            self._disarm_barge_in(fetching=True)
-            self._speak_started_at = time.monotonic()
-            self._last_spoken_text = cleaned
-            self._is_speaking.set()
-        else:
-            # Disarm barge-in between streaming clauses while next clause TTS is fetched
-            self._disarm_barge_in(fetching=True)
-            self._last_spoken_text = f"{self._last_spoken_text} {cleaned}".strip()
+        with self._backchannel_lock:
+            if self._active_bc_cancel is not None:
+                self._active_bc_cancel.set()
+            if not self._is_speaking.is_set():
+                self._barge_in_event.clear()
+                self._disarm_barge_in(fetching=True)
+                self._speak_started_at = time.monotonic()
+                self._last_spoken_text = cleaned
+                self._is_speaking.set()
+            else:
+                # Disarm barge-in between streaming clauses while next clause TTS is fetched
+                self._disarm_barge_in(fetching=True)
+                self._last_spoken_text = f"{self._last_spoken_text} {cleaned}".strip()
 
         self._hud("speaking", "Perla · Speaking", cleaned)
 
@@ -3512,12 +3539,18 @@ class PerlaLivePTY:
                         keyword=kws_res.keyword,
                         score=round(kws_res.score, 3),
                     )
-                    if kws_res.action == "sleep":
-                        self._follow_up_event.clear()
-                        self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}"')
-                        continue
-                    if kws_res.action == "stop":
-                        self.trigger_stop_now()
+                    if kws_res.action in ("sleep", "stop"):
+                        if handoff_pre_roll and self.voiceprint.enabled:
+                            if not self._check_owner_voiceprint(
+                                np.concatenate(handoff_pre_roll),
+                                sr,
+                                context=f"kws_{kws_res.action}",
+                            ):
+                                continue
+                        if kws_res.action == "sleep":
+                            self._follow_up_event.clear()
+                        else:
+                            self.trigger_stop_now()
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}"')
                         continue
                     if not is_using_builtin_speakers():
@@ -3531,6 +3564,9 @@ class PerlaLivePTY:
                     )
                     if audio is None:
                         logger.warning("Dropped utterance (%s)", "kws_post_wake_no_speech")
+                        self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
+                        continue
+                    if not self._check_owner_voiceprint(audio, sr, context="kws_wake"):
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
                         continue
                     preview = self._last_stream_final

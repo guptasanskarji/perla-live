@@ -111,6 +111,8 @@ class AudioPlayback:
         self._out_stream: Any = None
         self._active_cb_state: Optional[_CallbackStreamState] = None
         self._stream_playing: bool = False
+        self._stream_gen: int = 0
+        self._active_call_stop: Optional[threading.Event] = None
         self._stream_stop_event = threading.Event()
 
     def _cleanup_temp_locked(self) -> None:
@@ -173,13 +175,27 @@ class AudioPlayback:
         Returns True if playback finished uninterrupted, False if interrupted by `stop()` or `cancel_event`.
         Falls back gracefully to `play_async` if `sounddevice.OutputStream` is unavailable.
         """
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+
         self.stop()
         sr = max(1, int(sample_rate))
-        self._stream_stop_event.clear()
+        call_stop_event = threading.Event()
+        with self._lock:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            self._stream_gen += 1
+            my_gen = self._stream_gen
+            if self._active_call_stop is not None:
+                self._active_call_stop.set()
+            self._active_call_stop = call_stop_event
+            self._stream_stop_event.clear()
 
         def _aborted() -> bool:
-            return self._stream_stop_event.is_set() or (
-                cancel_event is not None and cancel_event.is_set()
+            return (
+                call_stop_event.is_set()
+                or self._stream_gen != my_gen
+                or (cancel_event is not None and cancel_event.is_set())
             )
 
         if _aborted():
@@ -201,6 +217,8 @@ class AudioPlayback:
                 on_level=on_level,
                 cancel_event=cancel_event,
                 on_audio_start=on_audio_start,
+                call_stop_event=call_stop_event,
+                my_gen=my_gen,
             )
 
         use_callback = _supports_callback_output_stream(output_stream_cls, sd)
@@ -256,7 +274,8 @@ class AudioPlayback:
                 with self._lock:
                     if self._out_stream is target_stream:
                         self._out_stream = None
-                        self._stream_playing = False
+                        if self._stream_gen == my_gen:
+                            self._stream_playing = False
                     if state is not None and self._active_cb_state is state:
                         self._active_cb_state = None
                 try:
@@ -326,21 +345,41 @@ class AudioPlayback:
                 if supports_blocksize:
                     kwargs["blocksize"] = 256
                 new_stream = output_stream_cls(**kwargs)
+                aborted_before_start = False
                 with self._stream_op_lock:
                     with self._lock:
-                        self._out_stream = new_stream
-                        self._active_cb_state = state
-                        self._stream_playing = True
+                        if _aborted():
+                            aborted_before_start = True
+                        else:
+                            self._out_stream = new_stream
+                            self._active_cb_state = state
+                            self._stream_playing = True
+                if aborted_before_start:
+                    try:
+                        new_stream.close()
+                    except Exception:
+                        pass
+                    return None, None
                 new_stream.start()
                 return new_stream, state
 
             new_stream = output_stream_cls(samplerate=target_sr, channels=1, dtype="float32")
-            new_stream.start()
+            aborted_before_start = False
             with self._stream_op_lock:
                 with self._lock:
-                    self._out_stream = new_stream
-                    self._active_cb_state = None
-                    self._stream_playing = True
+                    if _aborted():
+                        aborted_before_start = True
+                    else:
+                        self._out_stream = new_stream
+                        self._active_cb_state = None
+                        self._stream_playing = True
+            if aborted_before_start:
+                try:
+                    new_stream.close()
+                except Exception:
+                    pass
+                return None, None
+            new_stream.start()
             return new_stream, None
 
         try:
@@ -373,6 +412,8 @@ class AudioPlayback:
                     sub_block = max(256, int(active_sr * 0.04))
                     try:
                         stream, cb_state = _open_stream(active_sr)
+                        if stream is None:
+                            return False
                         used_stream = True
                     except Exception:
                         if not used_stream:
@@ -441,6 +482,8 @@ class AudioPlayback:
                         on_level=on_level,
                         cancel_event=cancel_event,
                         on_audio_start=on_audio_start,
+                        call_stop_event=call_stop_event,
+                        my_gen=my_gen,
                     )
                 return True
             logger.warning("Streaming PCM playback error: %s", exc)
@@ -453,7 +496,10 @@ class AudioPlayback:
                     pass
             _close_stream_once(stream, aborted=_aborted(), state=cb_state)
             with self._lock:
-                self._stream_playing = False
+                if self._stream_gen == my_gen:
+                    self._stream_playing = False
+                    if self._active_call_stop is call_stop_event:
+                        self._active_call_stop = None
                 if cb_state is not None and self._active_cb_state is cb_state:
                     self._active_cb_state = None
 
@@ -465,11 +511,23 @@ class AudioPlayback:
         on_level: Optional[Callable[[float], None]] = None,
         cancel_event: Optional[threading.Event] = None,
         on_audio_start: Optional[Callable[[], None]] = None,
+        call_stop_event: Optional[threading.Event] = None,
+        my_gen: Optional[int] = None,
     ) -> bool:
         parts: list[np.ndarray] = []
         sr = sample_rate
+
+        def _pre_aborted() -> bool:
+            if call_stop_event is not None and call_stop_event.is_set():
+                return True
+            if my_gen is not None and self._stream_gen != my_gen:
+                return True
+            return self._stream_stop_event.is_set() or (
+                cancel_event is not None and cancel_event.is_set()
+            )
+
         for item in chunk_iter:
-            if self._stream_stop_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+            if _pre_aborted():
                 return False
             if isinstance(item, tuple):
                 raw_samples, sr = item[0], int(item[1])
@@ -482,6 +540,10 @@ class AudioPlayback:
             return True
         combined = parts[0] if len(parts) == 1 else np.concatenate(parts)
         self.play_async(combined, sr)
+        fb_stop = threading.Event()
+        with self._lock:
+            self._active_call_stop = fb_stop
+            self._stream_stop_event.clear()
         if on_audio_start is not None:
             try:
                 on_audio_start()
@@ -490,7 +552,7 @@ class AudioPlayback:
         win = max(1, int(sr * 0.05))
         t_start = time.monotonic()
         while self.is_playing:
-            if self._stream_stop_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+            if fb_stop.is_set() or (cancel_event is not None and cancel_event.is_set()):
                 self.stop()
                 if on_level is not None:
                     on_level(0.0)
@@ -504,7 +566,7 @@ class AudioPlayback:
             time.sleep(0.025)
         if on_level is not None:
             on_level(0.0)
-        return not (self._stream_stop_event.is_set() or (cancel_event is not None and cancel_event.is_set()))
+        return not (fb_stop.is_set() or (cancel_event is not None and cancel_event.is_set()))
 
     def play_pcm(
         self,
@@ -636,6 +698,9 @@ class AudioPlayback:
         """Immediately halt active playback (~2-10 ms) without cross-thread CoreAudio abort() deadlocks."""
         self._stream_stop_event.set()
         with self._lock:
+            self._stream_gen += 1
+            if self._active_call_stop is not None:
+                self._active_call_stop.set()
             cb_state = self._active_cb_state
             if cb_state is not None:
                 self._stream_playing = False

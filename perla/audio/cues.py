@@ -31,10 +31,16 @@ class AudioCues:
     def _resolve(self, rel_or_abs: str) -> Optional[Path]:
         if not rel_or_abs:
             return None
-        candidate = Path(rel_or_abs)
-        if not candidate.is_absolute():
-            candidate = self.base_dir / candidate
-        return candidate if candidate.is_file() else None
+        raw = Path(rel_or_abs)
+        if raw.is_absolute():
+            return raw if raw.is_file() else None
+        candidate = self.base_dir / raw
+        if candidate.is_file():
+            return candidate
+        bundled = Path(__file__).resolve().parent.parent / "_bundled" / raw
+        if bundled.is_file():
+            return bundled
+        return None
 
     def _play_path(self, rel_or_abs: str, blocking: bool = False) -> None:
         if not self.config.enabled:

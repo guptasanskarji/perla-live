@@ -12,7 +12,21 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from perla.utils.subprocess_utils import win_no_window_kwargs
+
 logger = logging.getLogger(__name__)
+
+
+def resolve_ui_asset(filename: str, base_dir: Optional[Path] = None) -> Optional[Path]:
+    """Locate a UI binary or Swift source in `base_dir/ui/` or wheel-bundled `perla/_bundled/ui/`."""
+    if base_dir is not None:
+        local = Path(base_dir) / "ui" / filename
+        if local.is_file():
+            return local
+    bundled = Path(__file__).resolve().parent.parent / "_bundled" / "ui" / filename
+    if bundled.is_file():
+        return bundled
+    return None
 
 
 class PerlaHUD:
@@ -43,13 +57,28 @@ class PerlaHUD:
         self._write_lock = threading.Lock()
         self._last_level_ts: float = 0.0
 
+    def resolve_source_path(self) -> Optional[Path]:
+        """Locate `PerlaHUD.swift` in the repo checkout or wheel-bundled `perla/_bundled/ui/`."""
+        return resolve_ui_asset("PerlaHUD.swift", base_dir=self.base_dir)
+
     def _resolve_launch_command(self) -> Optional[list[str]]:
         """Return the platform-specific HUD command, or None if unavailable."""
         if sys.platform == "darwin":
-            if not self.binary_path.is_file():
+            if self.binary_path.is_file():
+                return [str(self.binary_path), "--position", self.position]
+            bundled_bin = Path(__file__).resolve().parent.parent / "_bundled" / "ui" / "perla-hud"
+            if bundled_bin.is_file():
+                return [str(bundled_bin), "--position", self.position]
+            src = self.resolve_source_path()
+            if src is not None:
+                logger.warning(
+                    "Perla HUD binary not found at %s (Swift source available at %s)",
+                    self.binary_path,
+                    src,
+                )
+            else:
                 logger.warning("Perla HUD binary not found at %s", self.binary_path)
-                return None
-            return [str(self.binary_path), "--position", self.position]
+            return None
         if sys.platform == "win32":
             return [sys.executable, "-m", "perla.ui.windows_hud", "--position", self.position]
         return None
@@ -70,6 +99,7 @@ class PerlaHUD:
                 stderr=subprocess.DEVNULL,
                 text=True,
                 bufsize=1,
+                **win_no_window_kwargs(),
             )
             self._reader_thread = threading.Thread(
                 target=self._read_actions,

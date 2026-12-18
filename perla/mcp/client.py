@@ -17,6 +17,7 @@ from perla.actions.browser_agent import BrowserActionGuard, is_browser_tool
 from perla.brain.providers import DEFAULT_SECRETS_PATH, load_secrets_env
 from perla.mcp.safety import MCPSafetyDecision, SafetyGate, classify_mcp_tool
 from perla.utils.logging_manager import log_event, redact_secrets
+from perla.utils.subprocess_utils import win_no_window_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -221,6 +222,7 @@ class MCPStdioClient:
                 stderr=subprocess.PIPE,
                 env=env,
                 bufsize=0,
+                **win_no_window_kwargs(),
             )
         except OSError as exc:
             raise MCPError(f"Failed to spawn MCP server '{self.config.name}': {exc}") from exc

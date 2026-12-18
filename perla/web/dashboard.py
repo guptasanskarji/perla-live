@@ -54,6 +54,7 @@ from perla.utils.model_provisioner import (
     normalize_model_keys,
     provision_models,
 )
+from perla.utils.notes_timers import NotesAndTimersManager, _get_tasks_file_lock
 from perla.web.ui_html import render_dashboard_html
 
 logger = logging.getLogger(__name__)
@@ -258,6 +259,7 @@ class DashboardServer:
         heartbeat_interval_s: float = 5.0,
         session_watcher: Optional[MultiSessionManager] = None,
         automations: Optional[PersonalAutomationManager] = None,
+        notes_timers: Optional[NotesAndTimersManager] = None,
         provision_models_fn: Optional[Callable[..., list[Any]]] = None,
     ) -> None:
         self.config_path = (
@@ -284,6 +286,7 @@ class DashboardServer:
         self._models_thread: Optional[threading.Thread] = None
         self._owns_session_watcher: bool = session_watcher is None
         self._automations: Optional[PersonalAutomationManager] = automations
+        self._notes_timers: Optional[NotesAndTimersManager] = notes_timers
         self._session_watcher: MultiSessionManager = (
             session_watcher
             if session_watcher is not None
@@ -323,9 +326,28 @@ class DashboardServer:
         report = run_doctor(self.paths.config_path, check_screen=False)
         return list(report.get("checks", []))
 
+    def _get_shared_notes_timers(self) -> Optional[NotesAndTimersManager]:
+        if self._notes_timers is None:
+            return None
+        target = self.paths.tasks_state_path
+        try:
+            if self._notes_timers.state_path.resolve(strict=False) == target.resolve(strict=False):
+                return self._notes_timers
+        except OSError:
+            if self._notes_timers.state_path == target:
+                return self._notes_timers
+        return None
+
     def _build_heartbeat_payload(self) -> dict[str, Any]:
-        tasks = _read_tasks_state(self.paths.tasks_state_path)
-        pending_todos = sum(1 for t in tasks.get("todos", []) if isinstance(t, dict) and not t.get("done"))
+        shared = self._get_shared_notes_timers()
+        if shared is not None:
+            pending_todos = shared.pending_todo_count()
+        else:
+            with _get_tasks_file_lock(self.paths.tasks_state_path):
+                tasks = _read_tasks_state(self.paths.tasks_state_path)
+            pending_todos = sum(
+                1 for t in tasks.get("todos", []) if isinstance(t, dict) and not t.get("done")
+            )
         profiler = LatencyProfiler(log_path=self.paths.latency_path)
         lat = profiler.summarize(limit=30)
         vp = OwnerVoiceprintVerifier(
@@ -411,7 +433,7 @@ class DashboardServer:
         return HTTPStatus.OK, {"ok": True, "message": res.message}
 
     def _get_tasks(self) -> dict[str, Any]:
-        with self._lock:
+        with _get_tasks_file_lock(self.paths.tasks_state_path):
             state = _read_tasks_state(self.paths.tasks_state_path)
         now = time.time()
         timers_out: list[dict[str, Any]] = []
@@ -449,7 +471,11 @@ class DashboardServer:
         clean = (text or "").strip()
         if not clean:
             return HTTPStatus.BAD_REQUEST, {"error": "Todo text cannot be empty."}
-        with self._lock:
+        shared = self._get_shared_notes_timers()
+        if shared is not None:
+            item = shared.add_todo_item(clean)
+            return HTTPStatus.CREATED, {"ok": True, "todo": item}
+        with _get_tasks_file_lock(self.paths.tasks_state_path):
             state = _read_tasks_state(self.paths.tasks_state_path)
             todos = state.setdefault("todos", [])
             next_id = max((int(t.get("id", 0)) for t in todos if isinstance(t, dict)), default=0) + 1
@@ -464,7 +490,13 @@ class DashboardServer:
         return HTTPStatus.CREATED, {"ok": True, "todo": item}
 
     def _toggle_todo(self, todo_id: int) -> tuple[int, dict[str, Any]]:
-        with self._lock:
+        shared = self._get_shared_notes_timers()
+        if shared is not None:
+            updated = shared.toggle_todo_item(todo_id)
+            if updated is None:
+                return HTTPStatus.NOT_FOUND, {"error": f"Todo #{todo_id} not found."}
+            return HTTPStatus.OK, {"ok": True, "todo": updated}
+        with _get_tasks_file_lock(self.paths.tasks_state_path):
             state = _read_tasks_state(self.paths.tasks_state_path)
             for td in state.get("todos", []):
                 if isinstance(td, dict) and int(td.get("id", -1)) == todo_id:
@@ -474,7 +506,12 @@ class DashboardServer:
         return HTTPStatus.NOT_FOUND, {"error": f"Todo #{todo_id} not found."}
 
     def _delete_todo(self, todo_id: int) -> tuple[int, dict[str, Any]]:
-        with self._lock:
+        shared = self._get_shared_notes_timers()
+        if shared is not None:
+            if not shared.delete_todo_item(todo_id):
+                return HTTPStatus.NOT_FOUND, {"error": f"Todo #{todo_id} not found."}
+            return HTTPStatus.OK, {"ok": True, "deleted_id": todo_id}
+        with _get_tasks_file_lock(self.paths.tasks_state_path):
             state = _read_tasks_state(self.paths.tasks_state_path)
             todos = state.get("todos", [])
             kept = [t for t in todos if not (isinstance(t, dict) and int(t.get("id", -1)) == todo_id)]

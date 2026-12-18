@@ -481,6 +481,17 @@ class _SystemAudioCapture:
         if pa_stream is not None:
             try:
                 pa_stream.stop_stream()
+            except Exception:
+                pass
+        reader = self._reader_thread
+        self._reader_thread = None
+        if reader is not None and reader.is_alive() and reader is not threading.current_thread():
+            try:
+                reader.join(timeout=0.6)
+            except Exception:
+                pass
+        if pa_stream is not None:
+            try:
                 pa_stream.close()
             except Exception:
                 pass

@@ -750,8 +750,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func onScreenParametersChanged() {
-        if let anchor = orbAnchorCenter {
-            let screen = activeScreen(for: anchor)
+        if let anchor = orbAnchorCenter, let screen = activeScreen(for: anchor) {
             let vf = screen.visibleFrame
             let half = orbDiameter / 2.0
             orbAnchorCenter = NSPoint(
@@ -845,7 +844,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func applyMagneticEdgeSnap(for center: NSPoint) -> NSPoint {
-        let screen = activeScreen(for: center)
+        guard let screen = activeScreen(for: center) else { return center }
         let vf = screen.visibleFrame
         let half = orbDiameter / 2.0
         var sx = center.x
@@ -892,9 +891,9 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func setupPanel() {
         let initialSize = NSSize(width: orbDiameter + badgePadSide, height: orbDiameter + badgePadTop)
-        let screen = activeScreen(for: orbAnchorCenter)
-        let initAnchor = orbAnchorCenter ?? defaultOrbCenter(in: screen.visibleFrame)
-        let initExpandRight = shouldExpandToRight(orbCenter: initAnchor, in: screen.visibleFrame, extraWidth: 0)
+        let visibleFrame = activeScreen(for: orbAnchorCenter)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let initAnchor = orbAnchorCenter ?? defaultOrbCenter(in: visibleFrame)
+        let initExpandRight = shouldExpandToRight(orbCenter: initAnchor, in: visibleFrame, extraWidth: 0)
         expandToRight = initExpandRight
         let initOrbLocal = orbLocalCenter(panelSize: initialSize, showBubble: false, toRight: initExpandRight)
         currentOrbLocalCenter = initOrbLocal
@@ -1154,7 +1153,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func activeScreen(for point: NSPoint?) -> NSScreen {
+    private func activeScreen(for point: NSPoint?) -> NSScreen? {
         if let pt = point {
             for screen in NSScreen.screens {
                 if screen.frame.contains(pt) {
@@ -1172,7 +1171,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let winScreen = panel?.screen {
             return winScreen
         }
-        return NSScreen.main ?? NSScreen.screens.first!
+        return NSScreen.main ?? NSScreen.screens.first
     }
 
     private func defaultOrbCenter(in screenFrame: NSRect) -> NSPoint {
@@ -1219,8 +1218,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func computeFrame(for size: NSSize, orbLocal: NSPoint) -> NSRect {
-        let screen = activeScreen(for: orbAnchorCenter)
-        let screenFrame = screen.visibleFrame
+        let screenFrame = activeScreen(for: orbAnchorCenter)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let anchor = orbAnchorCenter ?? defaultOrbCenter(in: screenFrame)
         let rawX = anchor.x - orbLocal.x
         let rawY = anchor.y - orbLocal.y
@@ -1230,8 +1228,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func resolveLayout() -> (panelSize: NSSize, glassSize: NSSize, showActions: Bool, showBubble: Bool, toRight: Bool) {
-        let screen = activeScreen(for: orbAnchorCenter)
-        let screenFrame = screen.visibleFrame
+        let screenFrame = activeScreen(for: orbAnchorCenter)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let anchor = orbAnchorCenter ?? defaultOrbCenter(in: screenFrame)
 
         if isOrbHovered {

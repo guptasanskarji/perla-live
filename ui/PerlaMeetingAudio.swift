@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreGraphics
 import CoreMedia
+import Darwin
 import Foundation
 import ScreenCaptureKit
 
@@ -11,9 +12,24 @@ import ScreenCaptureKit
 //   perla-meeting-audio                  # Stream system audio until stdin closes or SIGTERM
 //   perla-meeting-audio --duration 1.0   # Capture for N seconds and exit cleanly
 
-private var gStopFlag: Int32 = 0
+private let gStopFlag: UnsafeMutablePointer<Int32> = {
+    let p = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+    p.initialize(to: 0)
+    return p
+}()
+
+@inline(__always)
+private func requestStop() {
+    OSAtomicCompareAndSwap32Barrier(0, 1, gStopFlag)
+}
+
+@inline(__always)
+private func shouldStop() -> Bool {
+    return OSAtomicAdd32Barrier(0, gStopFlag) != 0
+}
+
 private func handleSignal(_ sig: Int32) {
-    gStopFlag = 1
+    OSAtomicCompareAndSwap32Barrier(0, 1, gStopFlag)
 }
 
 @available(macOS 13.0, *)
@@ -21,6 +37,7 @@ final class MeetingAudioDelegate: NSObject, SCStreamOutput, SCStreamDelegate {
     private let targetSampleRate: Double = 16000.0
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard !shouldStop() else { return }
         guard type == .audio, sampleBuffer.isValid else { return }
         guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
               let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else {
@@ -147,15 +164,26 @@ final class MeetingAudioDelegate: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         pcm.withUnsafeBytes { bytes in
-            if let base = bytes.baseAddress {
-                _ = write(STDOUT_FILENO, base, bytes.count)
+            guard let base = bytes.baseAddress else { return }
+            let totalBytes = bytes.count
+            var written = 0
+            while written < totalBytes {
+                let n = write(STDOUT_FILENO, base.advanced(by: written), totalBytes - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    requestStop()
+                    return
+                }
             }
         }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         fputs("ScreenCaptureKit stream stopped: \(error.localizedDescription)\n", stderr)
-        gStopFlag = 1
+        requestStop()
     }
 }
 
@@ -221,11 +249,11 @@ struct PerlaMeetingAudioMain {
             DispatchQueue.global(qos: .utility).async {
                 var byte: UInt8 = 0
                 while read(STDIN_FILENO, &byte, 1) > 0 {}
-                gStopFlag = 1
+                requestStop()
             }
 
             let start = Date()
-            while gStopFlag == 0 {
+            while !shouldStop() {
                 if let limit = maxDuration, Date().timeIntervalSince(start) >= limit {
                     break
                 }

@@ -233,7 +233,7 @@ class StreamingWakeWordDetector:
         return True
 
     def load(self) -> bool:
-        """Load the configured KWS engine (`sherpa`, `openwakeword`, `auto`, or `whisper`)."""
+        """Load the configured KWS engine (`sherpa`, `openwakeword`, `auto`, or `whisper`/`off`/`none`/`disabled`)."""
         self._ready = False
         self._model = None
         self._sherpa = None
@@ -241,10 +241,11 @@ class StreamingWakeWordDetector:
         self._active_engine = "whisper"
         self._last_action = ""
         self._last_keyword = ""
+        self._buffer = np.empty(0, dtype=np.int16)
 
         engine = (self.kws_engine or "auto").strip().lower()
-        if engine == "whisper":
-            self._status_detail = "Disabled (kws_engine=whisper; using Silero VAD + Whisper)"
+        if engine in ("whisper", "off", "none", "disabled"):
+            self._status_detail = f"Disabled (kws_engine={engine}; using Silero VAD + Whisper)"
             return False
 
         if engine == "sherpa":
