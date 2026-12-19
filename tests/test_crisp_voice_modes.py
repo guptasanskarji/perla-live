@@ -142,10 +142,10 @@ class TestCondenseForSpeech:
     ) -> None:
         rich = (
             "Session watcher upgraded (local commit 06b97e4, 516 unit + 2 live tests pass, "
-            "19/19 perla-doctor OK) by (emily-porter) at 11:56 IST. "
-            "Build check (11:56 IST, IDLE, forge-server 0 jobs, 12 GiB free) finished on "
+            "19/19 perla-doctor OK) by (worker-alpha) at 11:56 IST. "
+            "Build check (11:56 IST, IDLE, build-server 0 jobs, 12 GiB free) finished on "
             "commit b82ef2d in /Users/apple/Desktop/innovate/perla-live/perla/live_pty.py "
-            "for session e1418981-d103-4aa7-911e-5e996e6c1132. "
+            "for session 11111111-2222-3333-4444-555555555555. "
             "See https://example.com/report for raw logs."
         )
 
@@ -153,12 +153,12 @@ class TestCondenseForSpeech:
         assert normal
         assert "06b97e4" not in normal
         assert "b82ef2d" not in normal
-        assert "emily-porter" not in normal
+        assert "worker-alpha" not in normal
         assert "11:56 IST" not in normal
-        assert "forge-server 0 jobs" not in normal
+        assert "build-server 0 jobs" not in normal
         assert "perla-doctor OK" not in normal
         assert "/Users/apple/" not in normal
-        assert "e1418981-d103-4aa7-911e-5e996e6c1132" not in normal
+        assert "11111111-2222-3333-4444-555555555555" not in normal
         assert "https://" not in normal
         assert "(" not in normal and ")" not in normal
         assert "Session watcher upgraded" in normal
@@ -167,25 +167,25 @@ class TestCondenseForSpeech:
         brief = condense_for_speech(rich, mode="brief")
         assert brief
         assert "06b97e4" not in brief
-        assert "emily-porter" not in brief
+        assert "worker-alpha" not in brief
         assert len(brief) <= 160
 
         study = condense_for_speech(rich, mode="study")
         assert study == clean_for_speech(rich)
         assert "06b97e4" in study
-        assert "emily-porter" in study
+        assert "worker-alpha" in study
         assert "11:56 IST" in study
-        assert "forge-server 0 jobs" in study
+        assert "build-server 0 jobs" in study
         assert "516 unit + 2 live tests pass" in study
         # UUIDs and URLs still never spoken aloud even in study mode
-        assert "e1418981-d103-4aa7-911e-5e996e6c1132" not in study
+        assert "11111111-2222-3333-4444-555555555555" not in study
         assert "https://" not in study
 
     def test_general_structured_status_list_condensed_in_normal_brief_and_full_in_study(self) -> None:
         report = (
-            "## Deployment Pipeline Status (11:56 IST, IDLE, forge-server 0 jobs)\n"
+            "## Deployment Pipeline Status (11:56 IST, IDLE, build-server 0 jobs)\n"
             "1. API gateway (commit 06b97e4): PASSED and archived — latency 14ms.\n"
-            "2. Auth worker (emily-porter): PASSED and archived — zero errors.\n"
+            "2. Auth worker (worker-alpha): PASSED and archived — zero errors.\n"
             "3. Billing sync: FAILED — timeout connecting to upstream webhook.\n"
             "4. Search indexer: PENDING — waiting on billing retry.\n\n"
             "Remaining disk space: 12 GiB free."
@@ -195,7 +195,7 @@ class TestCondenseForSpeech:
         assert normal
         assert len(normal) <= 260
         assert "06b97e4" not in normal
-        assert "emily-porter" not in normal
+        assert "worker-alpha" not in normal
         assert "11:56 IST" not in normal
         assert "**" not in normal and "##" not in normal
         # Crisp takeaway captures passed + needs work + remaining metric without bullet recitation
@@ -310,16 +310,16 @@ class TestSessionWatcherDualChannelAndAgyPrintFix:
         now = time.time()
 
         detailed_reply = (
-            "Latest verification run (11:56 IST, IDLE, forge-server 0 jobs, 12 GiB free):\n"
+            "Latest verification run (11:56 IST, IDLE, build-server 0 jobs, 12 GiB free):\n"
             "1. Core pipeline (local commit 06b97e4): PASSED and archived (99.4%).\n"
-            "2. Audio capture (emily-porter): PASSED and archived.\n"
+            "2. Audio capture (worker-alpha): PASSED and archived.\n"
             "3. Sync worker: FAILED — needs retry fix on reconnect.\n"
             "4. Final audit: PENDING — waiting on sync worker.\n\n"
             "Remaining disk space: 12 GiB free."
         )
         _make_agy_session(
             agy_dir,
-            "e1418981-d103-4aa7-911e-5e996e6c1132",
+            "11111111-2222-3333-4444-555555555555",
             [
                 {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nCheck status\n</USER_REQUEST>"},
                 {"step_index": 1, "type": "PLANNER_RESPONSE", "content": detailed_reply},
@@ -339,7 +339,7 @@ class TestSessionWatcherDualChannelAndAgyPrintFix:
         _make_summaries_db(
             agy_root,
             [
-                ("e1418981-d103-4aa7-911e-5e996e6c1132", "master_guide_random", "", 0, "running"),
+                ("11111111-2222-3333-4444-555555555555", "project_alpha_guide", "", 0, "running"),
                 ("aaaaaaaa-0000-0000-0000-000000000002", "perla_voice_core", "", 0, "idle"),
                 ("aaaaaaaa-0000-0000-0000-000000000003", "invoice_parser", "", 0, "idle"),
                 ("aaaaaaaa-0000-0000-0000-000000000004", "fourth_old_project", "", 0, "idle"),
@@ -364,26 +364,26 @@ class TestSessionWatcherDualChannelAndAgyPrintFix:
             assert "fifth_archived_job" in res_list.message
             assert res_list.spoken_summary
             assert "5 recent sessions" in res_list.spoken_summary
-            assert "master_guide_random" in res_list.spoken_summary
+            assert "project_alpha_guide" in res_list.spoken_summary
             assert "perla_voice_core" in res_list.spoken_summary
             assert "invoice_parser" in res_list.spoken_summary
             assert "fourth_old_project" not in res_list.spoken_summary
             assert "fifth_archived_job" not in res_list.spoken_summary
-            assert "e1418981-d103-4aa7-911e-5e996e6c1132" not in res_list.spoken_summary
+            assert "11111111-2222-3333-4444-555555555555" not in res_list.spoken_summary
 
             # 3. Pin & list pinned sessions
-            mgr.pin_session("master guide random")
+            mgr.pin_session("project alpha guide")
             res_pin_list = mgr.handle("pinned sessions batao", source="voice")
             assert res_pin_list.matched is True
-            assert "★ [agy] master_guide_random" in res_pin_list.message
+            assert "★ [agy] project_alpha_guide" in res_pin_list.message
             assert "1 pinned session" in res_pin_list.spoken_summary
-            assert "master_guide_random" in res_pin_list.spoken_summary
+            assert "project_alpha_guide" in res_pin_list.spoken_summary
 
             # 4. Status command: rich structured written message vs crisp spoken headline
-            res_st = mgr.handle("master guide random ka last status batao", source="voice")
+            res_st = mgr.handle("project alpha guide ka last status batao", source="voice")
             assert res_st.matched is True
             assert "1. Core pipeline (local commit 06b97e4)" in res_st.message
-            assert "2. Audio capture (emily-porter)" in res_st.message
+            assert "2. Audio capture (worker-alpha)" in res_st.message
             assert "3. Sync worker: FAILED" in res_st.message
             assert "4. Final audit: PENDING" in res_st.message
             assert "Remaining disk space: 12 GiB free." in res_st.message
@@ -392,19 +392,19 @@ class TestSessionWatcherDualChannelAndAgyPrintFix:
             assert spoken
             assert len(spoken) <= 260
             assert "06b97e4" not in spoken
-            assert "emily-porter" not in spoken
+            assert "worker-alpha" not in spoken
             assert "11:56 IST" not in spoken
-            assert "e1418981-d103-4aa7-911e-5e996e6c1132" not in spoken
+            assert "11111111-2222-3333-4444-555555555555" not in spoken
             assert "1." not in spoken and "3." not in spoken
-            assert "master_guide_random" in spoken
+            assert "project_alpha_guide" in spoken
 
             # 5. Watch session also provides crisp spoken_summary + full written message
-            res_w = mgr.handle("watch session master guide random", source="voice")
+            res_w = mgr.handle("watch session project alpha guide", source="voice")
             assert res_w.matched is True
             assert "1. Core pipeline (local commit 06b97e4)" in res_w.message
             assert res_w.spoken_summary
             assert "06b97e4" not in res_w.spoken_summary
-            assert "emily-porter" not in res_w.spoken_summary
+            assert "worker-alpha" not in res_w.spoken_summary
             assert len(res_w.spoken_summary) <= 260
         finally:
             mgr.stop()
@@ -489,7 +489,7 @@ class TestTelegramBridgeAlwaysFullDetails:
 
         detailed_reply = (
             "Release checklist (11:56 IST, local commit 06b97e4):\n"
-            "1. Auth migration (emily-porter): PASSED and archived.\n"
+            "1. Auth migration (worker-alpha): PASSED and archived.\n"
             "2. Billing webhook: FAILED — timeout retry needed.\n"
             "3. Smoke suite: PASSED (516 unit + 2 live tests pass).\n"
             "Remaining disk space: 12 GiB free."
@@ -549,7 +549,7 @@ class TestTelegramBridgeAlwaysFullDetails:
             )
             assert len(api.sent_messages) == 1
             tg_text = api.sent_messages[0][1]
-            assert "1. Auth migration (emily-porter): PASSED and archived." in tg_text
+            assert "1. Auth migration (worker-alpha): PASSED and archived." in tg_text
             assert "2. Billing webhook: FAILED" in tg_text
             assert "3. Smoke suite: PASSED (516 unit + 2 live tests pass)." in tg_text
             assert "local commit 06b97e4" in tg_text
@@ -563,11 +563,11 @@ class TestTelegramBridgeAlwaysFullDetails:
                 }
             )
             assert len(api.sent_messages) == 2
-            assert "1. Auth migration (emily-porter): PASSED and archived." in api.sent_messages[1][1]
+            assert "1. Auth migration (worker-alpha): PASSED and archived." in api.sent_messages[1][1]
             assert "local commit 06b97e4" in api.sent_messages[1][1]
             assert len(synthesized_texts) == 1
             assert "06b97e4" not in synthesized_texts[0]
-            assert "emily-porter" not in synthesized_texts[0]
+            assert "worker-alpha" not in synthesized_texts[0]
             assert len(synthesized_texts[0]) <= 260
         finally:
             bridge.stop()
@@ -603,7 +603,7 @@ class TestLivePTYDualChannelAndHITLProtection:
 
         detailed_reply = (
             "Pipeline update (11:56 IST, IDLE, local commit 06b97e4):\n"
-            "1. Ingestion service (emily-porter): PASSED and archived.\n"
+            "1. Ingestion service (worker-alpha): PASSED and archived.\n"
             "2. Feature builder: PASSED and archived.\n"
             "3. Ranking eval: FAILED — needs threshold adjustment.\n"
             "Remaining disk space: 12 GiB free."
@@ -636,12 +636,12 @@ class TestLivePTYDualChannelAndHITLProtection:
             assert app.modes.name == "normal"
             assert app._handle_quick_command("ranking pipeline ka last status batao") is True
             printed = stdout_buf.getvalue()
-            assert "1. Ingestion service (emily-porter): PASSED and archived." in printed
+            assert "1. Ingestion service (worker-alpha): PASSED and archived." in printed
             assert "3. Ranking eval: FAILED — needs threshold adjustment." in printed
             assert "local commit 06b97e4" in printed
             assert len(spoken_queue) == 1
             assert "06b97e4" not in spoken_queue[0]
-            assert "emily-porter" not in spoken_queue[0]
+            assert "worker-alpha" not in spoken_queue[0]
             assert "11:56 IST" not in spoken_queue[0]
             assert "1." not in spoken_queue[0]
             assert len(spoken_queue[0]) <= 260
@@ -658,7 +658,7 @@ class TestLivePTYDualChannelAndHITLProtection:
             assert "Ingestion service" in spoken_queue[0]
             assert "needs threshold adjustment" in spoken_queue[0]
             assert "06b97e4" in spoken_queue[0]
-            assert "emily-porter" in spoken_queue[0]
+            assert "worker-alpha" in spoken_queue[0]
             assert "12 GiB free" in spoken_queue[0]
         finally:
             app.session_watcher.stop()

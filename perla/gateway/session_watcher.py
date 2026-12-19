@@ -1001,12 +1001,12 @@ class MultiSessionManager:
         for s in pool:
             if low in s.title.lower():
                 return s
-        # 6. Normalized title substring match (e.g. "master guide random" -> "master_guide_random")
+        # 6. Normalized title substring match (e.g. "project alpha guide" -> "project_alpha_guide")
         if norm:
             for s in pool:
                 if norm in _normalize_session_ref(s.title):
                     return s
-        # 7. Compact alphanumeric match (e.g. "masterguide" -> "master_guide_random")
+        # 7. Compact alphanumeric match (e.g. "projectalpha" -> "project_alpha_guide")
         if len(compact) >= 3:
             for s in pool:
                 if compact in _compact_session_ref(s.title):
@@ -1931,7 +1931,7 @@ class MultiSessionManager:
                     spoken_summary=spoken,
                 )
 
-        # 8. Implicit named session status (e.g. "master guide random ka last status batao")
+        # 8. Implicit named session status (e.g. "project alpha guide ka last status batao")
         # Only claims match when `ref` actually resolves to an existing session.
         for pat in _STATUS_IMPLICIT_REF_PATTERNS:
             m = pat.match(clean)

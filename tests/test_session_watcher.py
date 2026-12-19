@@ -919,7 +919,7 @@ class TestConversationSummariesDBAndSubagentFilter:
         # but clean real titles in conversation_summaries.db
         _make_agy_session(
             agy_dir,
-            "e1418981-d103-4aa7-911e-5e996e6c1132",
+            "11111111-2222-3333-4444-555555555555",
             [
                 {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nfallback snippet 1\n</USER_REQUEST>"},
                 {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Master guide deployment complete."},
@@ -966,11 +966,11 @@ class TestConversationSummariesDBAndSubagentFilter:
         _make_summaries_db(
             agy_root,
             [
-                ("e1418981-d103-4aa7-911e-5e996e6c1132", "master_guide_random", "", 0, "idle"),
+                ("11111111-2222-3333-4444-555555555555", "project_alpha_guide", "", 0, "idle"),
                 ("aaaaaaaa-0000-0000-0000-000000000002", "under_obsidian", "", 0, "running"),
                 ("bbbbbbbb-0000-0000-0000-000000000003", "", "", 0, "idle"),
                 ("subagent-depth-1", "noisy_subagent_depth", "", 1, "done"),
-                ("subagent-parent-1", "noisy_subagent_parent", "e1418981-d103-4aa7-911e-5e996e6c1132", 0, "done"),
+                ("subagent-parent-1", "noisy_subagent_parent", "11111111-2222-3333-4444-555555555555", 0, "done"),
             ],
         )
 
@@ -984,19 +984,19 @@ class TestConversationSummariesDBAndSubagentFilter:
         # Subagents filtered out; only 3 top-level sessions remain
         assert [s.session_id for s in sessions] == [
             "aaaaaaaa-0000-0000-0000-000000000002",
-            "e1418981-d103-4aa7-911e-5e996e6c1132",
+            "11111111-2222-3333-4444-555555555555",
             "bbbbbbbb-0000-0000-0000-000000000003",
         ]
         # Real titles preferred over 1st-prompt fallback; empty DB title falls back cleanly
         assert sessions[0].title == "under_obsidian"
-        assert sessions[1].title == "master_guide_random"
+        assert sessions[1].title == "project_alpha_guide"
         assert "Fallback prompt title check" in sessions[2].title
 
         # Fuzzy space / underscore / hyphen name matching in resolve_session()
-        assert mgr.resolve_session("master guide random").session_id == "e1418981-d103-4aa7-911e-5e996e6c1132"  # type: ignore[union-attr]
-        assert mgr.resolve_session("master-guide-random").session_id == "e1418981-d103-4aa7-911e-5e996e6c1132"  # type: ignore[union-attr]
-        assert mgr.resolve_session("MASTER_GUIDE_RANDOM").session_id == "e1418981-d103-4aa7-911e-5e996e6c1132"  # type: ignore[union-attr]
-        assert mgr.resolve_session("master guide").session_id == "e1418981-d103-4aa7-911e-5e996e6c1132"  # type: ignore[union-attr]
+        assert mgr.resolve_session("project alpha guide").session_id == "11111111-2222-3333-4444-555555555555"  # type: ignore[union-attr]
+        assert mgr.resolve_session("project-alpha-guide").session_id == "11111111-2222-3333-4444-555555555555"  # type: ignore[union-attr]
+        assert mgr.resolve_session("PROJECT_ALPHA_GUIDE").session_id == "11111111-2222-3333-4444-555555555555"  # type: ignore[union-attr]
+        assert mgr.resolve_session("project alpha").session_id == "11111111-2222-3333-4444-555555555555"  # type: ignore[union-attr]
         assert mgr.resolve_session("under obsidian").session_id == "aaaaaaaa-0000-0000-0000-000000000002"  # type: ignore[union-attr]
         assert mgr.resolve_session("noisy_subagent_depth") is None
         assert mgr.resolve_session("noisy_subagent_parent") is None
@@ -1033,7 +1033,7 @@ class TestPinnedSessionsAndHinglishCommands:
         # Older session that will be pinned (should rise to index #1 once pinned!)
         _make_agy_session(
             agy_dir,
-            "e1418981-d103-4aa7-911e-5e996e6c1132",
+            "11111111-2222-3333-4444-555555555555",
             [
                 {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\ninitial\n</USER_REQUEST>"},
                 {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Master guide random status is all green."},
@@ -1053,7 +1053,7 @@ class TestPinnedSessionsAndHinglishCommands:
         _make_summaries_db(
             agy_root,
             [
-                ("e1418981-d103-4aa7-911e-5e996e6c1132", "master_guide_random", "", 0, "idle"),
+                ("11111111-2222-3333-4444-555555555555", "project_alpha_guide", "", 0, "idle"),
                 ("newer-session-2", "perla", "", 0, "running"),
             ],
         )
@@ -1066,14 +1066,14 @@ class TestPinnedSessionsAndHinglishCommands:
 
         assert mgr.list_pinned_sessions() == []
         initial = mgr.list_sessions()
-        assert [s.title for s in initial] == ["perla", "master_guide_random"]
+        assert [s.title for s in initial] == ["perla", "project_alpha_guide"]
         assert all(s.pinned is False for s in initial)
 
         # Pin via fuzzy voice name
-        ok, msg = mgr.pin_session("master guide random")
+        ok, msg = mgr.pin_session("project alpha guide")
         assert ok is True
         assert "★" in msg
-        assert "master_guide_random" in msg
+        assert "project_alpha_guide" in msg
 
         # Verify exact JSON schema & 0600 permissions
         assert pinned_path.is_file()
@@ -1085,22 +1085,22 @@ class TestPinnedSessionsAndHinglishCommands:
             "pinned": [
                 {
                     "kind": "agy",
-                    "session_id": "e1418981-d103-4aa7-911e-5e996e6c1132",
-                    "title": "master_guide_random",
+                    "session_id": "11111111-2222-3333-4444-555555555555",
+                    "title": "project_alpha_guide",
                 }
             ],
         }
 
         # Pinned session now sorts first and is marked pinned=True + ★ in formatted list
         after_pin = mgr.list_sessions()
-        assert [s.title for s in after_pin] == ["master_guide_random", "perla"]
+        assert [s.title for s in after_pin] == ["project_alpha_guide", "perla"]
         assert after_pin[0].pinned is True
         assert after_pin[1].pinned is False
-        assert "★ [agy] master_guide_random" in mgr.format_sessions_list()
+        assert "★ [agy] project_alpha_guide" in mgr.format_sessions_list()
 
         pinned_only = mgr.list_pinned_sessions()
         assert len(pinned_only) == 1
-        assert pinned_only[0].session_id == "e1418981-d103-4aa7-911e-5e996e6c1132"
+        assert pinned_only[0].session_id == "11111111-2222-3333-4444-555555555555"
         assert pinned_only[0].pinned is True
 
         # Live mtime_ns reload when external process writes pinned_sessions.json
@@ -1109,8 +1109,8 @@ class TestPinnedSessionsAndHinglishCommands:
             "pinned": [
                 {
                     "kind": "agy",
-                    "session_id": "e1418981-d103-4aa7-911e-5e996e6c1132",
-                    "title": "master_guide_random",
+                    "session_id": "11111111-2222-3333-4444-555555555555",
+                    "title": "project_alpha_guide",
                 },
                 {
                     "kind": "agy",
@@ -1125,10 +1125,10 @@ class TestPinnedSessionsAndHinglishCommands:
         os.utime(pinned_path, ns=(old_mtime + 10_000_000, old_mtime + 10_000_000))
 
         reloaded_pinned = mgr.list_pinned_sessions()
-        assert {s.title for s in reloaded_pinned} == {"master_guide_random", "perla"}
+        assert {s.title for s in reloaded_pinned} == {"project_alpha_guide", "perla"}
 
         # Unpin via fuzzy name
-        ok_u, msg_u = mgr.unpin_session("master guide random")
+        ok_u, msg_u = mgr.unpin_session("project alpha guide")
         assert ok_u is True
         assert "Unpinned" in msg_u
         remaining = mgr.list_pinned_sessions()
@@ -1142,7 +1142,7 @@ class TestPinnedSessionsAndHinglishCommands:
 
         _make_agy_session(
             agy_dir,
-            "e1418981-d103-4aa7-911e-5e996e6c1132",
+            "11111111-2222-3333-4444-555555555555",
             [
                 {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nsetup\n</USER_REQUEST>"},
                 {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Random guide benchmark hit 99.4%."},
@@ -1151,7 +1151,7 @@ class TestPinnedSessionsAndHinglishCommands:
         )
         _make_summaries_db(
             agy_root,
-            [("e1418981-d103-4aa7-911e-5e996e6c1132", "master_guide_random", "", 0, "running")],
+            [("11111111-2222-3333-4444-555555555555", "project_alpha_guide", "", 0, "running")],
         )
 
         mgr = MultiSessionManager(
@@ -1166,7 +1166,7 @@ class TestPinnedSessionsAndHinglishCommands:
                 res = mgr.handle(phrase, source="voice")
                 assert res.matched is True
                 assert res.action == "list"
-                assert "master_guide_random" in res.message
+                assert "project_alpha_guide" in res.message
 
             # Empty pinned list phrases
             for phrase in ("important sessions batao", "pinned sessions batao", "pinned sessions", "important sessions"):
@@ -1177,34 +1177,34 @@ class TestPinnedSessionsAndHinglishCommands:
 
             # Pin variants
             for pin_phrase in (
-                "pin session master guide random",
-                "session master guide random pin karo",
-                "session master guide random ko pin karo",
-                "remember session master guide random and pin it",
+                "pin session project alpha guide",
+                "session project alpha guide pin karo",
+                "session project alpha guide ko pin karo",
+                "remember session project alpha guide and pin it",
             ):
                 res = mgr.handle(pin_phrase, source="voice")
                 assert res.matched is True
                 assert res.action == "pin"
-                assert "master_guide_random" in res.message
+                assert "project_alpha_guide" in res.message
 
-            # Important / pinned sessions now show ★ master_guide_random
+            # Important / pinned sessions now show ★ project_alpha_guide
             res_imp = mgr.handle("important sessions batao", source="telegram")
             assert res_imp.matched is True
             assert res_imp.action == "list_pinned"
-            assert "★ [agy] master_guide_random" in res_imp.message
+            assert "★ [agy] project_alpha_guide" in res_imp.message
 
             # Watch & status via fuzzy voice name
-            res_w = mgr.handle("watch session master guide random", source="voice")
+            res_w = mgr.handle("watch session project alpha guide", source="voice")
             assert res_w.matched is True
             assert res_w.action == "watch"
-            assert "master_guide_random" in res_w.message
+            assert "project_alpha_guide" in res_w.message
 
-            res_st1 = mgr.handle("master guide random ka last status batao", source="voice")
+            res_st1 = mgr.handle("project alpha guide ka last status batao", source="voice")
             assert res_st1.matched is True
             assert res_st1.action == "status"
             assert "99.4%" in res_st1.message
 
-            res_st2 = mgr.handle("session status master guide random", source="voice")
+            res_st2 = mgr.handle("session status project alpha guide", source="voice")
             assert res_st2.matched is True
             assert res_st2.action == "status"
             assert "99.4%" in res_st2.message
@@ -1214,14 +1214,14 @@ class TestPinnedSessionsAndHinglishCommands:
             assert res_non.matched is False
 
             # Unpin variants
-            res_u1 = mgr.handle("unpin session master guide random", source="voice")
+            res_u1 = mgr.handle("unpin session project alpha guide", source="voice")
             assert res_u1.matched is True
             assert res_u1.action == "unpin"
             assert mgr.list_pinned_sessions() == []
 
             # Re-pin then unpin via Hinglish
-            mgr.handle("pin session master guide random", source="voice")
-            res_u2 = mgr.handle("session master guide random unpin karo", source="voice")
+            mgr.handle("pin session project alpha guide", source="voice")
+            res_u2 = mgr.handle("session project alpha guide unpin karo", source="voice")
             assert res_u2.matched is True
             assert res_u2.action == "unpin"
             assert mgr.list_pinned_sessions() == []
@@ -1252,7 +1252,7 @@ class TestDashboardSessionPinEndpoints:
         _make_summaries_db(
             agy_root,
             [
-                ("older-pinned-target", "master_guide_random", "", 0, "idle"),
+                ("older-pinned-target", "project_alpha_guide", "", 0, "idle"),
                 ("newer-regular-session", "perla", "", 0, "running"),
             ],
         )
@@ -1297,13 +1297,13 @@ class TestDashboardSessionPinEndpoints:
             st_get, raw_get = _http_req(server, "GET", "/api/sessions")
             assert st_get == 200
             d0 = json.loads(raw_get)
-            assert [s["title"] for s in d0["sessions"]] == ["perla", "master_guide_random"]
+            assert [s["title"] for s in d0["sessions"]] == ["perla", "project_alpha_guide"]
             assert [s["pinned"] for s in d0["sessions"]] == [False, False]
 
             # 3. POST /api/sessions/pin & /unpin without CSRF -> 403
-            st_pin_no_csrf, _ = _http_req(server, "POST", "/api/sessions/pin", body={"ref": "master guide random"})
+            st_pin_no_csrf, _ = _http_req(server, "POST", "/api/sessions/pin", body={"ref": "project alpha guide"})
             assert st_pin_no_csrf == 403
-            st_unpin_no_csrf, _ = _http_req(server, "POST", "/api/sessions/unpin", body={"ref": "master guide random"})
+            st_unpin_no_csrf, _ = _http_req(server, "POST", "/api/sessions/unpin", body={"ref": "project alpha guide"})
             assert st_unpin_no_csrf == 403
 
             # 4. POST /api/sessions/pin with valid CSRF -> 200, older session sorted first with pinned=True
@@ -1311,14 +1311,14 @@ class TestDashboardSessionPinEndpoints:
                 server,
                 "POST",
                 "/api/sessions/pin",
-                body={"ref": "master guide random"},
+                body={"ref": "project alpha guide"},
                 csrf=server.csrf_token,
             )
             assert st_pin == 200
             dp = json.loads(raw_pin)
             assert dp["ok"] is True
             assert dp["pinned_count"] == 1
-            assert [s["title"] for s in dp["sessions"]] == ["master_guide_random", "perla"]
+            assert [s["title"] for s in dp["sessions"]] == ["project_alpha_guide", "perla"]
             assert [s["pinned"] for s in dp["sessions"]] == [True, False]
 
             # 5. POST /api/sessions/unpin with valid CSRF -> 200, pinned=False restored
@@ -1333,7 +1333,7 @@ class TestDashboardSessionPinEndpoints:
             du = json.loads(raw_unpin)
             assert du["ok"] is True
             assert du["pinned_count"] == 0
-            assert [s["title"] for s in du["sessions"]] == ["perla", "master_guide_random"]
+            assert [s["title"] for s in du["sessions"]] == ["perla", "project_alpha_guide"]
             assert [s["pinned"] for s in du["sessions"]] == [False, False]
         finally:
             server.stop()
@@ -1347,11 +1347,11 @@ class TestDashboardSessionPinEndpoints:
         _make_claude_session(
             claude_dir,
             "-Users-apple-Desktop-innovate",
-            "0dfc9dc7-d27b-418d-a050-79a54f3f48d4",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
             [
                 {
                     "type": "user",
-                    "sessionId": "0dfc9dc7-d27b-418d-a050-79a54f3f48d4",
+                    "sessionId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
                     "message": {"role": "user", "content": "I want to build a habit tracker app"},
                 },
                 {
@@ -1373,8 +1373,8 @@ class TestDashboardSessionPinEndpoints:
                     "pinned": [
                         {
                             "kind": "claude",
-                            "session_id": "0dfc9dc7-d27b-418d-a050-79a54f3f48d4",
-                            "title": "daily tracker",
+                            "session_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                            "title": "habit tracker",
                         }
                     ],
                 }
@@ -1391,25 +1391,25 @@ class TestDashboardSessionPinEndpoints:
             pinned = mgr.list_pinned_sessions()
             assert len(pinned) == 1
             assert pinned[0].kind == "claude"
-            assert pinned[0].title == "daily tracker"
+            assert pinned[0].title == "habit tracker"
             assert pinned[0].pinned is True
 
-            resolved = mgr.resolve_session("daily tracker")
+            resolved = mgr.resolve_session("habit tracker")
             assert resolved is not None
-            assert resolved.session_id == "0dfc9dc7-d27b-418d-a050-79a54f3f48d4"
-            assert resolved.title == "daily tracker"
+            assert resolved.session_id == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            assert resolved.title == "habit tracker"
 
             # Natural status query by custom alias also resolves cleanly
-            res = mgr.handle("daily tracker ka last status batao")
+            res = mgr.handle("habit tracker ka last status batao")
             assert res.matched is True
-            assert "daily tracker" in res.message
+            assert "habit tracker" in res.message
             assert "Ready to track your daily tasks." in res.message
 
             # Hinglish "<ref> me dekho" shortcut resolves pinned session cleanly,
             # while unrelated "<nonexistent> me dekho" does NOT hijack.
-            res_dekho = mgr.handle("daily tracker me dekho")
+            res_dekho = mgr.handle("habit tracker me dekho")
             assert res_dekho.matched is True
-            assert "daily tracker" in res_dekho.message
+            assert "habit tracker" in res_dekho.message
             assert mgr.handle("kitchen me dekho").matched is False
         finally:
             mgr.stop()

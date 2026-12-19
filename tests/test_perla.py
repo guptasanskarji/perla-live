@@ -833,7 +833,7 @@ class TestOpenSourceAgyConversationPortability:
         raw = yaml.safe_load(repo_cfg.read_text(encoding="utf-8"))
         extra = list(((raw.get("gateway") or {}).get("backends") or {}).get("agy", {}).get("extra_args") or [])
         assert "--conversation" not in extra
-        assert "dbc2dacc-d87a-4516-8b93-e8612b4c313f" not in extra
+        assert not any(str(a).startswith("--conversation") for a in extra)
 
     def test_agy_conversation_env_override_and_latest_transcript_discovery(self, tmp_path: Path, monkeypatch):
         from perla.live_pty import (
