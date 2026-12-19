@@ -305,7 +305,9 @@ class TestBug03CliFlagInjectionAndSessionIdValidation:
         assert ok is True
         assert reply == "ok reply"
         argv = json.loads(args_file.read_text(encoding="utf-8"))
-        assert argv[-2:] == ["--", "--dangerously-skip-permissions hello"]
+        assert argv[-1] == "--print=--dangerously-skip-permissions hello"
+        assert "--dangerously-skip-permissions hello" not in argv
+        assert argv.index("--output-format") < argv.index(argv[-1])
 
     def test_session_watcher_blocks_invalid_session_ids_and_passes_double_dash(self, tmp_path: Path):
         called = tmp_path / "called.txt"
@@ -343,7 +345,7 @@ class TestBug03CliFlagInjectionAndSessionIdValidation:
                     assert "invalid" in msg.lower() or "blocked" in msg.lower()
             assert not called.exists()
 
-            # Valid agy session_id MUST include "--" before leading-dash prompt
+            # Valid agy session_id MUST attach leading-dash prompt via --print=<prompt> (flag-injection safe)
             good_info = SessionInfo(
                 index=1,
                 kind="agy",
@@ -357,7 +359,9 @@ class TestBug03CliFlagInjectionAndSessionIdValidation:
             ok, _ = mgr.send_prompt("--model evil prompt", ref="1")
             assert ok is True
             argv = json.loads(called.read_text(encoding="utf-8"))
-            assert argv[-2:] == ["--", "--model evil prompt"]
+            assert argv[-1] == "--print=--model evil prompt"
+            assert "--model evil prompt" not in argv
+            assert argv.index("--output-format") < argv.index(argv[-1])
         finally:
             mgr.stop()
 

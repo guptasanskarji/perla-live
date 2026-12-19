@@ -49,6 +49,7 @@ from perla.config import BrainConfig, PerlaConfig, load_config
 from perla.gateway.session_watcher import MultiSessionManager
 from perla.memory import PersonalMemoryManager
 from perla.proactive.automations import PersonalAutomationManager
+from perla.tts.text_cleaner import condense_for_speech
 from perla.utils.logging_manager import init_logging, log_event, redact_secrets, shutdown_logging
 from perla.utils.notes_timers import NotesAndTimersManager
 from perla.utils.subprocess_utils import win_no_window_kwargs
@@ -318,9 +319,7 @@ def run_agy_headless_query(
         "text",
         "--print-timeout",
         f"{int(eff_timeout)}s",
-        "--print",
-        "--",
-        clean,
+        f"--print={clean}",
     ]
     try:
         proc = subprocess.run(
@@ -1630,7 +1629,8 @@ class TelegramBridge:
         if self.api is not None:
             self.api.send_message(chat_id, reply_text)
             if is_voice and self.voice_replies:
-                voice_path = self._synthesize_voice(reply_text)
+                spoken_reply = condense_for_speech(reply_text, mode="normal") or reply_text
+                voice_path = self._synthesize_voice(spoken_reply)
                 if voice_path is not None:
                     try:
                         self.api.send_voice(chat_id, voice_path)

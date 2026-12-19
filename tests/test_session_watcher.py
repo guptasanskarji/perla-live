@@ -537,14 +537,12 @@ class TestPromptRoutingAndRemoteSafety:
             assert agy_argv == [
                 "--conversation",
                 "other-agy-id-2",
-                "--print",
                 "--output-format",
                 "text",
                 "--disable-slash-commands",
                 "--print-timeout",
                 "45s",
-                "--",
-                "summarize diff",
+                "--print=summarize diff",
             ]
 
             # 3. Claude session -> invokes verified claude --resume <id> --print ...

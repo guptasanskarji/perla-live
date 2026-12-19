@@ -14,6 +14,9 @@ class VoiceModeSpec:
     prompt_prefix: str
     allow_follow_up: bool
     spoken_confirmation: str
+    allows_detailed_speech: bool = False
+    speech_max_sentences: Optional[int] = 2
+    speech_max_chars: Optional[int] = 260
 
 
 VOICE_MODES: dict[str, VoiceModeSpec] = {
@@ -23,30 +26,48 @@ VOICE_MODES: dict[str, VoiceModeSpec] = {
         prompt_prefix="",
         allow_follow_up=True,
         spoken_confirmation="Normal mode on ho gaya hai.",
+        allows_detailed_speech=False,
+        speech_max_sentences=2,
+        speech_max_chars=260,
     ),
     "brief": VoiceModeSpec(
         name="brief",
         label="Brief (1-2 lines)",
-        prompt_prefix="[Brief Mode: reply in 1-2 crisp sentences max, straight to the point] ",
+        prompt_prefix=(
+            "[Brief Mode: lead with a single ultra-crisp 1-sentence key takeaway for speech, "
+            "and put any extra structured details cleanly below for text] "
+        ),
         allow_follow_up=True,
         spoken_confirmation="Brief mode on — ab main sirf ek do lines mein crisp answer doongi.",
+        allows_detailed_speech=False,
+        speech_max_sentences=1,
+        speech_max_chars=160,
     ),
     "study": VoiceModeSpec(
         name="study",
         label="Study (Tutor)",
         prompt_prefix=(
-            "[Study Mode: explain one concept clearly in simple Hinglish/English, "
-            "then ask 1 short check question based strictly on what you just taught] "
+            "[Study Mode: give a full detailed spoken explanation of one concept clearly in simple "
+            "Hinglish/English, then ask 1 short check question based strictly on what you just taught] "
         ),
         allow_follow_up=True,
-        spoken_confirmation="Study mode on — chalo milke seekhte hain!",
+        spoken_confirmation="Study mode on — ab main poori detail mein bolkar samjhaungi, chalo milke seekhte hain!",
+        allows_detailed_speech=True,
+        speech_max_sentences=None,
+        speech_max_chars=None,
     ),
     "focus": VoiceModeSpec(
         name="focus",
         label="Focus (Wake-Only)",
-        prompt_prefix="[Focus Mode: keep reply concise and distraction-free] ",
+        prompt_prefix=(
+            "[Focus Mode: lead with a concise 1-2 sentence key takeaway for speech and keep "
+            "any structured details distraction-free] "
+        ),
         allow_follow_up=False,
         spoken_confirmation="Focus mode on — ab main sirf Hey Perla ya orb click par hi sunungi.",
+        allows_detailed_speech=False,
+        speech_max_sentences=2,
+        speech_max_chars=220,
     ),
 }
 
@@ -55,7 +76,8 @@ _MODE_SWITCH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "normal",
         re.compile(
             r"\b(?:normal\s+mode(?:\s+on)?|default\s+mode|"
-            r"(?:brief|short|coding|study|padhai|tutor|focus|deep\s+work)\s+mode\s+(?:off|band(?:\s+karo|\s+kar\s+do)?))\b",
+            r"(?:brief|short|coding|study(?:\s+focus)?|focus\s+study|padhai|tutor|focus|deep\s+work)"
+            r"\s+mode\s+(?:off|band(?:\s+karo|\s+kar\s+do)?))\b",
             re.IGNORECASE,
         ),
     ),
@@ -69,7 +91,8 @@ _MODE_SWITCH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "study",
         re.compile(
-            r"\b(?:study|padhai|tutor|learning|interview)\s+mode(?:\s+(?:on|chalu|lagao|laga\s+do|karo|kar\s+do))?\b",
+            r"\b(?:study(?:\s+focus)?|focus\s+study|padhai|tutor|learning|interview)"
+            r"\s+mode(?:\s+(?:on|chalu|lagao|laga\s+do|karo|kar\s+do))?\b",
             re.IGNORECASE,
         ),
     ),
@@ -225,6 +248,12 @@ def parse_mode_command(text: str) -> tuple[Optional[str], bool]:
     return None, False
 
 
+def get_mode_spec(mode_name: str) -> VoiceModeSpec:
+    """Return the `VoiceModeSpec` for `mode_name`, falling back to `normal`."""
+    normalized = (mode_name or "normal").strip().lower()
+    return VOICE_MODES.get(normalized, VOICE_MODES["normal"])
+
+
 class VoiceModeManager:
     """Tracks Perla's active voice mode and decorates prompts / follow-up behavior."""
 
@@ -242,6 +271,18 @@ class VoiceModeManager:
     @property
     def allow_follow_up(self) -> bool:
         return VOICE_MODES[self._mode].allow_follow_up
+
+    @property
+    def allows_detailed_speech(self) -> bool:
+        return VOICE_MODES[self._mode].allows_detailed_speech
+
+    @property
+    def speech_max_sentences(self) -> Optional[int]:
+        return VOICE_MODES[self._mode].speech_max_sentences
+
+    @property
+    def speech_max_chars(self) -> Optional[int]:
+        return VOICE_MODES[self._mode].speech_max_chars
 
     def set_mode(self, mode_name: str) -> VoiceModeSpec:
         normalized = (mode_name or "normal").strip().lower()

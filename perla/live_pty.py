@@ -94,7 +94,7 @@ from perla.tts.edge_tts_engine import EdgeTTSEngine
 from perla.tts.kokoro_tts import KokoroTTSEngine
 from perla.tts.macos_fallback import MacOSFallbackTTS
 from perla.tts.qwen3_tts import Qwen3TTSEngine
-from perla.tts.text_cleaner import clean_for_speech, split_sentences
+from perla.tts.text_cleaner import clean_for_speech, condense_for_speech, split_sentences
 from perla.ui.hud import PerlaHUD
 from perla.utils.context import (
     build_context_prompt,
@@ -111,7 +111,7 @@ from perla.utils.logging_manager import (
     redact_secrets,
     shutdown_logging,
 )
-from perla.utils.modes import VoiceModeManager, parse_mode_command
+from perla.utils.modes import VOICE_MODES, VoiceModeManager, parse_mode_command
 from perla.utils.notes_timers import NotesAndTimersManager
 from perla.utils.screen import build_screen_prompt, capture_screen, is_screen_request
 from perla.utils.subprocess_utils import reap_popen_async, win_no_window_kwargs
@@ -688,6 +688,118 @@ class _QueuedSpeech(str):
         return obj
 
 
+_PROTECTED_PROMPT_RE = re.compile(
+    r"(?:confirm\s+browser\s+action|say\s+['\"]?confirm['\"]?\s+or\s+['\"]?cancel['\"]?|"
+    r"safety\s+check:|confirm\s+karne\s+ke\s+liye)",
+    re.IGNORECASE,
+)
+_RAW_LIST_LINE_RE = re.compile(r"^\s*(?:\d+[.)]|[-*•+])\s+\S")
+
+
+def _is_protected_spoken_prompt(text: str) -> bool:
+    """Return True for HITL/safety confirmation prompts that must NEVER be clipped."""
+    return bool(text and _PROTECTED_PROMPT_RE.search(text))
+
+
+def _has_structured_block(text: str) -> bool:
+    """Return True when `text` contains a multi-item bullet/numbered list block."""
+    if not text or "\n" not in text:
+        return False
+    list_lines = sum(1 for ln in text.splitlines() if _RAW_LIST_LINE_RE.match(ln))
+    return list_lines >= 2
+
+
+class _StreamingSpeechCap:
+    """Mode-aware spoken clause limiter for streaming LLM turns (unlimited in Study mode)."""
+
+    def __init__(self, mode_name: str) -> None:
+        self.mode_name = (mode_name or "normal").strip().lower()
+        spec = VOICE_MODES.get(self.mode_name, VOICE_MODES["normal"])
+        self.allows_detailed = spec.allows_detailed_speech
+        self.max_sentences = spec.speech_max_sentences
+        self.max_chars = spec.speech_max_chars
+        self.spoken_sentences = 0
+        self.spoken_chars = 0
+        self.clauses_emitted = 0
+        self.capped = False
+        self._line_buf = ""
+        self._saw_list_after_intro = False
+
+    def observe_token(self, token: str) -> None:
+        """Track raw token lines to detect when the stream enters a bullet/numbered list."""
+        if self.allows_detailed or self.capped or not token:
+            return
+        self._line_buf += token
+        if "\n" in self._line_buf:
+            lines = self._line_buf.split("\n")
+            for ln in lines[:-1]:
+                if self.clauses_emitted > 0 and _RAW_LIST_LINE_RE.match(ln):
+                    self._saw_list_after_intro = True
+            self._line_buf = lines[-1]
+        if self.clauses_emitted > 0 and _RAW_LIST_LINE_RE.match(self._line_buf):
+            self._saw_list_after_intro = True
+
+    def accept_clause(self, clause: str) -> Optional[str]:
+        """Return the clause to speak (cleaned/condensed) or None once the spoken cap is reached."""
+        if not clause:
+            return None
+        if self.allows_detailed:
+            self.clauses_emitted += 1
+            return clause
+        if self.capped:
+            return None
+        if self._saw_list_after_intro and self.clauses_emitted > 0:
+            self.capped = True
+            return None
+
+        cleaned = clean_for_speech(clause)
+        if not cleaned:
+            return None
+        if self.clauses_emitted > 0 and re.match(r"^\d+[.)]\s+", cleaned):
+            self.capped = True
+            return None
+
+        max_s = self.max_sentences or 2
+        max_c = self.max_chars or 260
+
+        if self.clauses_emitted > 0:
+            if self.spoken_sentences >= max_s or self.spoken_chars >= max_c:
+                self.capped = True
+                return None
+
+        remaining_chars = max(40, max_c - self.spoken_chars - (1 if self.clauses_emitted > 0 else 0))
+        remaining_sents = max(1, max_s - self.spoken_sentences)
+        out = condense_for_speech(
+            clause,
+            mode=self.mode_name,
+            max_sentences=remaining_sents,
+            max_chars=remaining_chars,
+        )
+        if not out:
+            return None
+
+        if (
+            self.clauses_emitted > 0
+            and (self.spoken_chars + 1 + len(out)) > max_c
+            and (self.spoken_sentences >= 1 or self.spoken_chars >= 60)
+        ):
+            self.capped = True
+            return None
+
+        self.clauses_emitted += 1
+        self.spoken_chars += len(out) + (1 if self.clauses_emitted > 1 else 0)
+        sent_endings = len(re.findall(r"[.!?।](?:\s|$)", out))
+        if sent_endings > 0:
+            self.spoken_sentences += sent_endings
+        elif self.spoken_chars >= max_c:
+            self.spoken_sentences += 1
+
+        if self.spoken_sentences >= max_s or self.spoken_chars >= max_c:
+            self.capped = True
+
+        return out
+
+
 def _iter_tts_stream(tts_engine: Any, text: str, cancel_event: Optional[threading.Event] = None):
     """Call `tts_engine.synthesize_stream` forwarding `cancel_event` when supported."""
     try:
@@ -738,6 +850,7 @@ class PerlaLivePTY:
         self._current_tts_rms: float = 0.0
         self._last_spoken_text: str = ""
         self._last_spoken_at: float = 0.0
+        self._last_written_reply: str = ""
         self._consecutive_empty_follow_ups: int = 0
         self._turn_stt_ms: Optional[float] = None
         self._turn_sent_ts: float = 0.0
@@ -1228,6 +1341,42 @@ class PerlaLivePTY:
         if not text:
             return
         self._speak_queue.put(_QueuedSpeech(str(text), record_latency=record_latency))
+
+    def _write_chat_output(self, text: str) -> None:
+        """Display full clean structured text in terminal chat (skipped in headless or active raw TUI PTY)."""
+        clean = (text or "").strip()
+        if not clean:
+            return
+        self._last_written_reply = clean
+        if self.headless or self._has_active_pty():
+            return
+        with self._stdout_lock:
+            try:
+                sys.stdout.write(f"\nPerla: {clean}\n")
+                sys.stdout.flush()
+            except Exception:
+                pass
+
+    def _select_spoken_text(
+        self,
+        full_text: str,
+        *,
+        spoken_summary: str = "",
+        preserve_verbatim: bool = False,
+    ) -> str:
+        """Choose full detailed speech in Study mode (or protected HITL prompts), or crisp spoken speech otherwise."""
+        raw = (full_text or "").strip()
+        if not raw:
+            return ""
+        if (
+            preserve_verbatim
+            or self.modes.allows_detailed_speech
+            or _is_protected_spoken_prompt(raw)
+        ):
+            return clean_for_speech(raw)
+        if spoken_summary and spoken_summary.strip():
+            return condense_for_speech(spoken_summary.strip(), mode=self.modes.name)
+        return condense_for_speech(raw, mode=self.modes.name)
 
     def _cancel_backchannel(self) -> None:
         with self._backchannel_lock:
@@ -1747,13 +1896,24 @@ class PerlaLivePTY:
 
         def _worker() -> None:
             first_clause_seen = False
+            turn_end_emitted = False
+            speech_cap = _StreamingSpeechCap(self.modes.name)
 
             def _on_clause(clause: str) -> None:
-                nonlocal first_clause_seen
+                nonlocal first_clause_seen, turn_end_emitted
                 if cancel_event.is_set() or self._stop_event.is_set() or self._muted_event.is_set():
                     return
+                spoken_clause = speech_cap.accept_clause(clause)
+                if not spoken_clause:
+                    if speech_cap.capped and first_clause_seen and not turn_end_emitted:
+                        turn_end_emitted = True
+                        self._speak_queue.put(("__turn_end__", ""))
+                    return
                 first_clause_seen = True
-                self._speak_queue.put(("__clause__", clause))
+                self._speak_queue.put(("__clause__", spoken_clause))
+                if speech_cap.capped and not turn_end_emitted:
+                    turn_end_emitted = True
+                    self._speak_queue.put(("__turn_end__", ""))
 
             try:
                 res = self.vision.analyze_image(
@@ -1764,6 +1924,8 @@ class PerlaLivePTY:
                     cancel_event=cancel_event,
                     provider_override=self.backend if self.is_standalone else "auto",
                 )
+                if res.text:
+                    self._write_chat_output(res.text)
                 if res.error:
                     logger.warning("Standalone vision finished with error: %s", res.error)
             except Exception as exc:
@@ -1772,11 +1934,16 @@ class PerlaLivePTY:
             finally:
                 if self._brain_cancel_event is cancel_event:
                     self._stream_turn_active.clear()
-                    if first_clause_seen and not cancel_event.is_set() and not self._stop_event.is_set():
+                    if (
+                        first_clause_seen
+                        and not turn_end_emitted
+                        and not cancel_event.is_set()
+                        and not self._stop_event.is_set()
+                    ):
                         self._speak_queue.put(("__turn_end__", ""))
-                    else:
+                    elif not first_clause_seen:
                         self._reset_turn_timing()
-                        if not first_clause_seen and not self._muted_event.is_set() and not self._stop_event.is_set():
+                        if not self._muted_event.is_set() and not self._stop_event.is_set():
                             self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}"')
 
         if self._stop_event.is_set():
@@ -2040,6 +2207,9 @@ class PerlaLivePTY:
         def _worker() -> None:
             nonlocal first_clause_seen
             printed_header = False
+            turn_end_emitted = False
+            speech_cap = _StreamingSpeechCap(self.modes.name)
+            written_tokens: list[str] = []
 
             def _on_token(tok: str) -> None:
                 nonlocal printed_header
@@ -2048,6 +2218,8 @@ class PerlaLivePTY:
                         return
                 if cancel_event.is_set() or self._stop_event.is_set():
                     return
+                speech_cap.observe_token(tok)
+                written_tokens.append(tok)
                 with self._stdout_lock:
                     try:
                         if not printed_header:
@@ -2059,7 +2231,7 @@ class PerlaLivePTY:
                         pass
 
             def _on_clause(clause: str) -> None:
-                nonlocal first_clause_seen
+                nonlocal first_clause_seen, turn_end_emitted
                 with self._inflight_lock:
                     is_current = my_gen == self._inflight_gen
                 enqueued_first = False
@@ -2074,10 +2246,19 @@ class PerlaLivePTY:
                         or self._muted_event.is_set()
                     ):
                         return
+                    spoken_clause = speech_cap.accept_clause(clause)
+                    if not spoken_clause:
+                        if speech_cap.capped and first_clause_seen and not turn_end_emitted:
+                            turn_end_emitted = True
+                            self._speak_queue.put(("__turn_end__", ""))
+                        return
                     if not first_clause_seen:
                         first_clause_seen = True
                         enqueued_first = True
-                    self._speak_queue.put(("__clause__", clause))
+                    self._speak_queue.put(("__clause__", spoken_clause))
+                    if speech_cap.capped and not turn_end_emitted:
+                        turn_end_emitted = True
+                        self._speak_queue.put(("__turn_end__", ""))
                 if enqueued_first:
                     self._clear_inflight_query(gen=my_gen)
 
@@ -2093,6 +2274,8 @@ class PerlaLivePTY:
                     auto_persona=self.config.conversation.auto_persona,
                     provider_override=self.backend,
                 )
+                if res.text or written_tokens:
+                    self._last_written_reply = (res.text or "".join(written_tokens)).strip()
                 if printed_header:
                     with self._stdout_lock:
                         try:
@@ -2113,15 +2296,19 @@ class PerlaLivePTY:
                     is_current = my_gen == self._inflight_gen
                 if is_current:
                     self._stream_turn_active.clear()
-                    if first_clause_seen and not cancel_event.is_set() and not self._stop_event.is_set():
+                    if (
+                        first_clause_seen
+                        and not turn_end_emitted
+                        and not cancel_event.is_set()
+                        and not self._stop_event.is_set()
+                    ):
                         self._speak_queue.put(("__turn_end__", ""))
-                    else:
+                    elif not first_clause_seen:
                         if not cancel_event.is_set():
                             self._clear_inflight_query(gen=my_gen)
                         self._reset_turn_timing()
                         if (
-                            not first_clause_seen
-                            and not self._muted_event.is_set()
+                            not self._muted_event.is_set()
                             and not self._stop_event.is_set()
                             and not self._ptt_event.is_set()
                         ):
@@ -2315,7 +2502,12 @@ class PerlaLivePTY:
         """Speak cleaned response with zero-disk streaming TTS (when supported) and safe barge-in."""
         if self._muted_event.is_set():
             return
-        cleaned = clean_for_speech(text)
+        if self.modes.allows_detailed_speech or _is_protected_spoken_prompt(text):
+            cleaned = clean_for_speech(text)
+        elif record_latency or _has_structured_block(text):
+            cleaned = condense_for_speech(text, mode=self.modes.name)
+        else:
+            cleaned = clean_for_speech(text)
         if not cleaned:
             return
 
@@ -2602,8 +2794,11 @@ class PerlaLivePTY:
                     if in_cancel_grace:
                         continue
                     self._clear_inflight_query()
+                    self._last_written_reply = content
                     if not self._muted_event.is_set():
-                        self._enqueue_speech(content, record_latency=True)
+                        spoken = self._select_spoken_text(content)
+                        if spoken:
+                            self._enqueue_speech(spoken, record_latency=True)
                 time.sleep(0.25)
             return
 
@@ -2679,8 +2874,11 @@ class PerlaLivePTY:
                                         )
                                         continue
                                     self._clear_inflight_query()
+                                    self._last_written_reply = content
                                     if not self._muted_event.is_set():
-                                        self._enqueue_speech(content, record_latency=True)
+                                        spoken = self._select_spoken_text(content)
+                                        if spoken:
+                                            self._enqueue_speech(spoken, record_latency=True)
                 except OSError:
                     pass
             time.sleep(0.25)
@@ -2796,9 +2994,15 @@ class PerlaLivePTY:
 
         sess_res = self.session_watcher.handle(text, source="voice")
         if sess_res.matched:
+            self._write_chat_output(sess_res.message)
             self._hud("action", "Perla · Sessions", sess_res.message[:220])
             if sess_res.speak and sess_res.message and not self._muted_event.is_set():
-                self._enqueue_speech(sess_res.message, record_latency=False)
+                spoken_text = self._select_spoken_text(
+                    sess_res.message,
+                    spoken_summary=sess_res.spoken_summary,
+                )
+                if spoken_text:
+                    self._enqueue_speech(spoken_text, record_latency=False)
             return True
 
         if is_calendar_query(text):

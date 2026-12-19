@@ -236,7 +236,8 @@ class TestSmartTelegramRouting:
             assert ok is True
             assert reply == "Headless AGY reply OK"
             passed_args = args_dump.read_text(encoding="utf-8").splitlines()
-            assert "--print" in passed_args
+            assert "--print=What is the capital of India?" in passed_args
+            assert passed_args.index("--output-format") < passed_args.index("--print=What is the capital of India?")
             assert "--disable-slash-commands" in passed_args
             assert "--output-format" in passed_args
             assert "--model" in passed_args

@@ -35,6 +35,7 @@ from perla.gateway.claude_watcher import (
     DEFAULT_CLAUDE_PROJECTS_DIR,
     extract_claude_assistant_text,
 )
+from perla.tts.text_cleaner import clean_for_speech, condense_for_speech
 from perla.utils.logging_manager import log_event, redact_secrets
 from perla.utils.subprocess_utils import win_no_window_kwargs
 
@@ -302,6 +303,7 @@ class SessionCommandResult:
     message: str = ""
     speak: bool = True
     action: str = ""
+    spoken_summary: str = ""
 
 
 def format_age(updated_epoch: float, *, now: Optional[float] = None) -> str:
@@ -323,6 +325,30 @@ def _collapse_and_clip(text: str, max_len: int) -> str:
     if len(clean) <= max_len:
         return clean
     return clean[: max(1, max_len - 1)].rstrip() + "…"
+
+
+def _format_structured_clip(text: str, max_len: int = 1200) -> str:
+    """Preserve clean multi-line structured formatting for written Chat/Telegram/Study output."""
+    raw = redact_secrets((text or "").replace("\r\n", "\n").replace("\r", "\n").strip())
+    if not raw:
+        return ""
+    if "\n" not in raw:
+        return _collapse_and_clip(raw, max_len)
+    cleaned_lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in raw.splitlines()]
+    compact: list[str] = []
+    prev_blank = False
+    for ln in cleaned_lines:
+        if not ln:
+            if not prev_blank and compact:
+                compact.append("")
+            prev_blank = True
+        else:
+            compact.append(ln)
+            prev_blank = False
+    joined = "\n".join(compact).strip()
+    if len(joined) <= max_len:
+        return joined
+    return joined[: max(1, max_len - 1)].rstrip() + "…"
 
 
 def _clean_user_prompt_text(raw: str, *, max_len: int = 120) -> str:
@@ -1173,19 +1199,60 @@ class MultiSessionManager:
         label = removed.get("title") or removed["session_id"]
         return (True, redact_secrets(f"Unpinned [{removed['kind']}] {label}."))
 
-    def summarize_session(self, ref_or_info: str | SessionInfo) -> tuple[bool, str]:
-        """Return `(ok, concise_redacted_summary)` using a bounded ~64 KB tail read."""
+    @staticmethod
+    def _spoken_title(title: str) -> str:
+        """Return a clean, redacted, UUID-free session title suitable for spoken summaries."""
+        redacted = redact_secrets((title or "").strip())
+        cleaned = condense_for_speech(redacted, mode="normal", max_sentences=1, max_chars=72)
+        if not cleaned:
+            cleaned = clean_for_speech(redacted)[:72].strip()
+        return cleaned.rstrip(".!? ") or "session"
+
+    @classmethod
+    def _format_sessions_spoken_summary(
+        cls,
+        sessions: list[SessionInfo],
+        *,
+        pinned_only: bool = False,
+    ) -> str:
+        """Build an ultra-crisp spoken headline: count + top 2-3 titles only (no UUIDs/bullets)."""
+        if not sessions:
+            return (
+                "Abhi koi pinned session nahi hai."
+                if pinned_only
+                else "Koi recent agy ya claude session nahi mila."
+            )
+        top_titles = [cls._spoken_title(s.title) for s in sessions[:3]]
+        if len(top_titles) == 1:
+            joined = top_titles[0]
+        elif len(top_titles) == 2:
+            joined = f"{top_titles[0]} aur {top_titles[1]}"
+        else:
+            joined = f"{top_titles[0]}, {top_titles[1]}, aur {top_titles[2]}"
+
+        label = "pinned" if pinned_only else "recent"
+        count = len(sessions)
+        if count == 1:
+            return redact_secrets(f"1 {label} session hai: {joined}.")
+        if count <= 3:
+            return redact_secrets(f"{count} {label} sessions hain: {joined}.")
+        return redact_secrets(f"{count} {label} sessions hain. Top 3: {joined}.")
+
+    def _summarize_session_detailed(
+        self,
+        ref_or_info: str | SessionInfo,
+    ) -> tuple[bool, str, str]:
+        """Return `(ok, written_structured_summary, crisp_spoken_summary)` using bounded ~64 KB tail read."""
         if isinstance(ref_or_info, SessionInfo):
             info: Optional[SessionInfo] = ref_or_info
         else:
             info = self.resolve_session(str(ref_or_info))
         if info is None:
-            return (
-                False,
-                f"Session '{ref_or_info}' nahi mila. 'sessions batao' bolkar available sessions dekho.",
-            )
+            err = f"Session '{ref_or_info}' nahi mila. 'sessions batao' bolkar available sessions dekho."
+            return (False, err, err)
         if not info.transcript_path.is_file():
-            return (False, f"Session #{info.index} ka transcript file ab exist nahi karta.")
+            err = f"Session #{info.index} ka transcript file ab exist nahi karta."
+            return (False, err, err)
 
         try:
             mtime = info.transcript_path.stat().st_mtime
@@ -1219,20 +1286,65 @@ class MultiSessionManager:
                 if a:
                     last_assistant = a
 
-        age = format_age(mtime)
+        now = time.time()
+        age = format_age(mtime, now=now)
+        is_active = (now - mtime) <= ACTIVE_RECENTLY_SECONDS
+        state_word = "active" if is_active else "idle"
+
         header = f"[{info.kind}] #{info.index} {redact_secrets(info.title)} ({age})"
         body_lines = [header]
         if last_user:
             body_lines.append(f"Last prompt: {_collapse_and_clip(last_user, 160)}")
         if last_assistant:
-            body_lines.append(f"Last reply: {_collapse_and_clip(last_assistant, 320)}")
+            body_lines.append(f"Last reply: {_format_structured_clip(last_assistant, 1200)}")
         elif not last_user:
             body_lines.append("Status: No recent text messages found in tail.")
         else:
             body_lines.append("Last reply: (waiting for reply...)")
 
         summary = redact_secrets("\n".join(body_lines))
-        return (True, summary)
+
+        spoken_title = self._spoken_title(info.title)
+        if last_assistant:
+            redacted_reply = redact_secrets(last_assistant)
+            distilled = condense_for_speech(
+                redacted_reply,
+                mode="normal",
+                max_sentences=2,
+                max_chars=210,
+            )
+            if distilled:
+                title_norm = _normalize_session_ref(spoken_title)
+                distilled_norm = _normalize_session_ref(distilled)
+                if title_norm and title_norm in distilled_norm:
+                    spoken = condense_for_speech(
+                        f"{spoken_title} {state_word} hai. {distilled}"
+                        if len(distilled) <= 180 and distilled.count(".") <= 1
+                        else distilled,
+                        mode="normal",
+                        max_sentences=2,
+                        max_chars=260,
+                    )
+                else:
+                    spoken = condense_for_speech(
+                        f"{spoken_title} {state_word} hai: {distilled}",
+                        mode="normal",
+                        max_sentences=2,
+                        max_chars=260,
+                    )
+            else:
+                spoken = f"{spoken_title} {state_word} hai."
+        elif last_user:
+            spoken = f"{spoken_title} {state_word} hai aur abhi reply ka wait chal raha hai."
+        else:
+            spoken = f"{spoken_title} {state_word} hai, par koi recent message nahi mila."
+
+        return (True, summary, redact_secrets(spoken))
+
+    def summarize_session(self, ref_or_info: str | SessionInfo) -> tuple[bool, str]:
+        """Return `(ok, concise_redacted_summary)` using a bounded ~64 KB tail read."""
+        ok, summary, _spoken = self._summarize_session_detailed(ref_or_info)
+        return (ok, summary)
 
     def _stop_watcher_thread(self, timeout: float = 2.0) -> None:
         with self._lock:
@@ -1325,17 +1437,16 @@ class MultiSessionManager:
 
             stop_event.wait(timeout=self.poll_interval)
 
-    def watch_session(self, ref: str) -> tuple[bool, str]:
-        """Resolve a session, start/switch a single background tailer from EOF, and return immediate status."""
+    def _watch_session_detailed(self, ref: str) -> tuple[bool, str, str]:
+        """Resolve a session, start/switch a single background tailer from EOF, and return written + spoken status."""
         with self._watch_lifecycle_lock:
             info = self.resolve_session(ref)
             if info is None:
-                return (
-                    False,
-                    f"Session '{ref}' nahi mila. 'sessions batao' bolkar list check karo.",
-                )
+                err = f"Session '{ref}' nahi mila. 'sessions batao' bolkar list check karo."
+                return (False, err, err)
             if not info.transcript_path.is_file():
-                return (False, f"Session #{info.index} ka transcript file nahi mila.")
+                err = f"Session #{info.index} ka transcript file nahi mila."
+                return (False, err, err)
 
             # Stop previous watcher cleanly before starting new one
             self._stop_watcher_thread(timeout=2.0)
@@ -1345,7 +1456,7 @@ class MultiSessionManager:
             except OSError:
                 initial_offset = 0
 
-            ok, summary = self.summarize_session(info)
+            ok, summary, status_spoken = self._summarize_session_detailed(info)
             last_summary = summary if ok else ""
 
             stop_ev = threading.Event()
@@ -1371,7 +1482,23 @@ class MultiSessionManager:
             msg = f"Watching [{info.kind}] #{info.index} ({redact_secrets(info.title)})."
             if last_summary:
                 msg = f"{msg}\n{last_summary}"
-            return (True, redact_secrets(msg))
+
+            spoken_title = self._spoken_title(info.title)
+            if ok and status_spoken:
+                spoken_msg = condense_for_speech(
+                    f"Ab {spoken_title} watch kar rahi hoon. {status_spoken}",
+                    mode="normal",
+                    max_sentences=2,
+                    max_chars=260,
+                )
+            else:
+                spoken_msg = f"Ab {spoken_title} watch kar rahi hoon."
+            return (True, redact_secrets(msg), redact_secrets(spoken_msg))
+
+    def watch_session(self, ref: str) -> tuple[bool, str]:
+        """Resolve a session, start/switch a single background tailer from EOF, and return immediate status."""
+        ok, msg, _spoken = self._watch_session_detailed(ref)
+        return (ok, msg)
 
     def unwatch_session(self) -> str:
         """Stop watching the currently watched session cleanly."""
@@ -1459,7 +1586,7 @@ class MultiSessionManager:
                 except Exception as exc:
                     return (False, redact_secrets(f"Live agy dispatch failed: {exc}"))
 
-            # 2. Other `agy` session -> headless `agy --conversation <id> --print`
+            # 2. Other `agy` session -> headless `agy --conversation <id> --output-format text ... --print=<prompt>`
             if not _is_valid_session_id(target.session_id):
                 return (False, "Blocked invalid agy session_id.")
             agy_bin = _resolve_cli_binary(self._agy_binary)
@@ -1469,14 +1596,12 @@ class MultiSessionManager:
                 agy_bin,
                 "--conversation",
                 target.session_id,
-                "--print",
                 "--output-format",
                 "text",
                 "--disable-slash-commands",
                 "--print-timeout",
                 f"{int(eff_timeout)}s",
-                "--",
-                clean_prompt,
+                f"--print={clean_prompt}",
             ]
             try:
                 proc = subprocess.run(
@@ -1571,10 +1696,9 @@ class MultiSessionManager:
             "last_summary": redact_secrets(self.last_summary),
         }
 
-    def format_sessions_list(self, limit: int = 10) -> str:
-        """Build a concise numbered list of recent `agy` and `claude` sessions (marking pinned with `★`)."""
+    def _format_sessions_list_from(self, sessions: list[SessionInfo]) -> str:
+        """Format an already-discovered session list into a clean numbered text block."""
         now = time.time()
-        sessions = self.list_sessions(limit=limit)
         if not sessions:
             return "Koi recent agy ya claude session nahi mila."
         watched = self.watched_session
@@ -1590,10 +1714,13 @@ class MultiSessionManager:
             )
         return redact_secrets("\n".join(lines))
 
-    def format_pinned_sessions_list(self) -> str:
-        """Build a concise numbered list of pinned / important sessions."""
+    def format_sessions_list(self, limit: int = 10) -> str:
+        """Build a concise numbered list of recent `agy` and `claude` sessions (marking pinned with `★`)."""
+        return self._format_sessions_list_from(self.list_sessions(limit=limit))
+
+    def _format_pinned_list_from(self, pinned: list[SessionInfo]) -> str:
+        """Format an already-discovered pinned session list into a clean numbered text block."""
         now = time.time()
-        pinned = self.list_pinned_sessions()
         if not pinned:
             return (
                 "Abhi koi pinned/important session nahi hai. "
@@ -1611,6 +1738,10 @@ class MultiSessionManager:
             )
         return redact_secrets("\n".join(lines))
 
+    def format_pinned_sessions_list(self) -> str:
+        """Build a concise numbered list of pinned / important sessions."""
+        return self._format_pinned_list_from(self.list_pinned_sessions())
+
     def handle(self, text: str, *, source: str = "voice") -> SessionCommandResult:
         """Parse & execute natural English and Hinglish session watcher/router commands."""
         raw = (text or "").strip()
@@ -1622,21 +1753,25 @@ class MultiSessionManager:
         # 1a. List pinned / important sessions
         for pat in _LIST_PINNED_PATTERNS:
             if pat.match(clean):
+                pinned = self.list_pinned_sessions()
                 return SessionCommandResult(
                     matched=True,
-                    message=self.format_pinned_sessions_list(),
+                    message=self._format_pinned_list_from(pinned),
                     speak=True,
                     action="list_pinned",
+                    spoken_summary=self._format_sessions_spoken_summary(pinned, pinned_only=True),
                 )
 
         # 1b. List sessions
         for pat in _LIST_PATTERNS:
             if pat.match(clean):
+                sessions = self.list_sessions(limit=10)
                 return SessionCommandResult(
                     matched=True,
-                    message=self.format_sessions_list(limit=10),
+                    message=self._format_sessions_list_from(sessions),
                     speak=True,
                     action="list",
+                    spoken_summary=self._format_sessions_spoken_summary(sessions, pinned_only=False),
                 )
 
         # 1c. Pin session
@@ -1695,6 +1830,7 @@ class MultiSessionManager:
                     message=reply,
                     speak=True,
                     action="send_prompt" if ok else "send_prompt_error",
+                    spoken_summary=condense_for_speech(reply, mode="normal") if ok else "",
                 )
 
         # 4. Send prompt to targeted session
@@ -1709,6 +1845,7 @@ class MultiSessionManager:
                     message=reply,
                     speak=True,
                     action="send_prompt" if ok else "send_prompt_error",
+                    spoken_summary=condense_for_speech(reply, mode="normal") if ok else "",
                 )
 
         # 5. Watch session
@@ -1716,12 +1853,13 @@ class MultiSessionManager:
             m = pat.match(clean)
             if m:
                 ref = (m.group("ref") or "").strip()
-                ok, msg = self.watch_session(ref)
+                ok, msg, spoken = self._watch_session_detailed(ref)
                 return SessionCommandResult(
                     matched=True,
                     message=msg,
                     speak=True,
                     action="watch" if ok else "watch_error",
+                    spoken_summary=spoken,
                 )
 
         # 6. Watched session status
@@ -1729,21 +1867,24 @@ class MultiSessionManager:
             if pat.match(clean):
                 watched = self.watched_session
                 if watched is None:
+                    msg = (
+                        "Abhi koi session watch nahi ho raha hai. "
+                        "'sessions batao' ya 'watch session 1' bolo."
+                    )
                     return SessionCommandResult(
                         matched=True,
-                        message=(
-                            "Abhi koi session watch nahi ho raha hai. "
-                            "'sessions batao' ya 'watch session 1' bolo."
-                        ),
+                        message=msg,
                         speak=True,
                         action="status",
+                        spoken_summary="Abhi koi session watch nahi ho raha hai.",
                     )
-                _ok, summary = self.summarize_session(watched)
+                _ok, summary, spoken = self._summarize_session_detailed(watched)
                 return SessionCommandResult(
                     matched=True,
                     message=summary,
                     speak=True,
                     action="status",
+                    spoken_summary=spoken,
                 )
 
         # 7. Targeted session status / summary (explicit "session ..." keyword)
@@ -1751,12 +1892,13 @@ class MultiSessionManager:
             m = pat.match(clean)
             if m:
                 ref = (m.group("ref") or "").strip()
-                _ok, summary = self.summarize_session(ref)
+                _ok, summary, spoken = self._summarize_session_detailed(ref)
                 return SessionCommandResult(
                     matched=True,
                     message=summary,
                     speak=True,
                     action="status",
+                    spoken_summary=spoken,
                 )
 
         # 8. Implicit named session status (e.g. "master guide random ka last status batao")
@@ -1767,12 +1909,13 @@ class MultiSessionManager:
                 ref = (m.group("ref") or "").strip()
                 resolved = self.resolve_session(ref)
                 if resolved is not None:
-                    _ok, summary = self.summarize_session(resolved)
+                    _ok, summary, spoken = self._summarize_session_detailed(resolved)
                     return SessionCommandResult(
                         matched=True,
                         message=summary,
                         speak=True,
                         action="status",
+                        spoken_summary=spoken,
                     )
 
         return SessionCommandResult(matched=False)
