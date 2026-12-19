@@ -1404,5 +1404,12 @@ class TestDashboardSessionPinEndpoints:
             assert res.matched is True
             assert "daily tracker" in res.message
             assert "Ready to track your daily tasks." in res.message
+
+            # Hinglish "<ref> me dekho" shortcut resolves pinned session cleanly,
+            # while unrelated "<nonexistent> me dekho" does NOT hijack.
+            res_dekho = mgr.handle("daily tracker me dekho")
+            assert res_dekho.matched is True
+            assert "daily tracker" in res_dekho.message
+            assert mgr.handle("kitchen me dekho").matched is False
         finally:
             mgr.stop()

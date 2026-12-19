@@ -265,6 +265,11 @@ _STATUS_IMPLICIT_REF_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"^(?:please\s+|perla\s+)?(?P<ref>.+?)(?:\s+session)?\s+ka\s+(?:last\s+)?status(?:\s+batao|\s+bata\s+do)?$",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"^(?:please\s+|perla\s+)?(?P<ref>.+?)(?:\s+session)?\s+"
+        r"(?:me|mein)\s+(?:dekho|dekhna|check\s+karo|kya\s+chal\s+raha\s+hai|kya\s+hua)(?:\s+batao|\s+bata\s+do)?$",
+        re.IGNORECASE,
+    ),
 )
 
 
