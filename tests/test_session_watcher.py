@@ -1337,3 +1337,72 @@ class TestDashboardSessionPinEndpoints:
             assert [s["pinned"] for s in du["sessions"]] == [False, False]
         finally:
             server.stop()
+
+    def test_custom_pinned_alias_resolves_claude_session(self, tmp_path: Path) -> None:
+        agy_dir = tmp_path / "agy_brain"
+        claude_dir = tmp_path / "claude_projects"
+        pinned_path = tmp_path / "pinned_sessions.json"
+        now = time.time()
+
+        _make_claude_session(
+            claude_dir,
+            "-Users-apple-Desktop-innovate",
+            "0dfc9dc7-d27b-418d-a050-79a54f3f48d4",
+            [
+                {
+                    "type": "user",
+                    "sessionId": "0dfc9dc7-d27b-418d-a050-79a54f3f48d4",
+                    "message": {"role": "user", "content": "I want to build a habit tracker app"},
+                },
+                {
+                    "type": "assistant",
+                    "uuid": "c-1",
+                    "message": {
+                        "id": "cm-1",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Ready to track your daily tasks."}],
+                    },
+                },
+            ],
+            mtime=now - 300,
+        )
+        pinned_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "pinned": [
+                        {
+                            "kind": "claude",
+                            "session_id": "0dfc9dc7-d27b-418d-a050-79a54f3f48d4",
+                            "title": "daily tracker",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        mgr = MultiSessionManager(
+            agy_brain_dir=agy_dir,
+            claude_projects_dir=claude_dir,
+            pinned_sessions_path=pinned_path,
+        )
+        try:
+            pinned = mgr.list_pinned_sessions()
+            assert len(pinned) == 1
+            assert pinned[0].kind == "claude"
+            assert pinned[0].title == "daily tracker"
+            assert pinned[0].pinned is True
+
+            resolved = mgr.resolve_session("daily tracker")
+            assert resolved is not None
+            assert resolved.session_id == "0dfc9dc7-d27b-418d-a050-79a54f3f48d4"
+            assert resolved.title == "daily tracker"
+
+            # Natural status query by custom alias also resolves cleanly
+            res = mgr.handle("daily tracker ka last status batao")
+            assert res.matched is True
+            assert "daily tracker" in res.message
+            assert "Ready to track your daily tasks." in res.message
+        finally:
+            mgr.stop()

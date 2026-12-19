@@ -841,6 +841,7 @@ class MultiSessionManager:
         agy_meta: dict[str, dict[str, Any]],
         pinned_keys: set[tuple[str, str]],
         pinned_ids: set[str],
+        pinned_by_id: Optional[dict[str, dict[str, Any]]] = None,
     ) -> SessionInfo:
         if kind == "agy":
             session_id = raw_id
@@ -851,6 +852,11 @@ class MultiSessionManager:
         is_pinned = self._is_pinned(kind, session_id, pinned_keys, pinned_ids) or self._is_pinned(
             kind, raw_id, pinned_keys, pinned_ids
         )
+        if is_pinned and pinned_by_id:
+            pin_meta = pinned_by_id.get(session_id) or pinned_by_id.get(raw_id) or {}
+            pin_title = str(pin_meta.get("title") or "").strip()
+            if pin_title and pin_title.lower() not in (session_id.lower(), raw_id.lower()):
+                title = pin_title
         return SessionInfo(
             index=index,
             kind=kind,
@@ -867,7 +873,7 @@ class MultiSessionManager:
         cap = max(1, int(limit))
         now = time.time()
         agy_meta = self._load_agy_summaries_meta()
-        pinned_keys, pinned_ids, _pinned_by_id = self._pinned_lookup_sets()
+        pinned_keys, pinned_ids, pinned_by_id = self._pinned_lookup_sets()
         all_candidates = self._collect_candidates(
             agy_meta=agy_meta,
             include_subagents=include_subagents,
@@ -892,6 +898,7 @@ class MultiSessionManager:
                 agy_meta=agy_meta,
                 pinned_keys=pinned_keys,
                 pinned_ids=pinned_ids,
+                pinned_by_id=pinned_by_id,
             )
             for idx, (mtime, kind, path, raw_id) in enumerate(candidates, start=1)
         ]
@@ -906,7 +913,7 @@ class MultiSessionManager:
     def list_pinned_sessions(self) -> list[SessionInfo]:
         """Return all discovered pinned/important sessions sorted newest-first."""
         now = time.time()
-        pinned_keys, pinned_ids, _pinned_by_id = self._pinned_lookup_sets()
+        pinned_keys, pinned_ids, pinned_by_id = self._pinned_lookup_sets()
         if not pinned_ids:
             return []
         agy_meta = self._load_agy_summaries_meta()
@@ -927,6 +934,7 @@ class MultiSessionManager:
                 agy_meta=agy_meta,
                 pinned_keys=pinned_keys,
                 pinned_ids=pinned_ids,
+                pinned_by_id=pinned_by_id,
             )
             info.pinned = True
             matched.append(info)
@@ -939,6 +947,9 @@ class MultiSessionManager:
                     continue
                 session_id, title = self._extract_claude_meta(path)
                 if self._is_pinned(kind, session_id, pinned_keys, pinned_ids):
+                    pin_title = str((pinned_by_id.get(session_id) or {}).get("title") or "").strip()
+                    if pin_title and pin_title.lower() != session_id.lower():
+                        title = pin_title
                     matched.append(
                         SessionInfo(
                             index=len(matched) + 1,
@@ -1038,22 +1049,34 @@ class MultiSessionManager:
         norm = _normalize_session_ref(clean)
         compact = _compact_session_ref(clean)
         agy_meta = self._load_agy_summaries_meta()
-        pinned_keys, pinned_ids, _pinned_by_id = self._pinned_lookup_sets()
+        pinned_keys, pinned_ids, pinned_by_id = self._pinned_lookup_sets()
         all_candidates = self._collect_candidates(agy_meta=agy_meta, include_subagents=False)
         now = time.time()
         extra_pool: list[SessionInfo] = []
         for idx, (mtime, kind, path, raw_id) in enumerate(all_candidates, start=1):
             if path in seen_paths:
                 continue
+            pin_title = str((pinned_by_id.get(raw_id) or {}).get("title") or "").strip()
+            pin_title_match = bool(
+                pin_title
+                and (
+                    low in pin_title.lower()
+                    or (norm and norm in _normalize_session_ref(pin_title))
+                    or (len(compact) >= 3 and compact in _compact_session_ref(pin_title))
+                )
+            )
             if kind == "agy":
                 db_title = str((agy_meta.get(raw_id) or {}).get("title") or "").strip()
                 id_match = raw_id.lower() == low or raw_id.lower().startswith(low)
                 title_match = bool(
-                    db_title
-                    and (
-                        low in db_title.lower()
-                        or (norm and norm in _normalize_session_ref(db_title))
-                        or (len(compact) >= 3 and compact in _compact_session_ref(db_title))
+                    pin_title_match
+                    or (
+                        db_title
+                        and (
+                            low in db_title.lower()
+                            or (norm and norm in _normalize_session_ref(db_title))
+                            or (len(compact) >= 3 and compact in _compact_session_ref(db_title))
+                        )
                     )
                 )
                 if id_match or title_match:
@@ -1068,9 +1091,10 @@ class MultiSessionManager:
                             agy_meta=agy_meta,
                             pinned_keys=pinned_keys,
                             pinned_ids=pinned_ids,
+                            pinned_by_id=pinned_by_id,
                         )
                     )
-            elif raw_id.lower() == low or raw_id.lower().startswith(low):
+            elif raw_id.lower() == low or raw_id.lower().startswith(low) or pin_title_match:
                 extra_pool.append(
                     self._build_session_info(
                         idx,
@@ -1082,6 +1106,7 @@ class MultiSessionManager:
                         agy_meta=agy_meta,
                         pinned_keys=pinned_keys,
                         pinned_ids=pinned_ids,
+                        pinned_by_id=pinned_by_id,
                     )
                 )
         if extra_pool:
