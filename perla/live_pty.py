@@ -1018,6 +1018,10 @@ class PerlaLivePTY:
         self._tts_lock = threading.Lock()
         self._speak_queue: queue.Queue[Any] = queue.Queue(maxsize=256)
         self._speak_queue_lock = threading.Lock()
+        self._hud_reset_lock = threading.Lock()
+        self._hud_reset_timer: Optional[threading.Timer] = None
+        self._hud_state_gen: int = 0
+        self._hud_action_reset_sec: float = 2.5
         self._config_mtime_ns: int = self._stat_config_mtime()
 
         # Audio, Silero VAD & UI
@@ -1315,8 +1319,90 @@ class PerlaLivePTY:
                 log_event("config_watcher_error", level="WARNING", error=str(exc))
             self._stop_event.wait(timeout=1.0)
 
-    def _hud(self, state: str, title: str, subtitle: str = "") -> None:
-        self.hud.update(state=state, title=title, subtitle=subtitle, backend=self.backend)
+    def _cancel_hud_reset_timer(self) -> None:
+        """Cancel any pending transient HUD auto-reset timer cleanly."""
+        lock = getattr(self, "_hud_reset_lock", None)
+        if lock is None:
+            return
+        with lock:
+            self._hud_state_gen = getattr(self, "_hud_state_gen", 0) + 1
+            timer = getattr(self, "_hud_reset_timer", None)
+            self._hud_reset_timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def _hud(
+        self,
+        state: str,
+        title: str,
+        subtitle: str = "",
+        *,
+        mode: Optional[str] = None,
+    ) -> None:
+        lock = getattr(self, "_hud_reset_lock", None)
+        gen = 0
+        prev_timer: Optional[threading.Timer] = None
+        if lock is not None:
+            with lock:
+                self._hud_state_gen = getattr(self, "_hud_state_gen", 0) + 1
+                gen = self._hud_state_gen
+                prev_timer = getattr(self, "_hud_reset_timer", None)
+                self._hud_reset_timer = None
+        if prev_timer is not None:
+            try:
+                prev_timer.cancel()
+            except Exception:
+                pass
+
+        if mode is not None:
+            self.hud.update(
+                state=state, title=title, subtitle=subtitle, backend=self.backend, mode=mode
+            )
+        else:
+            self.hud.update(state=state, title=title, subtitle=subtitle, backend=self.backend)
+
+        reset_sec = float(getattr(self, "_hud_action_reset_sec", 0.0) or 0.0)
+        if state == "action" and lock is not None and reset_sec > 0.0:
+            stop_ev = getattr(self, "_stop_event", None)
+            if stop_ev is not None and stop_ev.is_set():
+                return
+
+            def _reset_if_unchanged(expected_gen: int = gen) -> None:
+                with lock:
+                    if getattr(self, "_hud_state_gen", 0) != expected_gen:
+                        return
+                    self._hud_reset_timer = None
+                if (
+                    (getattr(self, "_stop_event", None) is not None and self._stop_event.is_set())
+                    or (getattr(self, "_muted_event", None) is not None and self._muted_event.is_set())
+                    or (
+                        getattr(self, "_speaking_event", None) is not None
+                        and self._speaking_event.is_set()
+                    )
+                    or (
+                        getattr(self, "_follow_up_event", None) is not None
+                        and self._follow_up_event.is_set()
+                    )
+                ):
+                    return
+                wake_phrase = "Hey Perla"
+                cfg = getattr(self, "config", None)
+                if cfg is not None and getattr(cfg, "wake", None) is not None:
+                    wake_phrase = cfg.wake.phrase.title()
+                self._hud("idle", "Perla · Ready", f'Say "{wake_phrase}" · ⌥Space talk')
+
+            timer = threading.Timer(reset_sec, _reset_if_unchanged)
+            timer.daemon = True
+            timer.name = "perla-hud-reset"
+            with lock:
+                if getattr(self, "_hud_state_gen", 0) == gen and not (
+                    stop_ev is not None and stop_ev.is_set()
+                ):
+                    self._hud_reset_timer = timer
+                    timer.start()
 
     def _is_speech_chunk(
         self,
@@ -1805,11 +1891,10 @@ class PerlaLivePTY:
         spec = self.modes.set_mode(mode_name)
         if not spec.allow_follow_up:
             self._follow_up_event.clear()
-        self.hud.update(
-            state="action" if not self._muted_event.is_set() else "muted",
-            title=f"Perla · {spec.label}",
-            subtitle=spec.spoken_confirmation,
-            backend=self.backend,
+        self._hud(
+            "action" if not self._muted_event.is_set() else "muted",
+            f"Perla · {spec.label}",
+            spec.spoken_confirmation,
             mode=spec.name,
         )
         if announce and not self._muted_event.is_set():
@@ -4455,6 +4540,7 @@ class PerlaLivePTY:
         self._barge_in_event.set()
         self._brain_cancel_event.set()
         self._cancel_backchannel()
+        self._cancel_hud_reset_timer()
         if hasattr(self, "browser_gate") and hasattr(self.browser_gate, "cancel_pending"):
             try:
                 self.browser_gate.cancel_pending()
