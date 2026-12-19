@@ -6,12 +6,6 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
-from perla.actions.browser_agent import (
-    BrowserRisk,
-    classify_browser_action,
-    is_browser_tool,
-)
-
 # Read-only tool name prefixes allowed hands-free without confirmation
 READ_PREFIXES: tuple[str, ...] = (
     "list_",
@@ -216,6 +210,12 @@ def classify_mcp_tool(
         )
 
     # Playwright / browser automation tools always pass through the 3-layer BrowserActionGuard classifier
+    from perla.actions.browser_agent import (
+        BrowserRisk,
+        classify_browser_action,
+        is_browser_tool,
+    )
+
     if is_browser_tool(raw_tool, srv):
         b_dec = classify_browser_action(raw_tool, arguments)
         if b_dec.risk == BrowserRisk.HARD_BLOCKED:

@@ -11,13 +11,14 @@ import subprocess
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
-from perla.actions.browser_agent import BrowserActionGuard, is_browser_tool
-from perla.brain.providers import DEFAULT_SECRETS_PATH, load_secrets_env
 from perla.mcp.safety import MCPSafetyDecision, SafetyGate, classify_mcp_tool
 from perla.utils.logging_manager import log_event, redact_secrets
 from perla.utils.subprocess_utils import win_no_window_kwargs
+
+if TYPE_CHECKING:
+    from perla.actions.browser_agent import BrowserActionGuard
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +82,8 @@ def _build_var_lookup(
         if val:
             return val
         if secrets_cache is None:
+            from perla.brain.providers import DEFAULT_SECRETS_PATH, load_secrets_env
+
             secrets_cache = load_secrets_env(secrets_path or DEFAULT_SECRETS_PATH)
         return secrets_cache.get(var_name, "")
 
@@ -507,7 +510,11 @@ class MCPManager:
             Path(config_path).expanduser() if config_path is not None else DEFAULT_MCP_CONFIG_PATH
         )
         self.safety_gate = safety_gate or SafetyGate()
-        self.browser_guard = browser_guard or BrowserActionGuard()
+        if browser_guard is None:
+            from perla.actions.browser_agent import BrowserActionGuard
+
+            browser_guard = BrowserActionGuard()
+        self.browser_guard = browser_guard
         self.secrets_path = secrets_path
         self._lock = threading.RLock()
         self._configs: dict[str, MCPServerConfig] = {}
@@ -632,6 +639,8 @@ class MCPManager:
     ) -> str:
         """Invoke an MCP tool with strict SafetyGate write-lock & 3-layer BrowserActionGuard enforcement."""
         args = arguments if isinstance(arguments, dict) else {}
+
+        from perla.actions.browser_agent import is_browser_tool
 
         if is_browser_tool(tool_name, server_name):
             allowed, b_dec, block_msg = self.browser_guard.authorize(
