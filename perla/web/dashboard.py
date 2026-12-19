@@ -93,6 +93,7 @@ class DashboardPaths:
     models_dir: Optional[Path] = None
     agy_brain_dir: Optional[Path] = None
     claude_projects_dir: Optional[Path] = None
+    pinned_sessions_path: Optional[Path] = None
 
     @classmethod
     def from_config(cls, config_path: Path, cfg: PerlaConfig) -> "DashboardPaths":
@@ -293,6 +294,7 @@ class DashboardServer:
             else MultiSessionManager(
                 agy_brain_dir=self.paths.agy_brain_dir,
                 claude_projects_dir=self.paths.claude_projects_dir,
+                pinned_sessions_path=self.paths.pinned_sessions_path,
             )
         )
         self._stop_event = threading.Event()
@@ -880,6 +882,24 @@ class DashboardServer:
         msg = self._session_watcher.unwatch_session()
         return HTTPStatus.OK, {"ok": True, "message": msg, **self._get_sessions(limit=10)}
 
+    def _pin_session(self, ref: str) -> tuple[int, dict[str, Any]]:
+        clean_ref = (ref or "").strip()
+        if not clean_ref:
+            return HTTPStatus.BAD_REQUEST, {"error": "Session reference ('ref') is required."}
+        ok, msg = self._session_watcher.pin_session(clean_ref)
+        if not ok:
+            return HTTPStatus.NOT_FOUND, {"error": msg}
+        return HTTPStatus.OK, {"ok": True, "message": msg, **self._get_sessions(limit=10)}
+
+    def _unpin_session(self, ref: str) -> tuple[int, dict[str, Any]]:
+        clean_ref = (ref or "").strip()
+        if not clean_ref:
+            return HTTPStatus.BAD_REQUEST, {"error": "Session reference ('ref') is required."}
+        ok, msg = self._session_watcher.unpin_session(clean_ref)
+        if not ok:
+            return HTTPStatus.NOT_FOUND, {"error": msg}
+        return HTTPStatus.OK, {"ok": True, "message": msg, **self._get_sessions(limit=10)}
+
     def _get_models_dir(self) -> Path:
         if self.paths.models_dir is not None:
             return Path(self.paths.models_dir).expanduser()
@@ -1224,6 +1244,14 @@ class DashboardServer:
                     return
                 if route == "/api/sessions/unwatch":
                     status, data = dash._unwatch_session()
+                    self._send_json(status, data)
+                    return
+                if route == "/api/sessions/pin":
+                    status, data = dash._pin_session(str(body.get("ref") or ""))
+                    self._send_json(status, data)
+                    return
+                if route == "/api/sessions/unpin":
+                    status, data = dash._unpin_session(str(body.get("ref") or ""))
                     self._send_json(status, data)
                     return
                 if route == "/api/models/setup":

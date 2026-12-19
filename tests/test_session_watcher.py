@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import sqlite3
 import stat
 import sys
 import threading
@@ -25,6 +26,38 @@ from perla.memory import PersonalMemoryManager
 from perla.proactive.automations import PersonalAutomationManager
 from perla.utils.notes_timers import NotesAndTimersManager
 from perla.web.dashboard import DashboardPaths, DashboardServer
+
+
+def _make_summaries_db(
+    agy_root: Path,
+    rows: list[tuple[str, str, str, int, str]],
+) -> Path:
+    """Create a real SQLite `conversation_summaries.db` alongside `brain/`."""
+    db_path = agy_root / "conversation_summaries.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        conn.executemany(
+            "INSERT OR REPLACE INTO conversation_summaries "
+            "(conversation_id, title, parent_conversation_id, nesting_depth, status) "
+            "VALUES (?, ?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return db_path
 
 
 def _make_agy_session(
@@ -875,3 +908,434 @@ class TestLivePTYVoiceIntegration:
             app.meetings.shutdown()
             if app.log_maintainer is not None:
                 app.log_maintainer.stop()
+
+
+class TestConversationSummariesDBAndSubagentFilter:
+    def test_real_agy_titles_subagent_filtering_and_fuzzy_resolution(self, tmp_path: Path) -> None:
+        agy_root = tmp_path / "antigravity-cli"
+        agy_dir = agy_root / "brain"
+        claude_dir = tmp_path / "claude_projects"
+        now = time.time()
+
+        # Top-level user sessions with ugly first-prompt snippets in transcript,
+        # but clean real titles in conversation_summaries.db
+        _make_agy_session(
+            agy_dir,
+            "e1418981-d103-4aa7-911e-5e996e6c1132",
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nfallback snippet 1\n</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Master guide deployment complete."},
+            ],
+            mtime=now - 120,
+        )
+        _make_agy_session(
+            agy_dir,
+            "aaaaaaaa-0000-0000-0000-000000000002",
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nfallback snippet 2\n</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Obsidian sync verified."},
+            ],
+            mtime=now - 60,
+        )
+        # Session with empty title in DB -> falls back cleanly to 1st prompt snippet
+        _make_agy_session(
+            agy_dir,
+            "bbbbbbbb-0000-0000-0000-000000000003",
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nFallback prompt title check\n</USER_REQUEST>"},
+            ],
+            mtime=now - 180,
+        )
+        # Subagent #1: nesting_depth > 0 -> MUST be filtered out by default
+        _make_agy_session(
+            agy_dir,
+            "subagent-depth-1",
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nNested worker noise\n</USER_REQUEST>"},
+            ],
+            mtime=now - 5,
+        )
+        # Subagent #2: non-empty parent_conversation_id (even with depth 0) -> MUST be filtered out
+        _make_agy_session(
+            agy_dir,
+            "subagent-parent-1",
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nChild worker noise\n</USER_REQUEST>"},
+            ],
+            mtime=now - 10,
+        )
+
+        _make_summaries_db(
+            agy_root,
+            [
+                ("e1418981-d103-4aa7-911e-5e996e6c1132", "master_guide_random", "", 0, "idle"),
+                ("aaaaaaaa-0000-0000-0000-000000000002", "under_obsidian", "", 0, "running"),
+                ("bbbbbbbb-0000-0000-0000-000000000003", "", "", 0, "idle"),
+                ("subagent-depth-1", "noisy_subagent_depth", "", 1, "done"),
+                ("subagent-parent-1", "noisy_subagent_parent", "e1418981-d103-4aa7-911e-5e996e6c1132", 0, "done"),
+            ],
+        )
+
+        mgr = MultiSessionManager(
+            agy_brain_dir=agy_dir,
+            claude_projects_dir=claude_dir,
+            pinned_sessions_path=tmp_path / "pinned.json",
+        )
+        sessions = mgr.list_sessions(limit=10)
+
+        # Subagents filtered out; only 3 top-level sessions remain
+        assert [s.session_id for s in sessions] == [
+            "aaaaaaaa-0000-0000-0000-000000000002",
+            "e1418981-d103-4aa7-911e-5e996e6c1132",
+            "bbbbbbbb-0000-0000-0000-000000000003",
+        ]
+        # Real titles preferred over 1st-prompt fallback; empty DB title falls back cleanly
+        assert sessions[0].title == "under_obsidian"
+        assert sessions[1].title == "master_guide_random"
+        assert "Fallback prompt title check" in sessions[2].title
+
+        # Fuzzy space / underscore / hyphen name matching in resolve_session()
+        assert mgr.resolve_session("master guide random").session_id == "e1418981-d103-4aa7-911e-5e996e6c1132"  # type: ignore[union-attr]
+        assert mgr.resolve_session("master-guide-random").session_id == "e1418981-d103-4aa7-911e-5e996e6c1132"  # type: ignore[union-attr]
+        assert mgr.resolve_session("MASTER_GUIDE_RANDOM").session_id == "e1418981-d103-4aa7-911e-5e996e6c1132"  # type: ignore[union-attr]
+        assert mgr.resolve_session("master guide").session_id == "e1418981-d103-4aa7-911e-5e996e6c1132"  # type: ignore[union-attr]
+        assert mgr.resolve_session("under obsidian").session_id == "aaaaaaaa-0000-0000-0000-000000000002"  # type: ignore[union-attr]
+        assert mgr.resolve_session("noisy_subagent_depth") is None
+        assert mgr.resolve_session("noisy_subagent_parent") is None
+
+    def test_graceful_fallback_when_db_corrupt_or_missing(self, tmp_path: Path) -> None:
+        agy_root = tmp_path / "antigravity-cli"
+        agy_dir = agy_root / "brain"
+        _make_agy_session(
+            agy_dir,
+            "corrupt-db-session-1",
+            [{"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nStill works cleanly\n</USER_REQUEST>"}],
+        )
+        # Write corrupt bytes as conversation_summaries.db
+        (agy_root / "conversation_summaries.db").write_bytes(b"not a valid sqlite database")
+
+        mgr = MultiSessionManager(
+            agy_brain_dir=agy_dir,
+            claude_projects_dir=tmp_path / "claude",
+            pinned_sessions_path=tmp_path / "pinned.json",
+        )
+        sessions = mgr.list_sessions()
+        assert len(sessions) == 1
+        assert "Still works cleanly" in sessions[0].title
+
+
+class TestPinnedSessionsAndHinglishCommands:
+    def test_pin_unpin_persistence_permissions_mtime_reload_and_schema(self, tmp_path: Path) -> None:
+        agy_root = tmp_path / "antigravity-cli"
+        agy_dir = agy_root / "brain"
+        claude_dir = tmp_path / "claude_projects"
+        pinned_path = tmp_path / "pinned_sessions.json"
+        now = time.time()
+
+        # Older session that will be pinned (should rise to index #1 once pinned!)
+        _make_agy_session(
+            agy_dir,
+            "e1418981-d103-4aa7-911e-5e996e6c1132",
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\ninitial\n</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Master guide random status is all green."},
+            ],
+            mtime=now - 7200,
+        )
+        # Newer unpinned session
+        _make_agy_session(
+            agy_dir,
+            "newer-session-2",
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nperla\n</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Perla voice checks ok."},
+            ],
+            mtime=now - 10,
+        )
+        _make_summaries_db(
+            agy_root,
+            [
+                ("e1418981-d103-4aa7-911e-5e996e6c1132", "master_guide_random", "", 0, "idle"),
+                ("newer-session-2", "perla", "", 0, "running"),
+            ],
+        )
+
+        mgr = MultiSessionManager(
+            agy_brain_dir=agy_dir,
+            claude_projects_dir=claude_dir,
+            pinned_sessions_path=pinned_path,
+        )
+
+        assert mgr.list_pinned_sessions() == []
+        initial = mgr.list_sessions()
+        assert [s.title for s in initial] == ["perla", "master_guide_random"]
+        assert all(s.pinned is False for s in initial)
+
+        # Pin via fuzzy voice name
+        ok, msg = mgr.pin_session("master guide random")
+        assert ok is True
+        assert "★" in msg
+        assert "master_guide_random" in msg
+
+        # Verify exact JSON schema & 0600 permissions
+        assert pinned_path.is_file()
+        if os.name == "posix":
+            assert stat.S_IMODE(pinned_path.stat().st_mode) == 0o600
+        saved = json.loads(pinned_path.read_text(encoding="utf-8"))
+        assert saved == {
+            "version": 1,
+            "pinned": [
+                {
+                    "kind": "agy",
+                    "session_id": "e1418981-d103-4aa7-911e-5e996e6c1132",
+                    "title": "master_guide_random",
+                }
+            ],
+        }
+
+        # Pinned session now sorts first and is marked pinned=True + ★ in formatted list
+        after_pin = mgr.list_sessions()
+        assert [s.title for s in after_pin] == ["master_guide_random", "perla"]
+        assert after_pin[0].pinned is True
+        assert after_pin[1].pinned is False
+        assert "★ [agy] master_guide_random" in mgr.format_sessions_list()
+
+        pinned_only = mgr.list_pinned_sessions()
+        assert len(pinned_only) == 1
+        assert pinned_only[0].session_id == "e1418981-d103-4aa7-911e-5e996e6c1132"
+        assert pinned_only[0].pinned is True
+
+        # Live mtime_ns reload when external process writes pinned_sessions.json
+        ext_payload = {
+            "version": 1,
+            "pinned": [
+                {
+                    "kind": "agy",
+                    "session_id": "e1418981-d103-4aa7-911e-5e996e6c1132",
+                    "title": "master_guide_random",
+                },
+                {
+                    "kind": "agy",
+                    "session_id": "newer-session-2",
+                    "title": "perla",
+                },
+            ],
+        }
+        old_mtime = pinned_path.stat().st_mtime_ns
+        pinned_path.write_text(json.dumps(ext_payload, indent=2), encoding="utf-8")
+        # Guarantee mtime_ns advances even on coarse filesystem timestamps
+        os.utime(pinned_path, ns=(old_mtime + 10_000_000, old_mtime + 10_000_000))
+
+        reloaded_pinned = mgr.list_pinned_sessions()
+        assert {s.title for s in reloaded_pinned} == {"master_guide_random", "perla"}
+
+        # Unpin via fuzzy name
+        ok_u, msg_u = mgr.unpin_session("master guide random")
+        assert ok_u is True
+        assert "Unpinned" in msg_u
+        remaining = mgr.list_pinned_sessions()
+        assert [s.title for s in remaining] == ["perla"]
+
+    def test_hinglish_and_english_pin_important_and_fuzzy_status_commands(self, tmp_path: Path) -> None:
+        agy_root = tmp_path / "antigravity-cli"
+        agy_dir = agy_root / "brain"
+        pinned_path = tmp_path / "pinned_sessions.json"
+        now = time.time()
+
+        _make_agy_session(
+            agy_dir,
+            "e1418981-d103-4aa7-911e-5e996e6c1132",
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nsetup\n</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Random guide benchmark hit 99.4%."},
+            ],
+            mtime=now - 30,
+        )
+        _make_summaries_db(
+            agy_root,
+            [("e1418981-d103-4aa7-911e-5e996e6c1132", "master_guide_random", "", 0, "running")],
+        )
+
+        mgr = MultiSessionManager(
+            agy_brain_dir=agy_dir,
+            claude_projects_dir=tmp_path / "claude",
+            pinned_sessions_path=pinned_path,
+            poll_interval=0.05,
+        )
+        try:
+            # Running session discovery phrases
+            for phrase in ("kaunsa session chal raha hai", "kaun sa session chal raha hai"):
+                res = mgr.handle(phrase, source="voice")
+                assert res.matched is True
+                assert res.action == "list"
+                assert "master_guide_random" in res.message
+
+            # Empty pinned list phrases
+            for phrase in ("important sessions batao", "pinned sessions batao", "pinned sessions", "important sessions"):
+                res = mgr.handle(phrase, source="voice")
+                assert res.matched is True
+                assert res.action == "list_pinned"
+                assert "pinned" in res.message.lower()
+
+            # Pin variants
+            for pin_phrase in (
+                "pin session master guide random",
+                "session master guide random pin karo",
+                "session master guide random ko pin karo",
+                "remember session master guide random and pin it",
+            ):
+                res = mgr.handle(pin_phrase, source="voice")
+                assert res.matched is True
+                assert res.action == "pin"
+                assert "master_guide_random" in res.message
+
+            # Important / pinned sessions now show ★ master_guide_random
+            res_imp = mgr.handle("important sessions batao", source="telegram")
+            assert res_imp.matched is True
+            assert res_imp.action == "list_pinned"
+            assert "★ [agy] master_guide_random" in res_imp.message
+
+            # Watch & status via fuzzy voice name
+            res_w = mgr.handle("watch session master guide random", source="voice")
+            assert res_w.matched is True
+            assert res_w.action == "watch"
+            assert "master_guide_random" in res_w.message
+
+            res_st1 = mgr.handle("master guide random ka last status batao", source="voice")
+            assert res_st1.matched is True
+            assert res_st1.action == "status"
+            assert "99.4%" in res_st1.message
+
+            res_st2 = mgr.handle("session status master guide random", source="voice")
+            assert res_st2.matched is True
+            assert res_st2.action == "status"
+            assert "99.4%" in res_st2.message
+
+            # Non-session "X ka status batao" must NOT hijack unrelated commands
+            res_non = mgr.handle("battery ka status batao", source="voice")
+            assert res_non.matched is False
+
+            # Unpin variants
+            res_u1 = mgr.handle("unpin session master guide random", source="voice")
+            assert res_u1.matched is True
+            assert res_u1.action == "unpin"
+            assert mgr.list_pinned_sessions() == []
+
+            # Re-pin then unpin via Hinglish
+            mgr.handle("pin session master guide random", source="voice")
+            res_u2 = mgr.handle("session master guide random unpin karo", source="voice")
+            assert res_u2.matched is True
+            assert res_u2.action == "unpin"
+            assert mgr.list_pinned_sessions() == []
+        finally:
+            mgr.stop()
+
+
+class TestDashboardSessionPinEndpoints:
+    def test_dashboard_pin_unpin_csrf_sorting_and_xss_safe_badge(self, tmp_path: Path) -> None:
+        agy_root = tmp_path / "antigravity-cli"
+        agy_dir = agy_root / "brain"
+        claude_dir = tmp_path / "claude_projects"
+        pinned_path = tmp_path / "pinned_sessions.json"
+        now = time.time()
+
+        _make_agy_session(
+            agy_dir,
+            "older-pinned-target",
+            [{"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nolder\n</USER_REQUEST>"}],
+            mtime=now - 3600,
+        )
+        _make_agy_session(
+            agy_dir,
+            "newer-regular-session",
+            [{"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nnewer\n</USER_REQUEST>"}],
+            mtime=now - 5,
+        )
+        _make_summaries_db(
+            agy_root,
+            [
+                ("older-pinned-target", "master_guide_random", "", 0, "idle"),
+                ("newer-regular-session", "perla", "", 0, "running"),
+            ],
+        )
+
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text("ui:\n  enabled: false\ndashboard:\n  enabled: true\n", encoding="utf-8")
+        cfg = load_config(cfg_path)
+        paths = DashboardPaths(
+            config_path=cfg_path,
+            memory_dir=tmp_path / "memory",
+            tasks_state_path=tmp_path / "tasks_state.json",
+            mcp_config_path=tmp_path / "mcp_servers.json",
+            meetings_dir=tmp_path / "meetings",
+            secrets_path=tmp_path / "secrets.env",
+            voiceprint_path=tmp_path / "voiceprint.npy",
+            routines_path=tmp_path / "routines.yaml",
+            latency_path=tmp_path / "latency.jsonl",
+            agy_brain_dir=agy_dir,
+            claude_projects_dir=claude_dir,
+            pinned_sessions_path=pinned_path,
+        )
+        server = DashboardServer(
+            config_path=cfg_path,
+            config=cfg,
+            port=0,
+            paths=paths,
+            doctor_fn=lambda p, cs: {"ok": True, "checks": [], "latency": {}},
+        )
+        server.start(background=True)
+        try:
+            # 1. HTML has XSS-safe ★ Pinned badge & Pin/Unpin endpoints while staying 100% offline
+            st_html, html_body = _http_req(server, "GET", "/")
+            assert st_html == 200
+            assert "★ Pinned" in html_body
+            assert "/api/sessions/pin" in html_body
+            assert "/api/sessions/unpin" in html_body
+            assert "togglePinSession" in html_body
+            assert "https://" not in html_body
+            assert "http://" not in html_body
+
+            # 2. Initial GET /api/sessions -> newer first, both pinned=False
+            st_get, raw_get = _http_req(server, "GET", "/api/sessions")
+            assert st_get == 200
+            d0 = json.loads(raw_get)
+            assert [s["title"] for s in d0["sessions"]] == ["perla", "master_guide_random"]
+            assert [s["pinned"] for s in d0["sessions"]] == [False, False]
+
+            # 3. POST /api/sessions/pin & /unpin without CSRF -> 403
+            st_pin_no_csrf, _ = _http_req(server, "POST", "/api/sessions/pin", body={"ref": "master guide random"})
+            assert st_pin_no_csrf == 403
+            st_unpin_no_csrf, _ = _http_req(server, "POST", "/api/sessions/unpin", body={"ref": "master guide random"})
+            assert st_unpin_no_csrf == 403
+
+            # 4. POST /api/sessions/pin with valid CSRF -> 200, older session sorted first with pinned=True
+            st_pin, raw_pin = _http_req(
+                server,
+                "POST",
+                "/api/sessions/pin",
+                body={"ref": "master guide random"},
+                csrf=server.csrf_token,
+            )
+            assert st_pin == 200
+            dp = json.loads(raw_pin)
+            assert dp["ok"] is True
+            assert dp["pinned_count"] == 1
+            assert [s["title"] for s in dp["sessions"]] == ["master_guide_random", "perla"]
+            assert [s["pinned"] for s in dp["sessions"]] == [True, False]
+
+            # 5. POST /api/sessions/unpin with valid CSRF -> 200, pinned=False restored
+            st_unpin, raw_unpin = _http_req(
+                server,
+                "POST",
+                "/api/sessions/unpin",
+                body={"ref": "older-pinned-target"},
+                csrf=server.csrf_token,
+            )
+            assert st_unpin == 200
+            du = json.loads(raw_unpin)
+            assert du["ok"] is True
+            assert du["pinned_count"] == 0
+            assert [s["title"] for s in du["sessions"]] == ["perla", "master_guide_random"]
+            assert [s["pinned"] for s in du["sessions"]] == [False, False]
+        finally:
+            server.stop()

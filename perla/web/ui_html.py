@@ -719,11 +719,14 @@ async function loadSessions() {
     const unwatchBtn = document.getElementById('sessions-unwatch-btn');
     const lastSumEl = document.getElementById('sessions-last-summary');
 
+    const pinnedCount = sessions.filter(s => Boolean(s.pinned)).length;
+    const pinnedNote = pinnedCount > 0 ? ` · ${pinnedCount} pinned` : '';
+
     if (watched) {
-      sumEl.textContent = `Watching [${watched.kind}] #${watched.index} ${watched.title || watched.session_id} · ${sessions.length} recent session(s)`;
+      sumEl.textContent = `Watching [${watched.kind}] #${watched.index} ${watched.title || watched.session_id} · ${sessions.length} recent session(s)${pinnedNote}`;
       unwatchBtn.style.display = '';
     } else {
-      sumEl.textContent = `${sessions.length} recent agy/claude session(s) · Not watching any session`;
+      sumEl.textContent = `${sessions.length} recent agy/claude session(s)${pinnedNote} · Not watching any session`;
       unwatchBtn.style.display = 'none';
     }
 
@@ -755,7 +758,7 @@ async function loadSessions() {
 
       const title = document.createElement('div');
       title.className = 'row-title';
-      title.textContent = `#${s.index} ${s.title || s.session_id}`;
+      title.textContent = (s.pinned ? '★ ' : '') + `#${s.index} ${s.title || s.session_id}`;
       left.appendChild(title);
 
       const sub = document.createElement('div');
@@ -769,10 +772,28 @@ async function loadSessions() {
       actions.style.alignItems = 'center';
       actions.style.gap = '6px';
 
+      if (s.pinned) {
+        const pBadge = document.createElement('span');
+        pBadge.className = 'badge warn';
+        pBadge.textContent = '★ Pinned';
+        actions.appendChild(pBadge);
+      }
+
       const kindBadge = document.createElement('span');
       kindBadge.className = 'badge ' + (s.kind === 'agy' ? 'route-agy' : 'route-brain');
       kindBadge.textContent = String(s.kind || 'session');
       actions.appendChild(kindBadge);
+
+      const pinBtn = document.createElement('button');
+      pinBtn.type = 'button';
+      pinBtn.dataset.ref = String(s.session_id || s.index);
+      pinBtn.dataset.pinned = s.pinned ? 'true' : 'false';
+      pinBtn.textContent = s.pinned ? 'Unpin' : 'Pin';
+      pinBtn.addEventListener('click', (ev) => {
+        const btn = ev.currentTarget;
+        togglePinSession(btn.dataset.ref, btn.dataset.pinned === 'true');
+      });
+      actions.appendChild(pinBtn);
 
       if (s.watched) {
         const wBadge = document.createElement('span');
@@ -810,6 +831,16 @@ async function unwatchSession() {
   try {
     await api('/api/sessions/unwatch', { method: 'POST', body: '{}' });
     toast('Stopped watching session');
+    loadSessions();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function togglePinSession(ref, isPinned) {
+  if (!ref) return;
+  try {
+    const endpoint = isPinned ? '/api/sessions/unpin' : '/api/sessions/pin';
+    await api(endpoint, { method: 'POST', body: JSON.stringify({ ref }) });
+    toast(isPinned ? 'Session unpinned' : 'Session pinned');
     loadSessions();
   } catch (e) { toast(e.message, true); }
 }
