@@ -292,3 +292,51 @@ class TestProactiveSchedulerFeatures:
         assert app._handle_quick_command("follow up later send invoice") is True
         fu_msg = app._speak_queue.get_nowait()
         assert "send invoice" in fu_msg
+
+    def test_morning_briefing_important_gmail_filter_and_integration(self, tmp_path: Path):
+        from perla.proactive.scheduler import (
+            _parse_and_filter_important_gmail,
+            fetch_important_gmail_summary,
+        )
+
+        # 1. Missing/unconfigured MCP config returns "" immediately (zero subprocesses)
+        assert fetch_important_gmail_summary(tmp_path / "missing_mcp.json") == ""
+
+        # 2. Metadata filter keeps real alerts/statements/personal mails and drops promos/digests
+        sample_meta = (
+            "Message ID: aaa111\n"
+            "Subject: New Developer Job Matches\n"
+            "From: JobBoard <noreply@builtin.com>\n"
+            "List-Unsubscribe: <https://example.com/unsub>\n"
+            "---\n"
+            "Message ID: bbb222\n"
+            "Subject: [acme/tracker] Run failed: Nightly CI\n"
+            "From: Dev Bot <notifications@github.com>\n"
+            "---\n"
+            "Message ID: ccc333\n"
+            "Subject: Monthly Holding Statement\n"
+            "From: Broker <noreply@broker.example>\n"
+            "---\n"
+            "Message ID: ddd444\n"
+            "Subject: Get funds instantly in one simple step!\n"
+            "From: Bank Promo <services@custcomm.bank.example>\n"
+            "List-Unsubscribe: <https://bank.example/unsub>\n"
+        )
+        items = _parse_and_filter_important_gmail(sample_meta, max_items=3)
+        assert items == [
+            ("GitHub", "[acme/tracker] Run failed: Nightly CI"),
+            ("Broker", "Monthly Holding Statement"),
+        ]
+
+        # 3. Morning Briefing includes important mail summary when callback returns one
+        sched = ProactiveScheduler(
+            state_path=tmp_path / "mail_briefing_state.json",
+            weather_fetcher=lambda city: (True, f"{city}: 24°C"),
+            calendar_fetcher=lambda hrs, now: (True, [], ""),
+            mcp_mail_summary_fn=lambda: "Important mails: GitHub: Nightly CI failed.",
+        )
+        briefing = sched.build_morning_briefing(
+            now=datetime(2026, 12, 20, 8, 30, tzinfo=timezone.utc)
+        )
+        assert "Good morning!" in briefing
+        assert "Important mails: GitHub: Nightly CI failed." in briefing

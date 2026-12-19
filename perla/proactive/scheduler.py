@@ -32,12 +32,174 @@ from perla.proactive.gates import (
     is_dnd_active,
 )
 from perla.utils.context import get_frontmost_app
-from perla.utils.logging_manager import log_event
+from perla.utils.logging_manager import log_event, redact_secrets
 from perla.utils.notes_timers import NotesAndTimersManager
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_PROACTIVE_STATE_PATH = Path.home() / ".perla" / "proactive_state.json"
+
+_PROMO_SENDER_HINTS: tuple[str, ...] = (
+    "jobalerts-noreply@",
+    "updates-noreply@linkedin.com",
+    "noreply@builtin.com",
+    "custcomm.",
+    "marketing@",
+    "newsletter@",
+    "promo@",
+    "offers@",
+)
+_PROMO_SUBJECT_HINTS: tuple[str, ...] = (
+    "job matches",
+    "is hiring:",
+    "share their thoughts on linkedin",
+    "get funds instantly",
+    "annual reminder about",
+    "privacy policy",
+    "terms of service",
+    "unsubscribe",
+)
+_IMPORTANT_OVERRIDE_HINTS: tuple[str, ...] = (
+    "run failed",
+    "action required",
+    "security alert",
+    "invoice",
+    "statement",
+    "interview",
+    "offer",
+    "urgent",
+    "payment",
+    "otp",
+    "receipt",
+)
+
+
+def _parse_and_filter_important_gmail(
+    raw_metadata: str,
+    *,
+    max_items: int = 3,
+) -> list[tuple[str, str]]:
+    """Extract crisp `(sender_label, subject)` pairs for genuinely important emails."""
+    if not raw_metadata or not raw_metadata.strip():
+        return []
+    blocks = re.split(r"(?m)^---\s*$", raw_metadata)
+    important: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for block in blocks:
+        m_sub = re.search(r"(?m)^Subject:\s*(.+)$", block)
+        m_from = re.search(r"(?m)^From:\s*(.+)$", block)
+        if not m_sub or not m_from:
+            continue
+        subject = re.sub(r"\s+", " ", m_sub.group(1)).strip()
+        sender_raw = re.sub(r"\s+", " ", m_from.group(1)).strip()
+        if not subject:
+            continue
+        sub_low = subject.lower()
+        from_low = sender_raw.lower()
+        has_unsub = bool(re.search(r"(?m)^List-Unsubscribe:\s*\S+", block))
+        is_override = any(h in sub_low for h in _IMPORTANT_OVERRIDE_HINTS)
+
+        if not is_override:
+            if any(h in from_low for h in _PROMO_SENDER_HINTS):
+                continue
+            if any(h in sub_low for h in _PROMO_SUBJECT_HINTS):
+                continue
+            if has_unsub and ("noreply" in from_low or "no-reply" in from_low):
+                continue
+
+        sender_label = re.sub(r"\s*<[^>]+>\s*", "", sender_raw).strip(" \"'") or sender_raw
+        if "github.com" in from_low:
+            sender_label = "GitHub"
+        short_sub = subject if len(subject) <= 64 else subject[:61].rstrip() + "..."
+        key = (sender_label.lower(), short_sub.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        important.append((redact_secrets(sender_label), redact_secrets(short_sub)))
+        if len(important) >= max(1, int(max_items)):
+            break
+    return important
+
+
+def fetch_important_gmail_summary(
+    mcp_config_path: Optional[str | Path] = None,
+    *,
+    timeout: float = 8.0,
+) -> str:
+    """Optionally query a configured Gmail MCP server for today's important emails.
+
+    Returns an empty string immediately if no Gmail-capable MCP server is enabled locally.
+    Never raises or blocks Morning Briefing on missing auth/network errors.
+    """
+    from perla.mcp.client import DEFAULT_MCP_CONFIG_PATH, MCPManager, load_mcp_server_configs
+
+    cfg_path = (
+        Path(mcp_config_path).expanduser()
+        if mcp_config_path is not None
+        else DEFAULT_MCP_CONFIG_PATH
+    )
+    if not cfg_path.is_file():
+        return ""
+    try:
+        configs = load_mcp_server_configs(cfg_path)
+    except Exception:
+        return ""
+
+    email = ""
+    has_gmail_server = False
+    srv_iter = configs.values() if isinstance(configs, dict) else configs
+    for srv in srv_iter:
+        if getattr(srv, "disabled", False):
+            continue
+        name_low = srv.name.lower()
+        args_low = " ".join(srv.args).lower()
+        if "gmail" in name_low or "gmail" in args_low or "google-workspace" in name_low:
+            has_gmail_server = True
+            email = str((srv.env or {}).get("USER_GOOGLE_EMAIL") or "").strip()
+            break
+    if not has_gmail_server:
+        return ""
+
+    mgr = MCPManager(config_path=cfg_path)
+    try:
+        tools = mgr.discover_tools()
+        search_tool = next((t for t in tools if t.name == "search_gmail_messages"), None)
+        batch_tool = next((t for t in tools if t.name == "get_gmail_messages_content_batch"), None)
+        if search_tool is None or batch_tool is None:
+            return ""
+        search_args: dict[str, Any] = {
+            "query": "newer_than:1d in:inbox -category:promotions -category:social",
+            "page_size": 10,
+        }
+        if email:
+            search_args["user_google_email"] = email
+        raw_search = mgr.call_tool(
+            search_tool.server_name, search_tool.name, search_args, timeout=timeout
+        )
+        if not raw_search or "ACTION REQUIRED" in raw_search or raw_search.startswith("MCP tool error"):
+            return ""
+        msg_ids = re.findall(r"Message ID:\s*([0-9a-fA-F]+)", raw_search)
+        if not msg_ids:
+            return "Aaj koi urgent mail nahi aaya."
+
+        batch_args: dict[str, Any] = {"message_ids": msg_ids[:8], "format": "metadata"}
+        if email:
+            batch_args["user_google_email"] = email
+        raw_meta = mgr.call_tool(
+            batch_tool.server_name, batch_tool.name, batch_args, timeout=timeout
+        )
+        if not raw_meta or raw_meta.startswith("MCP tool error"):
+            return ""
+        important = _parse_and_filter_important_gmail(raw_meta, max_items=3)
+        if not important:
+            return "Aaj koi urgent mail nahi aaya."
+        items_txt = ", ".join(f"{sender}: {subj}" for sender, subj in important)
+        return f"Important mails: {items_txt}."
+    except Exception as exc:
+        logger.debug("Morning briefing Gmail check skipped: %s", exc)
+        return ""
+    finally:
+        mgr.close()
 
 _MORNING_BRIEFING_RE = re.compile(
     r"^(?:please\s+|perla\s+)?"
@@ -126,6 +288,7 @@ class ProactiveScheduler:
         weather_fetcher: Optional[Callable[[str], tuple[bool, str]]] = None,
         calendar_fetcher: Optional[Callable[[float, Optional[datetime]], tuple[bool, list[CalendarEvent], str]]] = None,
         mcp_calendar_summary_fn: Optional[Callable[[], str]] = None,
+        mcp_mail_summary_fn: Optional[Callable[[], str]] = None,
         gate_context_fn: Optional[Callable[[], dict[str, Any]]] = None,
         clock_fn: Optional[Callable[[], datetime]] = None,
         on_tick: Optional[Callable[[], None]] = None,
@@ -148,6 +311,7 @@ class ProactiveScheduler:
         self._weather_fetcher = weather_fetcher or fetch_weather
         self._calendar_fetcher = calendar_fetcher
         self._mcp_calendar_summary_fn = mcp_calendar_summary_fn
+        self._mcp_mail_summary_fn = mcp_mail_summary_fn
         self._gate_context_fn = gate_context_fn
         self._clock_fn = clock_fn or (lambda: datetime.now().astimezone())
         self._on_tick = on_tick
@@ -341,6 +505,15 @@ class ProactiveScheduler:
                 mcp_sum = (self._mcp_calendar_summary_fn() or "").strip()
                 if mcp_sum:
                     sections.append(mcp_sum)
+            except Exception:
+                pass
+
+        # Important morning emails (when Gmail MCP is configured)
+        if self._mcp_mail_summary_fn is not None:
+            try:
+                mail_sum = (self._mcp_mail_summary_fn() or "").strip()
+                if mail_sum:
+                    sections.append(mail_sum)
             except Exception:
                 pass
 

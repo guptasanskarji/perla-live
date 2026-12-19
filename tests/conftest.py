@@ -10,6 +10,7 @@ from perla.audio import sherpa_kws
 from perla.brain import session as brain_session
 from perla.bridge import telegram as telegram_mod
 from perla.gateway import session_watcher as session_watcher_mod
+from perla.mcp import client as mcp_client_mod
 from perla.proactive import automations as automations_mod
 from perla.utils import latency as latency_mod
 from perla.utils import logging_manager
@@ -28,6 +29,7 @@ def _isolate_perla_runtime_logs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     iso_sessions = iso_perla / "sessions"
     iso_models = iso_perla / "models"
     iso_pinned_sessions = iso_perla / "pinned_sessions.json"
+    iso_mcp_config = iso_perla / "mcp_servers.json"
 
     monkeypatch.setattr(logging_manager, "_ACTIVE_LOG_DIR", iso_logs)
     monkeypatch.setattr(logging_manager, "DEFAULT_LOG_DIR", iso_logs)
@@ -39,6 +41,7 @@ def _isolate_perla_runtime_logs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     monkeypatch.setattr(brain_session, "DEFAULT_SESSIONS_DIR", iso_sessions)
     monkeypatch.setattr(model_provisioner_mod, "DEFAULT_MODELS_DIR", iso_models)
     monkeypatch.setattr(session_watcher_mod, "DEFAULT_PINNED_SESSIONS_PATH", iso_pinned_sessions)
+    monkeypatch.setattr(mcp_client_mod, "DEFAULT_MCP_CONFIG_PATH", iso_mcp_config)
     yield
     # Drain any async queued events into tmp_path before teardown
     try:

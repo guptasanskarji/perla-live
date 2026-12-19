@@ -76,6 +76,7 @@ from perla.proactive import (
     PersonalAutomationManager,
     ProactiveNotification,
     ProactiveScheduler,
+    fetch_important_gmail_summary,
     is_dnd_active,
 )
 from perla.rag import (
@@ -992,6 +993,7 @@ class PerlaLivePTY:
             default_city=config.weather.default_city,
             notes_timers=self.notes_timers,
             on_notify=self._on_proactive_notification,
+            mcp_mail_summary_fn=fetch_important_gmail_summary,
             gate_context_fn=self._get_proactive_gate_context,
             on_tick=self._check_meeting_suggestion,
             automations=self.automations,

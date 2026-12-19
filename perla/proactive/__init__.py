@@ -20,6 +20,7 @@ from perla.proactive.scheduler import (
     ProactiveNotification,
     ProactiveScheduler,
     ProactiveVoiceResult,
+    fetch_important_gmail_summary,
 )
 
 __all__ = [
@@ -36,6 +37,7 @@ __all__ = [
     "SPEAK",
     "SUPPRESS",
     "evaluate_proactive_gate",
+    "fetch_important_gmail_summary",
     "is_dnd_active",
     "is_in_active_call",
 ]
