@@ -305,6 +305,7 @@ class TestPersonalMemoryLivePTYIntegration:
         assert injected[-1].startswith("[Perla Memory: mera frontend Next.js aur Tailwind mein hai] ")
         assert "Fix the Tailwind navbar layout" in injected[-1]
         assert "\n" not in injected[-1]
+        app._clear_inflight_query()
 
         # 4) Works cleanly alongside Brief voice mode prefix
         app.set_voice_mode("brief", announce=False)
@@ -312,10 +313,12 @@ class TestPersonalMemoryLivePTYIntegration:
         assert "[Brief Mode:" in injected[-1]
         assert "[Perla Memory: mera frontend Next.js aur Tailwind mein hai]" in injected[-1]
         app.set_voice_mode("normal", announce=False)
+        app._clear_inflight_query()
 
         # 5) Unrelated query stays 100% clean (no memory injected)
         app._dispatch_user_query("What is the capital of Japan?")
         assert injected[-1] == "What is the capital of Japan?"
+        app._clear_inflight_query()
 
         # 6) auto_inject: false suppresses prompt injection while keeping explicit voice commands active
         app.config.memory.auto_inject = False

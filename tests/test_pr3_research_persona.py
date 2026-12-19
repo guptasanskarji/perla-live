@@ -453,6 +453,7 @@ class TestAutoAppAwarePersona:
         assert frontmost_calls == 1
         assert injected[-1].startswith("[App Context: Coding")
         assert "How do decorators work?" in injected[-1]
+        app._clear_inflight_query()
 
         # Manual Brief mode -> does NOT call get_frontmost_app() and Brief mode wins
         app.set_voice_mode("brief", announce=False)
@@ -460,6 +461,7 @@ class TestAutoAppAwarePersona:
         assert frontmost_calls == 1
         assert injected[-1].startswith("[Brief Mode:")
         assert "[App Context:" not in injected[-1]
+        app._clear_inflight_query()
 
         # Normal mode + auto_persona=False -> does NOT call get_frontmost_app() and clean prompt
         app.set_voice_mode("normal", announce=False)

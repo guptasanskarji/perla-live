@@ -281,6 +281,41 @@ def _sanitize_pty_prompt(text: str) -> str:
 
 
 _MAX_TURN_SENT_AGE_SECONDS: float = 180.0
+_SUPERSEDE_WINDOW_SECONDS: float = 20.0
+
+
+def merge_superseding_query(
+    previous_query: str,
+    new_query: str,
+    max_chars: int = 1500,
+) -> str:
+    """Merge a superseding continuation utterance with an in-flight unanswered query.
+
+    Trims and normalizes whitespace in both strings. If ``new_query`` already starts with
+    or contains ``previous_query`` (case-insensitive), returns ``new_query`` without
+    duplication; otherwise returns ``f"{previous_query} {new_query}"`` capped at ``max_chars``.
+    """
+    prev = " ".join((previous_query or "").strip().split())
+    curr = " ".join((new_query or "").strip().split())
+    limit = max(1, int(max_chars))
+    if not prev:
+        return curr[:limit].rstrip()
+    if not curr:
+        return prev[:limit].rstrip()
+    prev_l = prev.lower()
+    curr_l = curr.lower()
+    prev_stripped = prev_l.rstrip(" .,!?")
+    if (
+        curr_l.startswith(prev_l)
+        or prev_l in curr_l
+        or (len(prev_stripped) >= 4 and curr_l.startswith(prev_stripped))
+    ):
+        merged = curr
+    else:
+        merged = f"{prev} {curr}"
+    if len(merged) > limit:
+        merged = merged[:limit].rstrip()
+    return merged
 
 _FOLLOW_UP_QUESTION_RE = re.compile(
     r"\b(?:should i|would you like|want me to|do you want|shall i|kya karun|karun|batao|confirm|haan ya)\b[^.!?]*$",
@@ -706,6 +741,13 @@ class PerlaLivePTY:
         self._consecutive_empty_follow_ups: int = 0
         self._turn_stt_ms: Optional[float] = None
         self._turn_sent_ts: float = 0.0
+        self._inflight_lock = threading.Lock()
+        self._inflight_query: str = ""
+        self._inflight_ts: float = 0.0
+        self._inflight_gen: int = 0
+        self._inflight_answered: bool = True
+        self._pty_cancel_grace_until: float = 0.0
+        self._supersede_window_seconds: float = _SUPERSEDE_WINDOW_SECONDS
         self._last_stream_final: Optional[str] = None
         self._last_stream_confidence: Optional[float] = None
         self._last_stream_volatile_churn: Optional[float] = None
@@ -1220,6 +1262,71 @@ class PerlaLivePTY:
         self._turn_sent_ts = 0.0
         self._turn_stt_ms = None
 
+    def _clear_inflight_query(self, gen: Optional[int] = None) -> None:
+        """Mark the current (or specific-generation) in-flight query as answered/cleared."""
+        with self._inflight_lock:
+            if gen is None or gen == self._inflight_gen:
+                self._inflight_answered = True
+                self._inflight_query = ""
+                self._inflight_ts = 0.0
+                if gen is None:
+                    self._pty_cancel_grace_until = 0.0
+
+    def _has_inflight_query(self) -> bool:
+        """Return True when a prior LLM query is still in-flight & unanswered within the supersede window."""
+        supersede_window = float(
+            getattr(self, "_supersede_window_seconds", _SUPERSEDE_WINDOW_SECONDS)
+        )
+        with self._inflight_lock:
+            return bool(
+                not self._inflight_answered
+                and self._inflight_query
+                and (time.monotonic() - self._inflight_ts) <= supersede_window
+            )
+
+    def _has_active_pty(self) -> bool:
+        """Return True when a live interactive PTY (agy/claude) is attached and running."""
+        if self.is_standalone or self._stop_event.is_set():
+            return False
+        if self._master_fd is None and self._win_pty is None:
+            return False
+        if self._win_pty is not None and hasattr(self._win_pty, "isalive"):
+            try:
+                if not self._win_pty.isalive():
+                    return False
+            except Exception:
+                return False
+        if self._child_pid is not None and sys.platform != "win32":
+            try:
+                os.kill(self._child_pid, 0)
+            except OSError:
+                return False
+        return True
+
+    def _cancel_inflight_pty_generation(self) -> None:
+        """Send Escape (0x1b) to cancel active generation in `agy`/`claude` TUI without exiting."""
+        if not self._has_active_pty():
+            return
+        sent = False
+        if self._win_pty is not None:
+            with self._write_lock:
+                try:
+                    self._win_pty.write("\x1b")
+                    sent = True
+                except Exception as exc:
+                    logger.debug("Windows ConPTY Escape cancel failed: %s", exc)
+        else:
+            fd = self._master_fd
+            if fd is not None:
+                with self._write_lock:
+                    try:
+                        os.write(fd, b"\x1b")
+                        sent = True
+                    except OSError as exc:
+                        logger.debug("PTY Escape cancel failed: %s", exc)
+        if sent:
+            time.sleep(0.12)
+
     def _record_turn_latency(self, tts_t0: float) -> None:
         """Record STT/LLM/TTS latency once per turn, ignoring stale _turn_sent_ts (>180s)."""
         sent_ts = self._turn_sent_ts
@@ -1321,6 +1428,7 @@ class PerlaLivePTY:
             self._capture_needs_restart.clear()
             self._disarm_barge_in()
             self._reset_turn_timing()
+            self._clear_inflight_query()
             self._consecutive_empty_follow_ups = 0
             self._follow_up_event.clear()
             self._barge_in_audio = None
@@ -1382,6 +1490,7 @@ class PerlaLivePTY:
         """Emergency stop (⌥⇧S): stop TTS immediately, drain queue, cancel pending action."""
         self._disarm_barge_in()
         self._reset_turn_timing()
+        self._clear_inflight_query()
         self._consecutive_empty_follow_ups = 0
         self._barge_in_event.set()
         self._brain_cancel_event.set()
@@ -1661,13 +1770,14 @@ class PerlaLivePTY:
                 logger.exception("Standalone vision turn crashed: %s", exc)
                 log_event("vision_turn_crash", level="ERROR", error=str(exc))
             finally:
-                self._stream_turn_active.clear()
-                if first_clause_seen and not cancel_event.is_set() and not self._stop_event.is_set():
-                    self._speak_queue.put(("__turn_end__", ""))
-                else:
-                    self._reset_turn_timing()
-                    if not first_clause_seen and not self._muted_event.is_set() and not self._stop_event.is_set():
-                        self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}"')
+                if self._brain_cancel_event is cancel_event:
+                    self._stream_turn_active.clear()
+                    if first_clause_seen and not cancel_event.is_set() and not self._stop_event.is_set():
+                        self._speak_queue.put(("__turn_end__", ""))
+                    else:
+                        self._reset_turn_timing()
+                        if not first_clause_seen and not self._muted_event.is_set() and not self._stop_event.is_set():
+                            self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}"')
 
         if self._stop_event.is_set():
             self._stream_turn_active.clear()
@@ -1771,9 +1881,55 @@ class PerlaLivePTY:
                 self._handle_context_request(text, ctx_kind)
                 return
 
-            self._turn_stt_ms = stt_ms
-            self._turn_sent_ts = time.monotonic()
-            self._hud("processing", "Perla · Thinking...", text)
+            clean_query = (text or "").strip()
+            if not clean_query:
+                return
+            text = clean_query
+
+            now = time.monotonic()
+            supersede_window = float(
+                getattr(self, "_supersede_window_seconds", _SUPERSEDE_WINDOW_SECONDS)
+            )
+            superseded = False
+            with self._inflight_lock:
+                if (
+                    not self._inflight_answered
+                    and self._inflight_query
+                    and (now - self._inflight_ts) <= supersede_window
+                ):
+                    text = merge_superseding_query(self._inflight_query, text)
+                    superseded = True
+                self._inflight_gen += 1
+                turn_gen = self._inflight_gen
+                self._inflight_query = text
+                self._inflight_ts = now
+                self._inflight_answered = False
+
+            if superseded:
+                self._brain_cancel_event.set()
+                self._cancel_backchannel()
+                self._drain_speak_queue()
+                self.playback.stop()
+                MacOSFallbackTTS.stop()
+                if not self.is_standalone and self._has_active_pty():
+                    self._cancel_inflight_pty_generation()
+                    with self._inflight_lock:
+                        if turn_gen == self._inflight_gen:
+                            self._pty_cancel_grace_until = time.monotonic() + 0.6
+                log_event(
+                    "query_superseded",
+                    backend=self.backend,
+                    gen=turn_gen,
+                    merged_chars=len(text),
+                )
+                self._turn_stt_ms = stt_ms
+                self._turn_sent_ts = time.monotonic()
+                self._hud("processing", "Perla · Updated query...", text)
+            else:
+                self._turn_stt_ms = stt_ms
+                self._turn_sent_ts = time.monotonic()
+                self._hud("processing", "Perla · Thinking...", text)
+
             self.cues.play_send()
             app_name = ""
             if self.modes.name == "normal" and self.config.conversation.auto_persona:
@@ -1783,6 +1939,7 @@ class PerlaLivePTY:
                     text,
                     mode_prefix=self.modes.current.prompt_prefix,
                     app_name=app_name,
+                    turn_gen=turn_gen,
                 )
                 return
             outgoing = text
@@ -1810,6 +1967,7 @@ class PerlaLivePTY:
         *,
         mode_prefix: str = "",
         app_name: str = "",
+        turn_gen: Optional[int] = None,
     ) -> None:
         """Launch a streaming StandaloneBrain turn in background so barge-in stays responsive."""
         if self.brain is None:
@@ -1817,6 +1975,13 @@ class PerlaLivePTY:
         clean = (user_text or "").strip()
         if not clean:
             return
+
+        with self._inflight_lock:
+            if turn_gen is None:
+                self._inflight_gen += 1
+                my_gen = self._inflight_gen
+            else:
+                my_gen = turn_gen
 
         # Cancel any previous in-flight standalone stream cleanly
         self._brain_cancel_event.set()
@@ -1878,6 +2043,9 @@ class PerlaLivePTY:
 
             def _on_token(tok: str) -> None:
                 nonlocal printed_header
+                with self._inflight_lock:
+                    if my_gen != self._inflight_gen:
+                        return
                 if cancel_event.is_set() or self._stop_event.is_set():
                     return
                 with self._stdout_lock:
@@ -1892,15 +2060,26 @@ class PerlaLivePTY:
 
             def _on_clause(clause: str) -> None:
                 nonlocal first_clause_seen
+                with self._inflight_lock:
+                    is_current = my_gen == self._inflight_gen
+                enqueued_first = False
                 with self._backchannel_lock:
                     bc_cancel_event.set()
                     if bc_timer is not None:
                         bc_timer.mark_first_clause()
-                    if cancel_event.is_set() or self._stop_event.is_set() or self._muted_event.is_set():
+                    if (
+                        not is_current
+                        or cancel_event.is_set()
+                        or self._stop_event.is_set()
+                        or self._muted_event.is_set()
+                    ):
                         return
                     if not first_clause_seen:
                         first_clause_seen = True
+                        enqueued_first = True
                     self._speak_queue.put(("__clause__", clause))
+                if enqueued_first:
+                    self._clear_inflight_query(gen=my_gen)
 
             try:
                 assert self.brain is not None
@@ -1930,19 +2109,33 @@ class PerlaLivePTY:
                 bc_cancel_event.set()
                 if bc_timer is not None:
                     bc_timer.cancel()
-                self._stream_turn_active.clear()
-                if first_clause_seen and not cancel_event.is_set() and not self._stop_event.is_set():
-                    self._speak_queue.put(("__turn_end__", ""))
-                else:
-                    self._reset_turn_timing()
-                    if not first_clause_seen and not self._muted_event.is_set() and not self._stop_event.is_set():
-                        self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}"')
+                with self._inflight_lock:
+                    is_current = my_gen == self._inflight_gen
+                if is_current:
+                    self._stream_turn_active.clear()
+                    if first_clause_seen and not cancel_event.is_set() and not self._stop_event.is_set():
+                        self._speak_queue.put(("__turn_end__", ""))
+                    else:
+                        if not cancel_event.is_set():
+                            self._clear_inflight_query(gen=my_gen)
+                        self._reset_turn_timing()
+                        if (
+                            not first_clause_seen
+                            and not self._muted_event.is_set()
+                            and not self._stop_event.is_set()
+                            and not self._ptt_event.is_set()
+                        ):
+                            self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}"')
 
         if self._stop_event.is_set():
             bc_cancel_event.set()
             if bc_timer is not None:
                 bc_timer.cancel()
-            self._stream_turn_active.clear()
+            with self._inflight_lock:
+                is_current = my_gen == self._inflight_gen
+            if is_current:
+                self._stream_turn_active.clear()
+                self._clear_inflight_query(gen=my_gen)
             return
         self._register_worker_thread(
             threading.Thread(target=_worker, name="perla-brain-turn", daemon=True)
@@ -2402,7 +2595,14 @@ class PerlaLivePTY:
             watcher = ClaudeTranscriptWatcher()
             while not self._stop_event.is_set():
                 for content in watcher.poll():
-                    if content and not self._muted_event.is_set():
+                    if not content:
+                        continue
+                    with self._inflight_lock:
+                        in_cancel_grace = time.monotonic() < self._pty_cancel_grace_until
+                    if in_cancel_grace:
+                        continue
+                    self._clear_inflight_query()
+                    if not self._muted_event.is_set():
                         self._enqueue_speech(content, record_latency=True)
                 time.sleep(0.25)
             return
@@ -2450,6 +2650,9 @@ class PerlaLivePTY:
                                 if entry_type == "USER_INPUT":
                                     u_content = str(entry.get("content") or "")
                                     current_turn_is_remote = "[Telegram]" in u_content
+                                    if not current_turn_is_remote:
+                                        with self._inflight_lock:
+                                            self._pty_cancel_grace_until = 0.0
                                     continue
                                 if entry_type == "PLANNER_RESPONSE":
                                     content = (entry.get("content") or "").strip()
@@ -2468,6 +2671,14 @@ class PerlaLivePTY:
                                     if current_turn_is_remote is True:
                                         # Never leak late/multi-step remote Telegram replies to laptop speakers
                                         continue
+                                    with self._inflight_lock:
+                                        in_cancel_grace = time.monotonic() < self._pty_cancel_grace_until
+                                    if in_cancel_grace:
+                                        logger.debug(
+                                            "Ignoring stale aborted PTY response during supersede grace"
+                                        )
+                                        continue
+                                    self._clear_inflight_query()
                                     if not self._muted_event.is_set():
                                         self._enqueue_speech(content, record_latency=True)
                 except OSError:
@@ -2712,6 +2923,7 @@ class PerlaLivePTY:
         if match_sleep_command(text):
             self._consecutive_empty_follow_ups = 0
             self._reset_turn_timing()
+            self._clear_inflight_query()
             self._follow_up_event.clear()
             self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}"')
             return True
@@ -3463,6 +3675,7 @@ class PerlaLivePTY:
                     if match_sleep_command(text, in_follow_up=True):
                         self._consecutive_empty_follow_ups = 0
                         self._reset_turn_timing()
+                        self._clear_inflight_query()
                         self._follow_up_event.clear()
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}"')
                         continue
@@ -3513,6 +3726,74 @@ class PerlaLivePTY:
                 if self.kws.is_ready:
                     kws_res = self.kws.process_frame_detailed(chunk)
                     if not kws_res.triggered:
+                        if (
+                            self._has_inflight_query()
+                            and conv_cfg.continuous_mode
+                            and self.modes.allow_follow_up
+                            and not bool(getattr(self.playback, "is_playing", False))
+                            and self._is_speech_chunk(
+                                chunk,
+                                rms_threshold=wake_cfg.speech_threshold,
+                                vad_threshold=conv_cfg.vad_threshold,
+                                use_vad=True,
+                            )
+                        ):
+                            idle_silence_chunks = 0
+                            handoff_pre_roll = list(wake_pre_roll)
+                            wake_pre_roll.clear()
+                            audio = self._record_utterance(
+                                wait_timeout=conv_cfg.silence_duration,
+                                silence_duration=conv_cfg.silence_duration,
+                                initial_chunks=handoff_pre_roll,
+                            )
+                            if audio is None:
+                                continue
+                            if not self._check_owner_voiceprint(
+                                audio, sr, context="inflight_continuation"
+                            ):
+                                continue
+                            preview = self._last_stream_final
+                            fin_ms = self._last_stream_finalize_ms or 0.0
+                            self._hud(
+                                "processing",
+                                "Perla · Transcribing...",
+                                preview or "Typing your prompt...",
+                            )
+                            stt_t0 = time.monotonic()
+                            query = self._transcribe_utterance(
+                                audio, sample_rate=sr, stream_final=preview
+                            )
+                            query_stt_ms = fin_ms + (time.monotonic() - stt_t0) * 1000.0
+                            if not query:
+                                continue
+                            if match_sleep_command(query, in_follow_up=True):
+                                self._consecutive_empty_follow_ups = 0
+                                self._reset_turn_timing()
+                                self._clear_inflight_query()
+                                self._follow_up_event.clear()
+                                self._hud(
+                                    "idle",
+                                    "Perla · Ready",
+                                    f'Say "{wake_cfg.phrase.title()}"',
+                                )
+                                continue
+                            if is_self_echo(
+                                query,
+                                self._last_spoken_text,
+                                time.monotonic() - self._last_spoken_at,
+                            ):
+                                continue
+                            w_matched, w_rem = match_wake_phrase(
+                                query, phrase=wake_cfg.phrase, aliases=wake_cfg.aliases
+                            )
+                            if w_matched:
+                                query = w_rem
+                            if not query:
+                                continue
+                            if self._handle_quick_command(query):
+                                continue
+                            self._dispatch_user_query(query, stt_ms=query_stt_ms)
+                            continue
                         idle_silence_chunks += 1
                         if idle_silence_chunks >= vad_reset_chunks:
                             idle_silence_chunks = 0
@@ -3548,6 +3829,7 @@ class PerlaLivePTY:
                             ):
                                 continue
                         if kws_res.action == "sleep":
+                            self._clear_inflight_query()
                             self._follow_up_event.clear()
                         else:
                             self.trigger_stop_now()
@@ -3702,6 +3984,33 @@ class PerlaLivePTY:
                     text, phrase=wake_cfg.phrase, aliases=wake_cfg.aliases
                 )
                 if not matched:
+                    if (
+                        self._has_inflight_query()
+                        and conv_cfg.continuous_mode
+                        and self.modes.allow_follow_up
+                        and not bool(getattr(self.playback, "is_playing", False))
+                    ):
+                        if match_sleep_command(text, in_follow_up=True):
+                            self._consecutive_empty_follow_ups = 0
+                            self._reset_turn_timing()
+                            self._clear_inflight_query()
+                            self._follow_up_event.clear()
+                            self._hud(
+                                "idle",
+                                "Perla · Ready",
+                                f'Say "{wake_cfg.phrase.title()}"',
+                            )
+                            continue
+                        if is_self_echo(
+                            text,
+                            self._last_spoken_text,
+                            time.monotonic() - self._last_spoken_at,
+                        ):
+                            continue
+                        if self._handle_quick_command(text):
+                            continue
+                        self._dispatch_user_query(text, stt_ms=wake_stt_ms)
+                        continue
                     logger.warning(
                         "Dropped utterance (%s)",
                         f"wake_unmatched stt_ms={int(wake_stt_ms)} text={text!r}",
