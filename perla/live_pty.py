@@ -1016,7 +1016,8 @@ class PerlaLivePTY:
         self._write_lock = threading.Lock()
         self._config_lock = threading.Lock()
         self._tts_lock = threading.Lock()
-        self._speak_queue: queue.Queue[Any] = queue.Queue()
+        self._speak_queue: queue.Queue[Any] = queue.Queue(maxsize=256)
+        self._speak_queue_lock = threading.Lock()
         self._config_mtime_ns: int = self._stat_config_mtime()
 
         # Audio, Silero VAD & UI
@@ -1091,6 +1092,7 @@ class PerlaLivePTY:
                 initial_prompt=config.stt.initial_prompt,
                 wake_prompt=wake_short,
                 idle_unload_seconds=config.stt.idle_unload_seconds,
+                mlx_cache_limit_mb=config.stt.mlx_cache_limit_mb,
             )
             self.stt = AppleSpeechSTTEngine(
                 binary_path=base_dir / "ui" / "perla-stt",
@@ -1188,6 +1190,8 @@ class PerlaLivePTY:
         self.stt.initial_prompt = new_cfg.stt.initial_prompt
         if hasattr(self.stt, "idle_unload_seconds"):
             self.stt.idle_unload_seconds = max(0.0, float(new_cfg.stt.idle_unload_seconds))
+        if hasattr(self.stt, "mlx_cache_limit_mb"):
+            self.stt.mlx_cache_limit_mb = max(0, int(new_cfg.stt.mlx_cache_limit_mb))
         old_kws_sig = (
             self.config.wake.kws_engine,
             self.config.wake.kws_model_path,
@@ -1336,11 +1340,40 @@ class PerlaLivePTY:
             except queue.Empty:
                 break
 
+    def _put_speak_queue(self, item: Any) -> None:
+        """Enqueue a speech item without blocking; drop oldest item if the bounded queue is full."""
+        lock = getattr(self, "_speak_queue_lock", None)
+        if lock is None:
+            try:
+                self._speak_queue.put_nowait(item)
+            except queue.Full:
+                try:
+                    self._speak_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self._speak_queue.put_nowait(item)
+                except queue.Full:
+                    pass
+            return
+        with lock:
+            try:
+                self._speak_queue.put_nowait(item)
+            except queue.Full:
+                try:
+                    self._speak_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self._speak_queue.put_nowait(item)
+                except queue.Full:
+                    pass
+
     def _enqueue_speech(self, text: str, *, record_latency: bool = False) -> None:
         """Queue a spoken message tagged with whether it corresponds to a user-turn LLM reply."""
         if not text:
             return
-        self._speak_queue.put(_QueuedSpeech(str(text), record_latency=record_latency))
+        self._put_speak_queue(_QueuedSpeech(str(text), record_latency=record_latency))
 
     def _write_chat_output(self, text: str) -> None:
         """Display full clean structured text in terminal chat (skipped in headless or active raw TUI PTY)."""
@@ -1907,13 +1940,13 @@ class PerlaLivePTY:
                 if not spoken_clause:
                     if speech_cap.capped and first_clause_seen and not turn_end_emitted:
                         turn_end_emitted = True
-                        self._speak_queue.put(("__turn_end__", ""))
+                        self._put_speak_queue(("__turn_end__", ""))
                     return
                 first_clause_seen = True
-                self._speak_queue.put(("__clause__", spoken_clause))
+                self._put_speak_queue(("__clause__", spoken_clause))
                 if speech_cap.capped and not turn_end_emitted:
                     turn_end_emitted = True
-                    self._speak_queue.put(("__turn_end__", ""))
+                    self._put_speak_queue(("__turn_end__", ""))
 
             try:
                 res = self.vision.analyze_image(
@@ -1940,7 +1973,7 @@ class PerlaLivePTY:
                         and not cancel_event.is_set()
                         and not self._stop_event.is_set()
                     ):
-                        self._speak_queue.put(("__turn_end__", ""))
+                        self._put_speak_queue(("__turn_end__", ""))
                     elif not first_clause_seen:
                         self._reset_turn_timing()
                         if not self._muted_event.is_set() and not self._stop_event.is_set():
@@ -2250,15 +2283,15 @@ class PerlaLivePTY:
                     if not spoken_clause:
                         if speech_cap.capped and first_clause_seen and not turn_end_emitted:
                             turn_end_emitted = True
-                            self._speak_queue.put(("__turn_end__", ""))
+                            self._put_speak_queue(("__turn_end__", ""))
                         return
                     if not first_clause_seen:
                         first_clause_seen = True
                         enqueued_first = True
-                    self._speak_queue.put(("__clause__", spoken_clause))
+                    self._put_speak_queue(("__clause__", spoken_clause))
                     if speech_cap.capped and not turn_end_emitted:
                         turn_end_emitted = True
-                        self._speak_queue.put(("__turn_end__", ""))
+                        self._put_speak_queue(("__turn_end__", ""))
                 if enqueued_first:
                     self._clear_inflight_query(gen=my_gen)
 
@@ -2302,7 +2335,7 @@ class PerlaLivePTY:
                         and not cancel_event.is_set()
                         and not self._stop_event.is_set()
                     ):
-                        self._speak_queue.put(("__turn_end__", ""))
+                        self._put_speak_queue(("__turn_end__", ""))
                     elif not first_clause_seen:
                         if not cancel_event.is_set():
                             self._clear_inflight_query(gen=my_gen)
@@ -3717,6 +3750,29 @@ class PerlaLivePTY:
                     time.sleep(0.01)
                 return
 
+    def _maybe_unload_idle_stt(
+        self,
+        *,
+        now: Optional[float] = None,
+        force_primary: bool = False,
+    ) -> bool:
+        """Non-blocking STT memory hygiene check for standby, active wait, and mute states."""
+        stt = getattr(self, "stt", None)
+        if stt is None:
+            return False
+        unloaded = False
+        if force_primary and hasattr(stt, "unload_primary_model"):
+            try:
+                unloaded = bool(stt.unload_primary_model()) or unloaded
+            except Exception as exc:
+                logger.debug("STT primary model unload skipped: %s", exc)
+        if hasattr(stt, "maybe_unload_if_idle"):
+            try:
+                unloaded = bool(stt.maybe_unload_if_idle(now=now)) or unloaded
+            except Exception as exc:
+                logger.debug("STT idle unload check skipped: %s", exc)
+        return unloaded
+
     def _voice_worker(self) -> None:
         """Background voice loop: standby (~1% CPU) -> Hey Perla -> inject into live PTY."""
         self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}" · ⌥⇧M mute')
@@ -3725,6 +3781,8 @@ class PerlaLivePTY:
         was_muted = False
         last_capture_restart_ts = -1e9
         next_restart_retry_ts = 0.0
+        last_idle_check_ts = time.monotonic()
+        idle_check_interval = max(0.05, float(getattr(self, "_stt_idle_check_interval", 2.0)))
 
         while not self._stop_event.is_set():
             try:
@@ -3739,6 +3797,14 @@ class PerlaLivePTY:
                             self.capture.stop()
                         except Exception as exc:
                             logger.debug("AudioCapture stop on mute ignored error: %s", exc)
+                        # Immediately release heavy primary STT weights on mute without hurting wake latency
+                        self._maybe_unload_idle_stt(force_primary=True)
+                        last_idle_check_ts = time.monotonic()
+                    else:
+                        now_m = time.monotonic()
+                        if (now_m - last_idle_check_ts) >= idle_check_interval:
+                            last_idle_check_ts = now_m
+                            self._maybe_unload_idle_stt()
                     time.sleep(0.08)
                     continue
 
@@ -3907,13 +3973,17 @@ class PerlaLivePTY:
                 #    Mode B: Automatic fallback -> 320ms pre-roll + auto-resetting Silero VAD + Whisper wake
                 chunk = self.capture.read_chunk()
                 if chunk is None:
+                    now_idle = time.monotonic()
+                    if (now_idle - last_idle_check_ts) >= idle_check_interval:
+                        last_idle_check_ts = now_idle
+                        self._maybe_unload_idle_stt()
                     if (
                         hasattr(self.capture, "is_stalled")
                         and self.capture.is_stalled(max_silence_seconds=5.0)
-                        and (time.monotonic() - last_capture_restart_ts) >= 8.0
+                        and (now_idle - last_capture_restart_ts) >= 8.0
                     ):
                         logger.warning("AudioCapture stalled in standby; restarting capture")
-                        last_capture_restart_ts = time.monotonic()
+                        last_capture_restart_ts = now_idle
                         wake_pre_roll.clear()
                         idle_silence_chunks = 0
                         if not self._restart_capture_safely(reason="stalled"):
@@ -4001,8 +4071,8 @@ class PerlaLivePTY:
                         idle_silence_chunks += 1
                         if idle_silence_chunks >= vad_reset_chunks:
                             idle_silence_chunks = 0
-                            if hasattr(self.stt, "maybe_unload_if_idle"):
-                                self.stt.maybe_unload_if_idle()
+                            last_idle_check_ts = time.monotonic()
+                            self._maybe_unload_idle_stt()
                         continue
 
                     idle_silence_chunks = 0
@@ -4089,8 +4159,8 @@ class PerlaLivePTY:
                     if idle_silence_chunks >= vad_reset_chunks:
                         self.vad.reset()
                         idle_silence_chunks = 0
-                        if hasattr(self.stt, "maybe_unload_if_idle"):
-                            self.stt.maybe_unload_if_idle()
+                        last_idle_check_ts = time.monotonic()
+                        self._maybe_unload_idle_stt()
                     continue
 
                 idle_silence_chunks = 0
@@ -4447,6 +4517,12 @@ class PerlaLivePTY:
         except Exception:
             pass
         MacOSFallbackTTS.stop()
+        stt = getattr(self, "stt", None)
+        if stt is not None and hasattr(stt, "unload_models"):
+            try:
+                stt.unload_models()
+            except Exception:
+                pass
 
         if self.log_maintainer is not None:
             self.log_maintainer.stop()

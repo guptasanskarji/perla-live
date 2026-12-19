@@ -199,9 +199,16 @@ def _try_local_mlx_vlm(
     except ImportError:
         return None
 
+    import gc
+
+    from perla.stt.whisper_mlx import clear_mlx_cache, configure_mlx_cache_limit
+
+    configure_mlx_cache_limit()
     with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
         tf.write(image_bytes)
         tmp_path = Path(tf.name)
+    model = None
+    processor = None
     try:
         model, processor = mlx_vlm.load(model_id)
         out = mlx_vlm.generate(model, processor, prompt, image=[str(tmp_path)], max_tokens=256)
@@ -211,6 +218,10 @@ def _try_local_mlx_vlm(
         logger.debug("Optional local mlx-vlm inference failed: %s", exc)
         return None
     finally:
+        model = None
+        processor = None
+        gc.collect()
+        clear_mlx_cache()
         try:
             tmp_path.unlink()
         except OSError:

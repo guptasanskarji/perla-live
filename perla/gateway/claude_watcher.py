@@ -140,8 +140,13 @@ class ClaudeTranscriptWatcher:
         except OSError:
             return []
 
+        candidates_set = {fp for fp in candidates if fp.is_file()}
+        # Prune deleted session files so _offsets never grows unboundedly over long uptime
+        for stale in [p for p in self._offsets if p not in candidates_set]:
+            self._offsets.pop(stale, None)
+
         for fp in candidates:
-            if not fp.is_file():
+            if fp not in candidates_set:
                 continue
             try:
                 size = fp.stat().st_size

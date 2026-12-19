@@ -57,7 +57,8 @@ class STTConfig:
     apple_locale: str = "en_IN"
     model: str = "mlx-community/whisper-large-v3-turbo"
     wake_model: Optional[str] = "mlx-community/whisper-small-mlx"
-    idle_unload_seconds: float = 0.0
+    idle_unload_seconds: float = 300.0
+    mlx_cache_limit_mb: int = 64
     batch_size: int = 12
     language: Optional[str] = None
     task: str = "transcribe"

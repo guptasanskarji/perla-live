@@ -1032,10 +1032,26 @@ class AppleSpeechSTTEngine:
         if self.fallback is not None:
             self.fallback.idle_unload_seconds = max(0.0, float(value))
 
+    @property
+    def mlx_cache_limit_mb(self) -> Optional[int]:
+        return self.fallback.mlx_cache_limit_mb if self.fallback is not None else None
+
+    @mlx_cache_limit_mb.setter
+    def mlx_cache_limit_mb(self, value: Optional[int]) -> None:
+        if self.fallback is not None and hasattr(self.fallback, "mlx_cache_limit_mb"):
+            self.fallback.mlx_cache_limit_mb = max(0, int(value)) if value is not None else None
+
+    def unload_primary_model(self) -> bool:
+        if self.fallback is not None and hasattr(self.fallback, "unload_primary_model"):
+            return bool(self.fallback.unload_primary_model())
+        return False
+
     def unload_models(self) -> bool:
         if self.fallback is not None and hasattr(self.fallback, "unload_models"):
             return bool(self.fallback.unload_models())
         return False
+
+    unload = unload_models
 
     def maybe_unload_if_idle(self, now: Optional[float] = None) -> bool:
         if self.fallback is not None and hasattr(self.fallback, "maybe_unload_if_idle"):
@@ -1152,14 +1168,25 @@ class AppleSpeechSTTEngine:
             return False, self._availability_detail, []
 
     def load(self) -> None:
-        """Check native macOS 26 SpeechAnalyzer availability and warm up Whisper fallback."""
+        """Check native macOS 26 SpeechAnalyzer availability and warm up Whisper fallback.
+
+        When Apple SpeechAnalyzer is ready in ``apple`` or ``smart_hybrid`` mode, defer
+        loading the ~1.54 GB primary Whisper model until first Hinglish/fallback escalation
+        so startup RAM stays lean while keeping lightweight ``wake_model`` warm.
+        """
+        apple_ready = False
         if self.engine_mode in ("apple", "hybrid"):
             avail, detail, _ = self.check_available()
+            apple_ready = avail
             if avail:
                 logger.info("Apple SpeechAnalyzer ready: %s", detail)
             else:
                 logger.warning("Apple SpeechAnalyzer unavailable (%s); using Whisper MLX fallback", detail)
         if self.fallback is not None:
+            if hasattr(self.fallback, "lazy_primary"):
+                self.fallback.lazy_primary = bool(
+                    apple_ready and (self.engine_mode == "apple" or self.smart_hybrid)
+                )
             self.fallback.load()
 
     def start_stream(

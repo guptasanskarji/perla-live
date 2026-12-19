@@ -219,6 +219,8 @@ class FasterWhisperEngine:
             logger.info("Unloaded idle FasterWhisperEngine models to reclaim RAM")
             return True
 
+    unload = unload_models
+
     def maybe_unload_if_idle(self, now: Optional[float] = None) -> bool:
         """Unload cached models when idle longer than ``idle_unload_seconds`` (0 disables)."""
         with self._stt_lock:

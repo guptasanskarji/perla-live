@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import threading
 from typing import Optional
 
 import numpy as np
+
+from perla.stt.whisper_mlx import (
+    DEFAULT_MLX_CACHE_LIMIT_MB,
+    clear_mlx_cache,
+    configure_mlx_cache_limit,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,9 +56,27 @@ class Qwen3TTSEngine:
         """Load the MLX Qwen3-TTS model into unified memory (downloads once if missing)."""
         from mlx_audio.tts.utils import load_model
 
+        configure_mlx_cache_limit(DEFAULT_MLX_CACHE_LIMIT_MB * 1024 * 1024)
         logger.info("Loading Qwen3-TTS MLX model: %s", self.model_name)
-        self._model = load_model(self.model_name)
+        with self._lock:
+            self._model = load_model(self.model_name)
+            clear_mlx_cache()
         logger.info("Qwen3-TTS MLX model ready (sr=%s)", getattr(self._model, "sample_rate", 24000))
+
+    def unload(self) -> bool:
+        """Release Qwen3-TTS MLX weights and Metal cache buffers."""
+        with self._lock:
+            if self._model is None:
+                return False
+            self._model = None
+            gc.collect()
+            clear_mlx_cache()
+        logger.info("Unloaded Qwen3-TTS MLX model to reclaim RAM")
+        return True
+
+    def close(self) -> None:
+        """Close Qwen3-TTS engine cleanly (idempotent)."""
+        self.unload()
 
     def synthesize(self, text: str) -> tuple[np.ndarray, int]:
         """
@@ -85,12 +110,17 @@ class Qwen3TTSEngine:
         sr = int(getattr(self._model, "sample_rate", 24000))
 
         with self._lock:
-            for result in self._model.generate(**kwargs):
-                if getattr(result, "sample_rate", None):
-                    sr = int(result.sample_rate)
-                audio = np.asarray(result.audio, dtype=np.float32).reshape(-1)
-                if audio.size > 0:
-                    chunks.append(audio)
+            if self._model is None:
+                raise RuntimeError("Qwen3-TTS not loaded. Call load() first.")
+            try:
+                for result in self._model.generate(**kwargs):
+                    if getattr(result, "sample_rate", None):
+                        sr = int(result.sample_rate)
+                    audio = np.asarray(result.audio, dtype=np.float32).reshape(-1)
+                    if audio.size > 0:
+                        chunks.append(audio)
+            finally:
+                clear_mlx_cache()
 
         if not chunks:
             return np.zeros(0, dtype=np.float32), sr

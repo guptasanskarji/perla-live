@@ -1960,6 +1960,12 @@ class TelegramBridge:
                 log_event("telegram_poll_error", level="WARNING", error=err)
                 self._stop_event.wait(timeout=backoff)
                 backoff = min(30.0, backoff * 2.0)
+            maybe_unload = getattr(self.transcriber, "maybe_unload_if_idle", None)
+            if callable(maybe_unload):
+                try:
+                    maybe_unload()
+                except Exception:
+                    pass
         log_event("telegram_bridge_stopped")
 
     def start(self) -> bool:
@@ -2009,6 +2015,12 @@ class TelegramBridge:
                 self.brain.close()
             except Exception:
                 pass
+        unload_stt = getattr(self.transcriber, "unload_models", None)
+        if callable(unload_stt):
+            try:
+                unload_stt()
+            except Exception:
+                pass
 
 
 def _build_lazy_stt_transcriber(config: PerlaConfig) -> Callable[[np.ndarray], str]:
@@ -2046,10 +2058,27 @@ def _build_lazy_stt_transcriber(config: PerlaConfig) -> Callable[[np.ndarray], s
                         romanize_devanagari=config.stt.romanize_devanagari,
                         initial_prompt=config.stt.initial_prompt,
                         idle_unload_seconds=idle_sec,
+                        mlx_cache_limit_mb=config.stt.mlx_cache_limit_mb,
                     )
                 state["engine"] = engine
         return engine.transcribe(audio_f32, sample_rate=16000, fast_wake=False)
 
+    def _maybe_unload_if_idle(now: Optional[float] = None) -> bool:
+        with init_lock:
+            engine = state["engine"]
+        if engine is not None and hasattr(engine, "maybe_unload_if_idle"):
+            return bool(engine.maybe_unload_if_idle(now=now))
+        return False
+
+    def _unload_models() -> bool:
+        with init_lock:
+            engine = state["engine"]
+        if engine is not None and hasattr(engine, "unload_models"):
+            return bool(engine.unload_models())
+        return False
+
+    _transcribe.maybe_unload_if_idle = _maybe_unload_if_idle  # type: ignore[attr-defined]
+    _transcribe.unload_models = _unload_models  # type: ignore[attr-defined]
     return _transcribe
 
 

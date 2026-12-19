@@ -7,6 +7,7 @@ Strict Consent Rule:
 
 from __future__ import annotations
 
+import collections
 import json
 import logging
 import os
@@ -229,18 +230,38 @@ class _SystemAudioCapture:
         *,
         sample_rate: int = 16000,
         mac_binary: Optional[Path] = None,
+        max_buffer_seconds: float = 120.0,
     ) -> None:
         self.sample_rate = int(sample_rate)
         self.mac_binary = Path(mac_binary) if mac_binary is not None else _DEFAULT_MAC_MEETING_BIN
+        self.max_buffer_samples = max(self.sample_rate, int(round(max(1.0, float(max_buffer_seconds)) * self.sample_rate)))
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._sd_stream: Any = None
         self._pa: Any = None
         self._pa_stream: Any = None
         self._lock = threading.Lock()
-        self._buf: list[np.ndarray] = []
+        self._buf: collections.deque[np.ndarray] = collections.deque()
+        self._buf_samples: int = 0
         self._stop_event = threading.Event()
         self._reader_thread: Optional[threading.Thread] = None
         self.mode: str = "inactive"
+
+    def _append_samples(self, samples: np.ndarray) -> None:
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            return
+        with self._lock:
+            if arr.size >= self.max_buffer_samples:
+                self._buf.clear()
+                trimmed = arr[-self.max_buffer_samples :].copy()
+                self._buf.append(trimmed)
+                self._buf_samples = trimmed.size
+                return
+            self._buf.append(arr)
+            self._buf_samples += arr.size
+            while self._buf_samples > self.max_buffer_samples and self._buf:
+                dropped = self._buf.popleft()
+                self._buf_samples = max(0, self._buf_samples - dropped.size)
 
     def check_system_audio_ready(self) -> tuple[bool, str]:
         if sys.platform == "darwin":
@@ -315,8 +336,7 @@ class _SystemAudioCapture:
 
             def _cb(indata, frames, time_info, status):
                 mono = indata[:, 0] if indata.ndim > 1 else indata
-                with self._lock:
-                    self._buf.append(np.asarray(mono, dtype=np.float32).copy())
+                self._append_samples(np.asarray(mono, dtype=np.float32).copy())
 
             self._sd_stream = sd.InputStream(
                 samplerate=self.sample_rate,
@@ -411,8 +431,7 @@ class _SystemAudioCapture:
                     x_old = np.linspace(0.0, 1.0, num=samples.size, endpoint=False)
                     x_new = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
                     samples = np.interp(x_new, x_old, samples).astype(np.float32)
-                with self._lock:
-                    self._buf.append(samples)
+                self._append_samples(samples)
         except Exception as exc:
             logger.debug("Windows WASAPI loopback reader stopped: %s", exc)
 
@@ -431,8 +450,7 @@ class _SystemAudioCapture:
                     continue
                 samples = np.frombuffer(bytes(carry[:even]), dtype=np.int16).astype(np.float32) / 32768.0
                 del carry[:even]
-                with self._lock:
-                    self._buf.append(samples)
+                self._append_samples(samples)
         except Exception:
             pass
         finally:
@@ -445,8 +463,9 @@ class _SystemAudioCapture:
         with self._lock:
             if not self._buf:
                 return np.empty(0, dtype=np.float32)
-            out = np.concatenate(self._buf)
+            out = np.concatenate(list(self._buf))
             self._buf.clear()
+            self._buf_samples = 0
             return out
 
     def stop(self) -> None:
