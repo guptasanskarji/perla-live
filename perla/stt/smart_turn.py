@@ -447,7 +447,7 @@ class SmartTurnDetector:
         )
         # Ensure strong linguistic cues always respect crisp/extended bounds
         if cue == "continuation":
-            rec_silence = max(rec_silence, max(base_long, 1.45))
+            rec_silence = max(rec_silence, max(base_long + 0.35, 1.55))
             is_complete = False
             prob = min(prob, self.threshold - 0.12)
         elif cue == "complete":
@@ -492,8 +492,8 @@ class SmartTurnDetector:
             # Fuse ONNX acoustic probability with strong linguistic continuation veto if present
             cue = classify_linguistic_turn_cue(partial_text, speech_duration)
             adjusted_prob = onnx_prob
-            if cue == "continuation" and adjusted_prob > 0.45:
-                adjusted_prob = adjusted_prob * 0.65
+            if cue == "continuation":
+                adjusted_prob = min(adjusted_prob * 0.65, self.threshold - 0.12)
             is_complete = adjusted_prob >= self.threshold
             rec_silence = _map_probability_to_silence(
                 adjusted_prob,
@@ -501,6 +501,9 @@ class SmartTurnDetector:
                 base_short=short_val,
                 base_long=long_val,
             )
+            if cue == "continuation":
+                rec_silence = max(rec_silence, max(long_val + 0.35, 1.55))
+                is_complete = False
             return TurnDecision(
                 is_complete=is_complete,
                 probability=round(float(adjusted_prob), 4),

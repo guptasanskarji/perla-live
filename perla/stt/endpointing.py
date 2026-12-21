@@ -33,6 +33,8 @@ _CONTINUATION_TAIL_WORDS: frozenset[str] = frozenset(
         "jab",
         "jisme",
         "jisse",
+        "suno",
+        "pehle",
         # English connectives, prepositions & hesitation fillers
         "and",
         "but",
@@ -40,8 +42,14 @@ _CONTINUATION_TAIL_WORDS: frozenset[str] = frozenset(
         "so",
         "like",
         "um",
+        "umm",
         "uh",
+        "uhh",
+        "er",
+        "err",
         "hmm",
+        "first",
+        "listen",
         "or",
         "if",
         "when",
@@ -69,6 +77,47 @@ _CONTINUATION_TAIL_WORDS: frozenset[str] = frozenset(
         "actually",
         "basically",
     }
+)
+
+# Multi-word incomplete hesitation / continuation endings (matched even with trailing '.').
+_CONTINUATION_TAIL_PHRASES: tuple[tuple[str, ...], ...] = (
+    ("i", "mean"),
+    ("i", "mean", "to", "say"),
+    ("i", "meant", "to", "say"),
+    ("what", "i", "mean"),
+    ("what", "i", "meant"),
+    ("i", "want", "to", "say"),
+    ("i", "wanted", "to", "say"),
+    ("first", "listen"),
+    ("first", "listen", "me"),
+    ("first", "listen", "to", "me"),
+    ("listen", "me"),
+    ("listen", "to", "me"),
+    ("listen", "people"),
+    ("listen", "perla"),
+    ("hear", "me", "out"),
+    ("wait", "a", "second"),
+    ("wait", "a", "minute"),
+    ("one", "second"),
+    ("one", "minute"),
+    ("hold", "on"),
+    ("let", "me", "think"),
+    ("let", "me", "explain"),
+    ("let", "me", "finish"),
+    ("ek", "second"),
+    ("ek", "minute"),
+    ("ek", "min"),
+    ("pehle", "suno"),
+    ("pehle", "sun"),
+    ("meri", "baat", "suno"),
+    ("baat", "suno"),
+    ("mera", "matlab"),
+    ("mera", "matlab", "hai"),
+    ("matlab", "ye", "hai"),
+    ("main", "keh", "raha"),
+    ("main", "bol", "raha"),
+    ("actually", "wait"),
+    ("so", "basically"),
 )
 
 # Single-word complete commands/replies that can end crisply after ~0.50s silence.
@@ -223,12 +272,16 @@ def classify_linguistic_turn_cue(partial_text: str, speech_duration: float) -> s
     last_word = words[-1]
     first_word = words[0]
 
-    # Mid-thought continuation word at the end -> give the speaker breathing room.
+    # Mid-thought continuation word or hesitation phrase at the end -> give the speaker breathing room.
     if last_word in _CONTINUATION_TAIL_WORDS:
         return "continuation"
+    word_count = len(words)
+    for phrase in _CONTINUATION_TAIL_PHRASES:
+        plen = len(phrase)
+        if word_count >= plen and tuple(words[-plen:]) == phrase:
+            return "continuation"
 
     # Complete short command / reply / question -> snap to crisp end-of-turn.
-    word_count = len(words)
     if float(speech_duration) <= 6.0 and word_count <= 12:
         if word_count == 1 and last_word in _COMPLETE_SINGLE_WORDS:
             return "complete"
@@ -280,7 +333,7 @@ def compute_adaptive_silence_timeout(
 
     cue = classify_linguistic_turn_cue(cleaned, speech_duration)
     if cue == "continuation":
-        return max(long_val, 1.35)
+        return max(long_val + 0.35, 1.45)
     if cue == "complete" and float(speech_duration) <= 4.5:
         words = [w.lower() for w in _WORD_RE.findall(cleaned)]
         if len(words) <= 8:
