@@ -589,6 +589,7 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
           <option value="normal">Normal</option>
           <option value="brief">Brief</option>
           <option value="study">Study</option>
+          <option value="focus">Focus</option>
         </select>
         <button type="button" class="primary" onclick="runVoicePreview()">Preview</button>
       </div>

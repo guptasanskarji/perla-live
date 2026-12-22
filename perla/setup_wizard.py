@@ -9,6 +9,7 @@ and unrelated settings, and prints concise next steps.
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import platform
@@ -33,6 +34,8 @@ WIZARD_SECRET_PROMPTS: tuple[tuple[str, str], ...] = (
 )
 
 VALID_VOICE_MODES: tuple[str, ...] = ("normal", "brief", "study", "focus")
+_SECRET_LINEBREAK_RE = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029\x00]+")
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _chmod_private(path: Path) -> None:
@@ -51,8 +54,10 @@ def save_secrets_env_atomic(
     cleaned_updates: dict[str, str] = {}
     for k, v in updates.items():
         key = (k or "").strip()
-        val = (v or "").replace("\r", "").replace("\n", "").strip()
-        if key and val:
+        if not key or not _ENV_KEY_RE.fullmatch(key):
+            raise ValueError(f"Invalid secret key: {k!r}")
+        val = _SECRET_LINEBREAK_RE.sub("", v or "").strip()
+        if val:
             cleaned_updates[key] = val
 
     if not cleaned_updates:
@@ -87,8 +92,16 @@ def save_secrets_env_atomic(
     tmp = secrets_path.with_name(f".{secrets_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     content = "\n".join(new_lines) + "\n"
     try:
-        tmp.write_text(content, encoding="utf-8")
-        _chmod_private(tmp)
+        if os.name == "posix":
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+        else:
+            tmp.write_text(content, encoding="utf-8")
         os.replace(tmp, secrets_path)
         _chmod_private(secrets_path)
     except Exception:
@@ -107,13 +120,15 @@ def _upsert_yaml_section_scalar(
     yaml_value_literal: str,
 ) -> list[str]:
     """Update or insert `  key: value` inside a top-level YAML mapping section, preserving comments."""
-    sec_re = re.compile(rf"^{re.escape(section)}\s*:\s*(#.*)?$")
-    key_re = re.compile(rf"^(\s+){re.escape(key)}\s*:\s*.*$")
+    sec_re = re.compile(rf"^{re.escape(section)}\s*:(?P<rest>.*)$")
 
     sec_idx: Optional[int] = None
+    sec_rest = ""
     for i, line in enumerate(lines):
-        if sec_re.match(line):
+        m = sec_re.match(line)
+        if m:
             sec_idx = i
+            sec_rest = m.group("rest")
             break
 
     if sec_idx is None:
@@ -135,17 +150,103 @@ def _upsert_yaml_section_scalar(
             sec_end = i
             break
 
-    for i in range(sec_idx + 1, sec_end):
-        m = key_re.match(lines[i])
-        if m:
-            indent = m.group(1)
+    rest_stripped = sec_rest.strip()
+    is_block_header = (not rest_stripped) or rest_stripped.startswith("#")
+
+    if not is_block_header:
+        # Handle inline empty/null (`section: {}`, `section: null`, `section: ~`) or flow mapping (`section: {a: 1}`)
+        new_val = yaml.safe_load(yaml_value_literal)
+        try:
+            parsed_single = yaml.safe_load(lines[sec_idx])
+            single_ok = isinstance(parsed_single, dict) and section in parsed_single
+        except yaml.YAMLError:
+            parsed_single = None
+            single_ok = False
+
+        if single_ok:
+            existing_val = parsed_single[section]
+            if existing_val is None or existing_val == {}:
+                replacement = [f"{section}:", f"  {key}: {yaml_value_literal}"]
+            elif isinstance(existing_val, dict):
+                updated_map = dict(existing_val)
+                updated_map[key] = new_val
+                replacement = (
+                    yaml.safe_dump({section: updated_map}, sort_keys=False, allow_unicode=True)
+                    .rstrip("\n")
+                    .splitlines()
+                )
+            else:
+                raise ValueError(
+                    f"Expected YAML mapping for section '{section}', got {type(existing_val).__name__}"
+                )
             out = list(lines)
-            out[i] = f"{indent}{key}: {yaml_value_literal}"
+            out[sec_idx : sec_idx + 1] = replacement
+            return out
+
+        # Multi-line flow mapping spanning lines[sec_idx : flow_end + 1]
+        flow_end = sec_idx
+        for i in range(sec_idx + 1, sec_end):
+            st = lines[i].strip()
+            if st and not st.startswith("#"):
+                flow_end = i
+        parsed_chunk = yaml.safe_load("\n".join(lines[sec_idx : flow_end + 1]))
+        if not isinstance(parsed_chunk, dict) or section not in parsed_chunk:
+            raise ValueError(f"Could not parse YAML section '{section}'")
+        existing_val = parsed_chunk[section]
+        if existing_val is None:
+            updated_map = {key: new_val}
+        elif isinstance(existing_val, dict):
+            updated_map = dict(existing_val)
+            updated_map[key] = new_val
+        else:
+            raise ValueError(
+                f"Expected YAML mapping for section '{section}', got {type(existing_val).__name__}"
+            )
+        replacement = (
+            yaml.safe_dump({section: updated_map}, sort_keys=False, allow_unicode=True)
+            .rstrip("\n")
+            .splitlines()
+        )
+        out = list(lines)
+        out[sec_idx : flow_end + 1] = replacement
+        return out
+
+    # Determine direct child indentation inside this block section
+    child_indent: Optional[int] = None
+    for i in range(sec_idx + 1, sec_end):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent_len = len(line) - len(line.lstrip(" "))
+        if indent_len > 0 and (child_indent is None or indent_len < child_indent):
+            child_indent = indent_len
+    if child_indent is None:
+        child_indent = 2
+
+    indent_prefix = " " * child_indent
+    key_re = re.compile(rf"^{re.escape(indent_prefix)}{re.escape(key)}\s*:.*$")
+
+    for i in range(sec_idx + 1, sec_end):
+        if key_re.match(lines[i]):
+            # Consume any multi-line scalar continuation lines indented deeper than child_indent
+            last_cont = i
+            for j in range(i + 1, sec_end):
+                cand = lines[j]
+                if not cand.strip():
+                    continue
+                cand_indent = len(cand) - len(cand.lstrip(" \t"))
+                if cand_indent > child_indent:
+                    last_cont = j
+                else:
+                    break
+            out = list(lines)
+            out[i : last_cont + 1] = [f"{indent_prefix}{key}: {yaml_value_literal}"]
             return out
 
     # Key not found inside existing section -> insert right after section header
     out = list(lines)
-    out.insert(sec_idx + 1, f"  {key}: {yaml_value_literal}")
+    out.insert(sec_idx + 1, f"{indent_prefix}{key}: {yaml_value_literal}")
     return out
 
 
@@ -192,9 +293,31 @@ def update_config_yaml_safe(
         ):
             raise ValueError("Refused to save config.yaml: conversation.default_mode failed post-update validation.")
 
-    # Verify unrelated top-level sections were not corrupted
+    # Verify unrelated top-level sections AND sibling keys inside wake/conversation were not corrupted
     for k, v in parsed_before.items():
-        if k not in ("wake", "conversation"):
+        if k == "wake" and clean_phrase:
+            before_sec = v if isinstance(v, dict) else {}
+            after_sec = parsed_after.get("wake")
+            if not isinstance(after_sec, dict):
+                raise ValueError("Refused to save config.yaml: wake section is not a mapping.")
+            for sk, sv in before_sec.items():
+                if sk != "phrase" and after_sec.get(sk) != sv:
+                    raise ValueError(f"Refused to save config.yaml: sibling key 'wake.{sk}' was altered.")
+            for sk in after_sec:
+                if sk != "phrase" and sk not in before_sec:
+                    raise ValueError(f"Refused to save config.yaml: unexpected key 'wake.{sk}' introduced.")
+        elif k == "conversation" and clean_mode:
+            before_sec = v if isinstance(v, dict) else {}
+            after_sec = parsed_after.get("conversation")
+            if not isinstance(after_sec, dict):
+                raise ValueError("Refused to save config.yaml: conversation section is not a mapping.")
+            for sk, sv in before_sec.items():
+                if sk != "default_mode" and after_sec.get(sk) != sv:
+                    raise ValueError(f"Refused to save config.yaml: sibling key 'conversation.{sk}' was altered.")
+            for sk in after_sec:
+                if sk != "default_mode" and sk not in before_sec:
+                    raise ValueError(f"Refused to save config.yaml: unexpected key 'conversation.{sk}' introduced.")
+        else:
             if parsed_after.get(k) != v:
                 raise ValueError(f"Refused to save config.yaml: unrelated section '{k}' was altered.")
 
@@ -266,11 +389,15 @@ def run_setup_wizard(
     *,
     config_path: Optional[str | Path] = None,
     secrets_path: Optional[str | Path] = None,
-    input_fn: Callable[[str], str] = input,
+    input_fn: Optional[Callable[[str], str]] = None,
     print_fn: Callable[..., Any] = print,
     doctor_fn: Optional[Callable[[Path, bool], dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Run the interactive 60-second Perla setup wizard."""
+    use_getpass = input_fn is None and sys.stdin.isatty()
+    prompt_fn: Callable[[str], str] = input_fn if input_fn is not None else input
+    secret_prompt_fn: Callable[[str], str] = getpass.getpass if use_getpass else prompt_fn
+
     cfg_path = (
         Path(config_path).expanduser()
         if config_path is not None
@@ -306,7 +433,7 @@ def run_setup_wizard(
     for key, label in WIZARD_SECRET_PROMPTS:
         status_hint = "already set, Enter to keep" if existing_secrets.get(key) else "optional, Enter to skip"
         try:
-            raw = input_fn(f"  {label} [{key}] ({status_hint}): ")
+            raw = secret_prompt_fn(f"  {label} [{key}] ({status_hint}): ")
         except EOFError:
             raw = ""
         val = (raw or "").strip()
@@ -325,13 +452,13 @@ def run_setup_wizard(
     current_mode = getattr(cfg.conversation, "default_mode", "normal") or "normal"
 
     try:
-        phrase_raw = input_fn(f"  Wake phrase [{current_phrase}]: ")
+        phrase_raw = prompt_fn(f"  Wake phrase [{current_phrase}]: ")
     except EOFError:
         phrase_raw = ""
     chosen_phrase = (phrase_raw or "").strip() or current_phrase
 
     try:
-        mode_raw = input_fn(f"  Default voice mode ({'/'.join(VALID_VOICE_MODES)}) [{current_mode}]: ")
+        mode_raw = prompt_fn(f"  Default voice mode ({'/'.join(VALID_VOICE_MODES)}) [{current_mode}]: ")
     except EOFError:
         mode_raw = ""
     chosen_mode_cand = (mode_raw or "").strip().lower() or current_mode

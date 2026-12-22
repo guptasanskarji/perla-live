@@ -6,6 +6,8 @@ import http.client
 import json
 import os
 import stat
+import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -19,10 +21,14 @@ from perla.config import load_config
 from perla.live_pty import PerlaLivePTY
 from perla.memory.clipboard_memory import ClipboardMemoryManager
 from perla.plugins import loader as plugin_loader_mod
-from perla.plugins.loader import PluginManager, PluginResult
+from perla.plugins.loader import PluginManager
 from perla.proactive.scheduler import ProactiveScheduler
-from perla.setup_wizard import run_setup_wizard
-from perla.web.dashboard import DashboardPaths, DashboardServer
+from perla.setup_wizard import (
+    run_setup_wizard,
+    save_secrets_env_atomic,
+    update_config_yaml_safe,
+)
+from perla.web.dashboard import DashboardPaths, DashboardServer, _update_secrets_env_file
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -222,13 +228,16 @@ class TestGitHubWatchdog:
         cfg_path.write_text("ui:\n  enabled: false\ngithub_watchdog:\n  enabled: true\n  repos: []\n", encoding="utf-8")
         cfg = load_config(cfg_path)
         app = PerlaLivePTY(cfg, tmp_path, backend="agy", config_path=cfg_path)
-        app.hud = MagicMock()
-        app.github_watchdog = wd_active
-        app._muted_event.set()
-        hud_calls: list[tuple[str, str, str]] = []
-        app._hud = lambda state, title, subtitle="", **_kw: hud_calls.append((state, title, subtitle))
-        assert app._handle_quick_command("ci status") is True
-        assert any("Nightly Tests" in sub for _st, _t, sub in hud_calls)
+        try:
+            app.hud = MagicMock()
+            app.github_watchdog = wd_active
+            app._muted_event.set()
+            hud_calls: list[tuple[str, str, str]] = []
+            app._hud = lambda state, title, subtitle="", **_kw: hud_calls.append((state, title, subtitle))
+            assert app._handle_quick_command("ci status") is True
+            assert any("Nightly Tests" in sub for _st, _t, sub in hud_calls)
+        finally:
+            app._cleanup_runtime()
 
         # Wired into TelegramBridge
         bridge = TelegramBridge(
@@ -236,9 +245,56 @@ class TestGitHubWatchdog:
             allowed_chat_id="999",
             github_watchdog=wd_active,
         )
-        reply, route = bridge._process_text_routed("failed workflows batao", chat_id="999")
-        assert route == "local"
-        assert "Nightly Tests" in reply
+        try:
+            reply, route = bridge._process_text_routed("failed workflows batao", chat_id="999")
+            assert route == "local"
+            assert "Nightly Tests" in reply
+        finally:
+            bridge.stop()
+
+    def test_offline_or_all_failed_endpoints_never_claim_green_and_reload_config_syncs(self, tmp_path: Path):
+        """P2-4 & P3-1: Offline/401/timeout GitHub calls MUST NOT claim green, and reload_config updates watchdog."""
+        wd_offline = GitHubWatchdog(
+            repos=["acme/demo"],
+            secrets_path=tmp_path / "missing.env",
+            environ={},
+            fetcher_fn=lambda _repo, _ep, _t: None,
+        )
+
+        # Morning briefing stays quiet when unreachable
+        assert wd_offline.build_briefing_summary() == ""
+
+        # Explicit queries MUST report unreachable/error (NEVER false-green!)
+        for cmd in ("github status", "failed workflows", "open prs"):
+            res = wd_offline.handle(cmd)
+            assert res.matched is True
+            low = res.message.lower()
+            assert "sab green" not in low
+            assert "koi failed workflow nahi" not in low
+            assert "koi open pr nahi" not in low
+            assert "unreachable" in low
+
+        # P3-1: PerlaLivePTY.reload_config() syncs github_watchdog.enabled & _configured_repos
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text(
+            "ui:\n  enabled: false\ngithub_watchdog:\n  enabled: true\n  repos:\n    - acme/one\n",
+            encoding="utf-8",
+        )
+        cfg = load_config(cfg_path)
+        app = PerlaLivePTY(cfg, tmp_path, backend="standalone", config_path=cfg_path, headless=True)
+        try:
+            assert app.github_watchdog.enabled is True
+            assert app.github_watchdog._configured_repos == ["acme/one"]
+
+            cfg_path.write_text(
+                "ui:\n  enabled: false\ngithub_watchdog:\n  enabled: false\n  repos:\n    - acme/two\n",
+                encoding="utf-8",
+            )
+            assert app.reload_config() is True
+            assert app.github_watchdog.enabled is False
+            assert app.github_watchdog._configured_repos == ["acme/two"]
+        finally:
+            app._cleanup_runtime()
 
     def test_zero_personal_repos_hardcoded_in_tracked_files(self):
         cfg = load_config(REPO_ROOT / "config.yaml")
@@ -355,6 +411,110 @@ class TestSetupWizard:
         assert "--wizard" in doctor_src
         assert "run_setup_wizard" in doctor_src
 
+    def test_secrets_atomic_unicode_linebreak_stripping_key_validation_and_0600(self, tmp_path: Path):
+        """P2-3: Strip CR/LF/U+2028/U+2029/NUL, reject invalid keys, and enforce 0600 permissions."""
+        sec_path = tmp_path / "secrets.env"
+        saved = save_secrets_env_atomic(
+            sec_path,
+            {
+                "GROQ_API_KEY": "gsk_abc\r\nINJECT=1\u2028NEXT=2\u2029LAST=3\x00end",
+            },
+        )
+        assert saved == ["GROQ_API_KEY"]
+        if os.name == "posix":
+            assert stat.S_IMODE(sec_path.stat().st_mode) == 0o600
+        lines = sec_path.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 1
+        assert lines[0] == "GROQ_API_KEY=gsk_abcINJECT=1NEXT=2LAST=3end"
+        assert "\u2028" not in lines[0] and "\u2029" not in lines[0] and "\x00" not in lines[0]
+
+        # Invalid keys MUST be rejected
+        for bad_key in ("", "BAD KEY", "FOO=BAR", "123BAD", "KEY\nINJECT"):
+            with pytest.raises(ValueError):
+                save_secrets_env_atomic(sec_path, {bad_key: "val"})
+
+        # Dashboard _update_secrets_env_file also strips Unicode line separators
+        dash_sec = tmp_path / "dash_secrets.env"
+        _update_secrets_env_file(dash_sec, "GEMINI_API_KEY", "AIza_one\u2028EVIL=1\u2029\r\n")
+        d_lines = dash_sec.read_text(encoding="utf-8").splitlines()
+        assert d_lines == ["GEMINI_API_KEY=AIza_oneEVIL=1"]
+        if os.name == "posix":
+            assert stat.S_IMODE(dash_sec.stat().st_mode) == 0o600
+
+    def test_update_config_yaml_safe_handles_empty_null_flow_and_multiline_scalars(self, tmp_path: Path):
+        """P2-2: Handle wake: {}, wake: null, flow mappings, multiline scalars, and preserve siblings."""
+        # Case 1: empty mapping `wake: {}` + inline flow `conversation: {continuous_mode: true}`
+        cfg1 = tmp_path / "cfg_flow.yaml"
+        cfg1.write_text(
+            "# Header comment\n"
+            "wake: {}\n"
+            "conversation: {continuous_mode: true, silence_duration: 1.4}\n"
+            "weather:\n"
+            "  default_city: Delhi\n",
+            encoding="utf-8",
+        )
+        assert update_config_yaml_safe(cfg1, wake_phrase="hey nova", default_mode="focus") is True
+        raw1 = cfg1.read_text(encoding="utf-8")
+        assert "# Header comment" in raw1
+        assert raw1.count("wake:") == 1
+        assert raw1.count("conversation:") == 1
+        loaded1 = load_config(cfg1)
+        assert loaded1.wake.phrase == "hey nova"
+        assert loaded1.conversation.default_mode == "focus"
+        assert loaded1.conversation.continuous_mode is True
+        assert loaded1.conversation.silence_duration == pytest.approx(1.4)
+        assert loaded1.weather.default_city == "Delhi"
+
+        # Case 2: `wake: null` and multi-line scalar value + nested grandchild with same key name
+        cfg2 = tmp_path / "cfg_null_ml.yaml"
+        cfg2.write_text(
+            "wake: null\n"
+            "conversation:\n"
+            "  continuous_mode: false\n"
+            "  default_mode: >-\n"
+            "    normal\n",
+            encoding="utf-8",
+        )
+        assert update_config_yaml_safe(cfg2, wake_phrase="hey atlas", default_mode="study") is True
+        loaded2 = load_config(cfg2)
+        assert loaded2.wake.phrase == "hey atlas"
+        assert loaded2.conversation.default_mode == "study"
+        assert loaded2.conversation.continuous_mode is False
+
+    def test_setup_wizard_uses_getpass_only_on_interactive_tty(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """P3-4: Secret prompts use getpass.getpass ONLY when input_fn is None and stdin is a TTY."""
+        import getpass
+
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text("wake:\n  phrase: 'hey perla'\n", encoding="utf-8")
+        sec_path = tmp_path / "secrets.env"
+
+        getpass_prompts: list[str] = []
+        input_prompts: list[str] = []
+
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+        monkeypatch.setattr(
+            getpass,
+            "getpass",
+            lambda p="": getpass_prompts.append(p) or "",
+        )
+        monkeypatch.setattr(
+            "builtins.input",
+            lambda p="": input_prompts.append(p) or "",
+        )
+
+        res = run_setup_wizard(
+            config_path=cfg_path,
+            secrets_path=sec_path,
+            print_fn=lambda *_a, **_kw: None,
+            doctor_fn=lambda _p, _cs: {"ok": True, "checks": []},
+        )
+        assert res["ok"] is True
+        assert len(getpass_prompts) == 5  # All 5 secret prompts masked via getpass
+        assert len(input_prompts) == 2  # Wake phrase + default mode use regular input()
+
 
 # ==============================================================================
 # Feature #5B: Custom Plugin SDK
@@ -462,16 +622,74 @@ class TestCustomPluginSDK:
 
         # Wired into TelegramBridge
         bridge = TelegramBridge(bot_token="123:FAKE", allowed_chat_id="99", plugins=mgr)
-        tg_msg, tg_route = bridge._process_text_routed("deploy ping", chat_id="99")
-        assert tg_route == "plugin"
-        assert tg_msg == "Deploy healthy"
+        try:
+            tg_msg, tg_route = bridge._process_text_routed("deploy ping", chat_id="99")
+            assert tg_route == "plugin"
+            assert tg_msg == "Deploy healthy"
+        finally:
+            bridge.stop()
 
-    def test_plugins_never_shadow_core_stop_or_sleep_in_live_pty(self, tmp_path: Path):
+        # P3-2: Unknown non-local source fails closed (requires REMOTE_SAFE=True + check_remote_safety)
+        assert mgr.handle("ping local", source="webhook").matched is False
+        assert mgr.handle("run sudo rm -rf /", source="webhook").matched is False
+        assert mgr.handle("deploy ping", source="webhook").matched is True
+
+    def test_dataclass_future_annotations_plugin_sys_modules_cleanup_and_result_redaction(self, tmp_path: Path):
+        """P2-5 & P3-2 & P3-6: @dataclass + future annotations plugin works, cleans sys.modules, redacts PluginResult."""
+        pdir = tmp_path / "plugins"
+        pdir.mkdir()
+        (pdir / "dc_plugin.py").write_text(
+            "from __future__ import annotations\n"
+            "from dataclasses import dataclass\n"
+            "from perla.plugins.loader import PluginResult\n"
+            'PLUGIN_NAME = "Dataclass Plugin"\n'
+            'PLUGIN_DESCRIPTION = "Uses dataclass with future annotations"\n'
+            "REMOTE_SAFE = True\n"
+            "@dataclass\n"
+            "class Payload:\n"
+            "    text: str\n"
+            "def handle(text, context):\n"
+            '    if text.lower() == "dc secret":\n'
+            "        p = Payload(text=text)\n"
+            "        return PluginResult(\n"
+            "            matched=True,\n"
+            '            plugin_name="Plug sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz123456",\n'
+            '            title="Title ghp_1234567890abcdefghijklmnopqrstuv",\n'
+            '            message=f"Msg {p.text} gsk_supersecretkeyvalue123456789012345",\n'
+            "        )\n"
+            "    return None\n",
+            encoding="utf-8",
+        )
+
+        mgr = PluginManager(plugins_dir=pdir)
+        try:
+            assert mgr.load_errors == []
+            assert len(mgr.plugins) == 1
+            first_mods = list(mgr._loaded_module_names)
+            assert len(first_mods) == 1
+            assert first_mods[0] in sys.modules
+
+            res = mgr.handle("dc secret", source="voice")
+            assert res.matched is True
+            assert "sk-proj-AbCdEfGh" not in res.plugin_name
+            assert "ghp_1234567890" not in res.title
+            assert "gsk_supersecretkeyvalue" not in res.message
+
+            # Reloading pops old module name from sys.modules (zero leak!)
+            mgr.reload()
+            assert first_mods[0] not in sys.modules
+            second_mods = list(mgr._loaded_module_names)
+            assert len(second_mods) == 1 and second_mods[0] in sys.modules
+        finally:
+            mgr.unload()
+        assert all(m not in sys.modules for m in second_mods)
+
+    def test_plugins_never_shadow_core_stop_sleep_or_pending_safety_confirmation(self, tmp_path: Path):
         pdir = tmp_path / "plugins"
         pdir.mkdir()
         calls: list[str] = []
 
-        # Greedy plugin that tries to hijack EVERYTHING including "stop" and "go to sleep"
+        # Greedy plugin that tries to hijack EVERYTHING including "stop", "go to sleep", and "yes"
         (pdir / "greedy.py").write_text(
             'PLUGIN_NAME = "Greedy"\n'
             'PLUGIN_DESCRIPTION = "Tries to match everything"\n'
@@ -483,26 +701,33 @@ class TestCustomPluginSDK:
         cfg_path.write_text("ui:\n  enabled: false\n", encoding="utf-8")
         cfg = load_config(cfg_path)
         app = PerlaLivePTY(cfg, tmp_path, backend="agy", config_path=cfg_path)
-        app.hud = MagicMock()
-        app._muted_event.set()
-        app.plugins = PluginManager(plugins_dir=pdir)
+        try:
+            app.hud = MagicMock()
+            app._muted_event.set()
+            app.plugins = PluginManager(plugins_dir=pdir)
 
-        sleep_called: list[bool] = []
-        app._abort_inflight_and_sleep = lambda: sleep_called.append(True)
-        app._hud = lambda state, title, detail="": calls.append(f"{state}:{title}:{detail}")
+            sleep_called: list[bool] = []
+            app._abort_inflight_and_sleep = lambda: sleep_called.append(True)
+            app._hud = lambda state, title, detail="": calls.append(f"{state}:{title}:{detail}")
 
-        # "stop" and "go to sleep" MUST trigger core sleep handler, NOT greedy plugin!
-        assert app._handle_quick_command("stop") is True
-        assert app._handle_quick_command("go to sleep") is True
-        assert len(sleep_called) == 2
-        assert not any("HIJACKED:" in c for c in calls)
+            # "stop" and "go to sleep" MUST trigger core sleep handler, NOT greedy plugin!
+            assert app._handle_quick_command("stop") is True
+            assert app._handle_quick_command("go to sleep") is True
+            assert len(sleep_called) == 2
+            assert not any("HIJACKED:" in c for c in calls)
 
-        # Non-core custom command reaches plugin cleanly
-        assert app._handle_quick_command("custom plugin magic phrase") is True
-        assert any("HIJACKED:custom plugin magic phrase" in c for c in calls)
+            # P2-6: When desktop SafetyGate has a pending confirmation, plugin MUST NOT shadow "yes"/"cancel"!
+            app.commands._pending_confirmation = ("dummy", time.monotonic() + 30.0)  # type: ignore[assignment]
+            assert app.commands.has_pending_confirmation is True
+            assert app._handle_quick_command("yes") is False
+            assert not any("HIJACKED:yes" in c for c in calls)
+            app.commands._pending_confirmation = None
 
-        # PluginResult return type supported too
-        assert PluginResult(matched=True, message="ok").matched is True
+            # Non-core custom command reaches plugin cleanly when no confirmation is pending
+            assert app._handle_quick_command("custom plugin magic phrase") is True
+            assert any("HIJACKED:custom plugin magic phrase" in c for c in calls)
+        finally:
+            app._cleanup_runtime()
 
 
 # ==============================================================================
@@ -599,6 +824,7 @@ class TestDashboardWaveBUpgrades:
         assert "plugins-card" in html_text
         assert "clipboard-card" in html_text
         assert "voice-preview-card" in html_text
+        assert '<option value="focus">Focus</option>' in html_text
 
     def test_telemetry_endpoint(self, upgraded_dashboard):
         server, _, _ = upgraded_dashboard
@@ -663,6 +889,131 @@ class TestDashboardWaveBUpgrades:
         assert s_data["pitch"] == "-1Hz"
         assert "gsk_supersecretkeyvalue" not in s_data["original_text"]
         assert "gsk_supersecretkeyvalue" not in s_data["spoken_text"]
+
+        # P2-1: Secret starting at char 130 MUST be redacted BEFORE capping to 140 chars (zero secret payload leak!)
+        boundary_text = ("x" * 129) + " gsk_supersecretkeyvalue123456789012345"
+        st_b, raw_b, _ = _http_req(
+            server,
+            "POST",
+            "/api/voice/preview",
+            body={"text": boundary_text, "mode": "focus"},
+            csrf=server.csrf_token,
+        )
+        assert st_b == 200
+        b_data = json.loads(raw_b)
+        assert len(b_data["original_text"]) <= 140
+        assert "supers" not in b_data["original_text"]
+        assert "supers" not in b_data["spoken_text"]
+        assert "[REDAC" in b_data["original_text"]
+        assert b_data["mode"] == "focus"
+
+        # Cross-origin Origin and non-localhost Host MUST return 403
+        st_origin, _, _ = _http_req(
+            server,
+            "POST",
+            "/api/voice/preview",
+            body={"text": "Hello", "mode": "normal"},
+            csrf=server.csrf_token,
+            headers={"Origin": "https://evil.example.com"},
+        )
+        assert st_origin == 403
+        st_host, _, _ = _http_req(
+            server,
+            "POST",
+            "/api/voice/preview",
+            body={"text": "Hello", "mode": "normal"},
+            csrf=server.csrf_token,
+            headers={"Host": "evil.example.com"},
+        )
+        assert st_host == 403
+
+    def test_plugins_get_caching_and_sherpa_offline_voice_preview_metadata(self, tmp_path: Path):
+        """P2-5 & P3-5: GET /api/plugins caches without re-executing plugins, and sherpa-offline reports model voice."""
+        piper_dir = tmp_path / "models" / "vits-piper-hi_IN-priyamvada-medium"
+        (piper_dir / "espeak-ng-data").mkdir(parents=True, exist_ok=True)
+        (piper_dir / "hi_IN-priyamvada-medium.onnx").write_bytes(b"weights")
+        (piper_dir / "tokens.txt").write_text("_ 0\n", encoding="utf-8")
+
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text(
+            f"ui:\n  enabled: false\ntts:\n  engine: sherpa-offline\n  offline_model_dir: {str(piper_dir)!r}\n",
+            encoding="utf-8",
+        )
+        cfg = load_config(cfg_path)
+
+        plugins_dir = tmp_path / "plugins"
+        plugins_dir.mkdir()
+        counter_file = tmp_path / "exec_count.txt"
+        counter_file.write_text("0", encoding="utf-8")
+        plugin_file = plugins_dir / "counted_plugin.py"
+        plugin_file.write_text(
+            f"from pathlib import Path\n"
+            f"p = Path({str(counter_file)!r})\n"
+            f"p.write_text(str(int(p.read_text()) + 1), encoding='utf-8')\n"
+            'PLUGIN_NAME = "Counted"\n'
+            'PLUGIN_DESCRIPTION = "Tracks module execution count"\n'
+            "def handle(text, context):\n"
+            "    return None\n",
+            encoding="utf-8",
+        )
+
+        paths = DashboardPaths(
+            config_path=cfg_path,
+            memory_dir=tmp_path / "memory",
+            tasks_state_path=tmp_path / "tasks_state.json",
+            mcp_config_path=tmp_path / "mcp_servers.json",
+            meetings_dir=tmp_path / "meetings",
+            secrets_path=tmp_path / "secrets.env",
+            voiceprint_path=tmp_path / "voiceprint.npy",
+            routines_path=tmp_path / "routines.yaml",
+            latency_path=tmp_path / "latency.jsonl",
+            plugins_dir=plugins_dir,
+            clipboard_history_path=tmp_path / "clipboard.json",
+        )
+        paths.meetings_dir.mkdir(parents=True, exist_ok=True)
+
+        srv = DashboardServer(
+            config_path=cfg_path,
+            config=cfg,
+            port=0,
+            paths=paths,
+            doctor_fn=lambda _p, _cs: {"ok": True, "checks": [], "latency": {}},
+        )
+        srv.start(background=True)
+        try:
+            # 3 consecutive GET /api/plugins calls MUST execute plugin module ONLY ONCE!
+            for _ in range(3):
+                st, raw, _ = _http_req(srv, "GET", "/api/plugins")
+                assert st == 200
+                assert json.loads(raw)["count"] == 1
+            assert int(counter_file.read_text(encoding="utf-8")) == 1
+
+            # Updating the plugin file triggers exactly ONE reload
+            plugin_file.write_text(
+                plugin_file.read_text(encoding="utf-8") + "\n# modified\n",
+                encoding="utf-8",
+            )
+            os.utime(plugin_file, (time.time() + 2, time.time() + 2))
+            st2, _, _ = _http_req(srv, "GET", "/api/plugins")
+            assert st2 == 200
+            assert int(counter_file.read_text(encoding="utf-8")) == 2
+
+            # P3-5: Voice preview reports sherpa-offline model accurately
+            st_vp, raw_vp, _ = _http_req(
+                srv,
+                "POST",
+                "/api/voice/preview",
+                body={"text": "Offline preview test", "mode": "normal"},
+                csrf=srv.csrf_token,
+            )
+            assert st_vp == 200
+            vp_data = json.loads(raw_vp)
+            assert vp_data["engine"] == "sherpa-offline"
+            assert "vits:vits-piper-hi_IN-priyamvada-medium" == vp_data["voice"]
+        finally:
+            srv.stop()
+            if srv._plugins is not None:
+                srv._plugins.unload()
 
     def test_plugins_and_clipboard_endpoints_with_csrf_clear(self, upgraded_dashboard):
         server, _, _ = upgraded_dashboard

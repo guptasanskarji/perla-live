@@ -20,8 +20,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from perla.audio.playback import AudioPlayback
 from perla.bridge.telegram import TelegramBridge
 from perla.config import PerlaConfig, load_config
+from perla.doctor import _check_sherpa_offline_tts, run_doctor
 from perla.live_pty import PerlaLivePTY
 from perla.memory import clipboard_memory as clipboard_memory_mod
 from perla.memory.clipboard_memory import (
@@ -407,6 +409,136 @@ class TestOfflineTTSLivePTYIntegration:
         assert macos_say_calls == [], "Robotic macOS say must NOT run when Sherpa offline neural fallback succeeds"
         pty._cleanup_runtime()
 
+    def test_offline_fallback_error_and_empty_stream_fall_through_to_macos_say(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """P1-1: Real AudioPlayback.play_pcm_stream + failing/empty Sherpa fallback MUST reach MacOSFallbackTTS."""
+        piper_dir = _create_piper_hindi_dir(tmp_path / "models")
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text(
+            f"ui:\n  enabled: false\ntts:\n  engine: edge\n  offline_model_dir: {str(piper_dir)!r}\n  fallback_to_macos_say: true\n",
+            encoding="utf-8",
+        )
+        cfg = load_config(cfg_path)
+        pty = PerlaLivePTY(cfg, tmp_path, backend="standalone", config_path=cfg_path, headless=True)
+        try:
+            # 1) When primary self.tts IS already SherpaOfflineTTSEngine, _get_offline_fallback_tts MUST return None
+            primary_sherpa = SherpaOfflineTTSEngine(model_dir=piper_dir)
+            pty.tts = primary_sherpa
+            assert pty._get_offline_fallback_tts() is None
+
+            # 2) Real AudioPlayback.play_pcm_stream MUST return False when chunk_iter raises before stream open
+            real_playback = AudioPlayback()
+
+            def _raising_chunks():
+                raise RuntimeError("offline synth stream crashed")
+                yield  # pragma: no cover
+
+            assert real_playback.play_pcm_stream(_raising_chunks(), sample_rate=22050) is False
+
+            # 3) End-to-end: cloud TTS fails -> offline neural fallback raises -> MUST fall through to MacOSFallbackTTS
+            class _FailingCloudTTS:
+                is_loaded = True
+
+                def synthesize_stream(self, _text, **_kw):
+                    raise ConnectionError("offline")
+
+                def synthesize(self, _text, **_kw):
+                    raise ConnectionError("offline")
+
+            class _RaisingOfflineTTS:
+                is_loaded = True
+                sample_rate = 22050
+
+                def load(self):
+                    return True
+
+                def synthesize_stream(self, _text, **_kw):
+                    raise RuntimeError("sherpa crash")
+                    yield  # pragma: no cover
+
+            class _EmptyOfflineTTS:
+                is_loaded = True
+                sample_rate = 22050
+
+                def load(self):
+                    return True
+
+                def synthesize_stream(self, _text, **_kw):
+                    if False:
+                        yield  # pragma: no cover
+
+            macos_say_calls: list[str] = []
+            monkeypatch.setattr(
+                MacOSFallbackTTS,
+                "speak",
+                classmethod(lambda cls, text, **kw: macos_say_calls.append(text) or True),
+            )
+            monkeypatch.setattr("perla.live_pty.sys.platform", "darwin")
+
+            pty.tts = _FailingCloudTTS()
+            pty.playback = real_playback
+            pty.capture = types.SimpleNamespace(drain=lambda: None, stop=lambda: None, using_hardware_aec=True)
+
+            # Case A: offline fallback raises inside stream
+            pty._offline_tts = _RaisingOfflineTTS()
+            pty._speak_text("Fallback test raising stream.", record_latency=False, allow_follow_up=False)
+            assert len(macos_say_calls) == 1
+            assert "Fallback test raising stream" in macos_say_calls[0]
+
+            # Case B: offline fallback produces 0 audio samples (empty stream)
+            pty._offline_tts = _EmptyOfflineTTS()
+            pty._speak_text("Fallback test empty stream.", record_latency=False, allow_follow_up=False)
+            assert len(macos_say_calls) == 2
+            assert "Fallback test empty stream" in macos_say_calls[1]
+        finally:
+            pty._cleanup_runtime()
+
+    def test_doctor_recognizes_sherpa_offline_tts_engine(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """P2-7: perla-doctor recognizes tts.engine: sherpa-offline on both macOS and Windows branches."""
+        import importlib.util
+
+        piper_dir = _create_piper_hindi_dir(tmp_path / "models")
+        cfg_ready = PerlaConfig()
+        cfg_ready.tts.engine = "sherpa-offline"
+        cfg_ready.tts.offline_model_dir = str(piper_dir)
+
+        orig_find_spec = importlib.util.find_spec
+        monkeypatch.setattr(
+            importlib.util,
+            "find_spec",
+            lambda name, *a, **kw: object() if name == "sherpa_onnx" else orig_find_spec(name, *a, **kw),
+        )
+
+        # Ready model + sherpa_onnx -> OK with Sherpa Offline detail
+        chk_ok = _check_sherpa_offline_tts(cfg_ready)
+        assert chk_ok["name"] == "TTS Engine"
+        assert chk_ok["ok"] is True
+        assert "Sherpa Offline Neural" in chk_ok["detail"]
+        assert piper_dir.name in chk_ok["detail"]
+
+        # Missing model -> ok=False with provisioning fix hint
+        cfg_missing = PerlaConfig()
+        cfg_missing.tts.engine = "sherpa-offline"
+        cfg_missing.tts.offline_model_dir = str(tmp_path / "does_not_exist")
+        chk_miss = _check_sherpa_offline_tts(cfg_missing)
+        assert chk_miss["ok"] is False
+        assert "offline-tts" in chk_miss["fix"]
+
+        # Verify run_doctor() actually routes sherpa-offline through TTS Engine check (NOT macOS say / Edge)
+        cfg_file = tmp_path / "config.yaml"
+        cfg_file.write_text(
+            f"tts:\n  engine: sherpa-offline\n  offline_model_dir: {str(piper_dir)!r}\n",
+            encoding="utf-8",
+        )
+        report = run_doctor(cfg_file, check_screen=False)
+        tts_checks = [c for c in report["checks"] if c["name"] == "TTS Engine"]
+        assert len(tts_checks) == 1
+        assert tts_checks[0]["ok"] is True
+        assert "Sherpa Offline Neural" in tts_checks[0]["detail"]
+
 
 # =============================================================================
 # Feature #2: 24h Privacy-Filtered Rolling Clipboard & Context Memory
@@ -516,8 +648,9 @@ class TestClipboardMemoryPrivacyAndPersistence:
             ("7391", "Messages", "SMS"),
             ("12345678", "Messages", "SMS"),
             ("123-456", "Messages", "SMS"),
-            # Single-line high-entropy password
+            # Single-line high-entropy passwords (both 16-char and shorter 10-12 char)
             ("P@ssw0rd!9xK#2mQ", "Notes", "scratch"),
+            ("P@ssw0rd!9", "Notes", "scratch"),
         ]
 
         for text, app, title in blocked_cases:
@@ -527,6 +660,18 @@ class TestClipboardMemoryPrivacyAndPersistence:
             assert mgr.record(text, app_name=app, window_title=title) is None
 
         assert mgr.list_entries() == []
+
+        # P3-3: Secrets inside window_title are redacted before persisting
+        redacted_entry = mgr.record(
+            "Normal build output line",
+            app_name="Terminal",
+            window_title="env GROQ_API_KEY=gsk_supersecretkeyvalue123456789012345",
+        )
+        assert redacted_entry is not None
+        assert "gsk_supersecretkeyvalue" not in redacted_entry.window_title
+        persisted = mgr.list_entries(limit=1)
+        assert "gsk_supersecretkeyvalue" not in persisted[0].window_title
+        mgr.clear()
 
         # Safe normal items MUST pass through
         safe_cases = [

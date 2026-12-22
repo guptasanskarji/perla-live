@@ -1575,7 +1575,7 @@ class PerlaLivePTY:
         """Lazily load `SherpaOfflineTTSEngine` if an offline neural voice model is provisioned."""
         with self._tts_lock:
             if isinstance(self.tts, SherpaOfflineTTSEngine):
-                return self.tts if self.tts.is_loaded else None
+                return None
             if self._offline_tts is None:
                 self._offline_tts = SherpaOfflineTTSEngine(
                     model_dir=self.config.tts.offline_model_dir,
@@ -1609,19 +1609,39 @@ class PerlaLivePTY:
             return False
         try:
             if hasattr(self.playback, "play_pcm_stream"):
+                produced_audio = False
+                stream_err: Optional[Exception] = None
+
+                def _tracked_stream():
+                    nonlocal produced_audio, stream_err
+                    try:
+                        for item in offline.synthesize_stream(
+                            cleaned,
+                            cancel_event=self._barge_in_event,
+                            rate=rate,
+                            pitch=pitch,
+                        ):
+                            arr = item[0] if isinstance(item, tuple) else item
+                            if arr is not None and np.asarray(arr).size > 0:
+                                produced_audio = True
+                            yield item
+                    except Exception as exc:
+                        stream_err = exc
+                        raise
+
                 ok = self.playback.play_pcm_stream(
-                    offline.synthesize_stream(
-                        cleaned,
-                        cancel_event=self._barge_in_event,
-                        rate=rate,
-                        pitch=pitch,
-                    ),
+                    _tracked_stream(),
                     sample_rate=offline.sample_rate,
                     on_level=on_level,
                     cancel_event=self._barge_in_event,
                     on_audio_start=self._arm_barge_in,
                 )
-                return bool(ok or self._barge_in_event.is_set())
+                if self._barge_in_event.is_set():
+                    return True
+                if stream_err is not None:
+                    logger.warning("Sherpa offline neural fallback stream failed (%s)", stream_err)
+                    return False
+                return bool(ok and produced_audio)
             samples, sr = offline.synthesize(
                 cleaned,
                 rate=rate,
@@ -1769,6 +1789,8 @@ class PerlaLivePTY:
         with self._config_lock:
             self.config = new_cfg
         self.commands.default_city = new_cfg.weather.default_city
+        self.github_watchdog.enabled = bool(new_cfg.github_watchdog.enabled)
+        self.github_watchdog._configured_repos = list(new_cfg.github_watchdog.repos)
         if new_rag_index_sig != old_rag_index_sig:
             self.rag_index = SecondBrainIndex(
                 db_path=new_rag.db_path,
@@ -4371,16 +4393,18 @@ class PerlaLivePTY:
             return True
 
         # Custom opt-in plugins run LAST so they can never override core safety/sleep/mute/stop commands
-        plugin_res = self.plugins.handle(
-            text,
-            source="voice",
-            context={"mode": self.modes.name, "backend": self.backend},
-        )
-        if plugin_res.matched:
-            self._hud("action", plugin_res.title or "Perla · Plugin", plugin_res.message)
-            if plugin_res.speak and plugin_res.message and not self._muted_event.is_set():
-                self._enqueue_speech(plugin_res.message, record_latency=False)
-            return True
+        # or shadow a pending desktop SafetyGate confirmation.
+        if not self.commands.has_pending_confirmation:
+            plugin_res = self.plugins.handle(
+                text,
+                source="voice",
+                context={"mode": self.modes.name, "backend": self.backend},
+            )
+            if plugin_res.matched:
+                self._hud("action", plugin_res.title or "Perla · Plugin", plugin_res.message)
+                if plugin_res.speak and plugin_res.message and not self._muted_event.is_set():
+                    self._enqueue_speech(plugin_res.message, record_latency=False)
+                return True
 
         return False
 

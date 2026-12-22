@@ -236,7 +236,8 @@ def _looks_like_password_string(text: str) -> bool:
     classes = int(has_upper) + int(has_lower) + int(has_digit) + int(has_symbol)
     if classes >= 3 and has_symbol:
         ent = _shannon_entropy(stripped)
-        if ent >= 3.4:
+        threshold = 3.1 if len(stripped) < 14 else 3.4
+        if ent >= threshold:
             return True
     return False
 
@@ -347,6 +348,8 @@ def _read_system_clipboard(timeout: float = 1.5) -> str:
                 ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", "Get-Clipboard"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 **win_no_window_kwargs(),
             )
@@ -599,11 +602,27 @@ class ClipboardMemoryManager:
             "next_id": self._next_id,
             "entries": [e.to_dict() for e in self._entries],
         }
+        content = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
         tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        _chmod_private(tmp)
-        os.replace(tmp, target)
-        _chmod_private(target)
+        try:
+            if os.name == "posix":
+                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+            else:
+                tmp.write_text(content, encoding="utf-8")
+            os.replace(tmp, target)
+            _chmod_private(target)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         self._last_mtime_ns = self._stat_mtime_ns()
         self._disk_writes += 1
 
@@ -673,8 +692,8 @@ class ClipboardMemoryManager:
                 text=sanitized,
                 sha256=raw_hash,
                 kind=kind,
-                app_name=(app_name or "").strip(),
-                window_title=(window_title or "").strip()[:160],
+                app_name=redact_secrets((app_name or "").strip()),
+                window_title=redact_secrets((window_title or "").strip())[:160],
                 copied_at=now,
                 urls=urls,
             )

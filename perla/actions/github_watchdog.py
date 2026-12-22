@@ -365,6 +365,57 @@ class GitHubWatchdog:
         ok_http, data_http = self._fetch_via_urllib(api_path, rem_after)
         return data_http if ok_http else None
 
+    def _fetch_snapshot_with_stats(
+        self,
+        *,
+        include_runs: bool = True,
+        include_prs: bool = True,
+    ) -> tuple[list[str], list[FailedWorkflowRun], list[OpenPullRequest], int, int]:
+        """Fetch failed CI runs (last 24h) and open PRs with succeeded/failed endpoint counters."""
+        if not self.enabled:
+            return ([], [], [], 0, 0)
+        repos = self.resolve_repos()
+        if not repos:
+            return ([], [], [], 0, 0)
+
+        now = self._now_utc()
+        deadline = time.monotonic() + self.timeout_seconds
+        failed_runs: list[FailedWorkflowRun] = []
+        open_prs: list[OpenPullRequest] = []
+        succeeded_calls = 0
+        failed_calls = 0
+
+        for repo in repos:
+            if include_runs:
+                if time.monotonic() >= deadline:
+                    failed_calls += 1
+                else:
+                    runs_payload = self._fetch_endpoint(repo, "actions/runs", deadline)
+                    if runs_payload is not None:
+                        succeeded_calls += 1
+                        failed_runs.extend(
+                            _extract_failed_runs(
+                                repo,
+                                runs_payload,
+                                now=now,
+                                lookback_hours=self.lookback_hours,
+                            )
+                        )
+                    else:
+                        failed_calls += 1
+            if include_prs:
+                if time.monotonic() >= deadline:
+                    failed_calls += 1
+                else:
+                    prs_payload = self._fetch_endpoint(repo, "pulls", deadline)
+                    if prs_payload is not None:
+                        succeeded_calls += 1
+                        open_prs.extend(_extract_open_prs(repo, prs_payload))
+                    else:
+                        failed_calls += 1
+
+        return (repos, failed_runs, open_prs, succeeded_calls, failed_calls)
+
     def fetch_snapshot(
         self,
         *,
@@ -372,50 +423,25 @@ class GitHubWatchdog:
         include_prs: bool = True,
     ) -> tuple[list[str], list[FailedWorkflowRun], list[OpenPullRequest]]:
         """Fetch failed CI runs (last 24h) and open PRs across all valid repos within one shared deadline."""
-        if not self.enabled:
-            return ([], [], [])
-        repos = self.resolve_repos()
-        if not repos:
-            return ([], [], [])
-
-        now = self._now_utc()
-        deadline = time.monotonic() + self.timeout_seconds
-        failed_runs: list[FailedWorkflowRun] = []
-        open_prs: list[OpenPullRequest] = []
-
-        for repo in repos:
-            if time.monotonic() >= deadline:
-                break
-            if include_runs:
-                runs_payload = self._fetch_endpoint(repo, "actions/runs", deadline)
-                if runs_payload is not None:
-                    failed_runs.extend(
-                        _extract_failed_runs(
-                            repo,
-                            runs_payload,
-                            now=now,
-                            lookback_hours=self.lookback_hours,
-                        )
-                    )
-            if time.monotonic() >= deadline:
-                break
-            if include_prs:
-                prs_payload = self._fetch_endpoint(repo, "pulls", deadline)
-                if prs_payload is not None:
-                    open_prs.extend(_extract_open_prs(repo, prs_payload))
-
+        repos, failed_runs, open_prs, _succeeded, _failed = self._fetch_snapshot_with_stats(
+            include_runs=include_runs,
+            include_prs=include_prs,
+        )
         return (repos, failed_runs, open_prs)
 
     def build_briefing_summary(self) -> str:
-        """Return empty string if unconfigured/clean, or a crisp 1-sentence Hinglish Morning Briefing alert."""
+        """Return empty string if unconfigured/unreachable/clean, or a crisp 1-sentence Hinglish Morning Briefing alert."""
         if not self.enabled:
             return ""
         repos = self.resolve_repos()
         if not repos:
             return ""
 
-        _, failed_runs, open_prs = self.fetch_snapshot(include_runs=True, include_prs=True)
-        if not failed_runs and not open_prs:
+        _, failed_runs, open_prs, succeeded_calls, _failed_calls = self._fetch_snapshot_with_stats(
+            include_runs=True,
+            include_prs=True,
+        )
+        if succeeded_calls == 0 or (not failed_runs and not open_prs):
             return ""
 
         parts: list[str] = []
@@ -442,20 +468,40 @@ class GitHubWatchdog:
             "PERLA_GITHUB_REPOS=owner/repo set karo."
         )
 
-    def _format_failed_runs(self, repos: list[str], failed_runs: list[FailedWorkflowRun]) -> str:
+    def _format_unreachable(self, repos: list[str]) -> str:
+        return (
+            f"GitHub API abhi unreachable hai ({len(repos)} repo check nahi ho paye — "
+            "internet, gh auth, ya GITHUB_TOKEN check karo)."
+        )
+
+    def _format_failed_runs(
+        self,
+        repos: list[str],
+        failed_runs: list[FailedWorkflowRun],
+        *,
+        failed_calls: int = 0,
+    ) -> str:
+        note = f" ({failed_calls} API call fail hui)" if failed_calls > 0 else ""
         if not failed_runs:
-            return f"Pichle 24 ghante mein koi failed workflow nahi mila ({len(repos)} repo checked)."
-        lines = [f"Failed CI workflows (last 24h, {len(failed_runs)}):"]
+            return f"Pichle 24 ghante mein koi failed workflow nahi mila ({len(repos)} repo checked){note}."
+        lines = [f"Failed CI workflows (last 24h, {len(failed_runs)}){note}:"]
         for run in failed_runs[:6]:
             br = f" [{run.branch}]" if run.branch else ""
             num = f" #{run.run_number}" if run.run_number is not None else ""
             lines.append(f"- {run.repo}: {run.name}{num}{br}")
         return redact_secrets("\n".join(lines))
 
-    def _format_open_prs(self, repos: list[str], open_prs: list[OpenPullRequest]) -> str:
+    def _format_open_prs(
+        self,
+        repos: list[str],
+        open_prs: list[OpenPullRequest],
+        *,
+        failed_calls: int = 0,
+    ) -> str:
+        note = f" ({failed_calls} API call fail hui)" if failed_calls > 0 else ""
         if not open_prs:
-            return f"Abhi koi open PR nahi hai ({len(repos)} repo checked)."
-        lines = [f"Open PRs ({len(open_prs)}):"]
+            return f"Abhi koi open PR nahi hai ({len(repos)} repo checked){note}."
+        lines = [f"Open PRs ({len(open_prs)}){note}:"]
         for pr in open_prs[:6]:
             draft_tag = " [draft]" if pr.draft else ""
             author_tag = f" by {pr.author}" if pr.author else ""
@@ -467,8 +513,15 @@ class GitHubWatchdog:
         repos: list[str],
         failed_runs: list[FailedWorkflowRun],
         open_prs: list[OpenPullRequest],
+        *,
+        failed_calls: int = 0,
     ) -> str:
         if not failed_runs and not open_prs:
+            if failed_calls > 0:
+                return (
+                    f"GitHub partial status ({len(repos)} repo): koi failed CI ya open PR nahi mila, "
+                    f"lekin {failed_calls} API call(s) fail hui."
+                )
             return f"GitHub sab green hai! {len(repos)} repo mein koi failed CI ya open PR nahi hai."
         parts: list[str] = []
         if failed_runs:
@@ -481,6 +534,8 @@ class GitHubWatchdog:
             parts.append(f"{len(open_prs)} open PR(s) (top: {top_pr.repo} #{top_pr.number} {top_pr.title[:50]})")
         else:
             parts.append("0 open PRs")
+        if failed_calls > 0:
+            parts.append(f"{failed_calls} API call(s) failed")
         return redact_secrets(f"GitHub status ({len(repos)} repo): " + "; ".join(parts) + ".")
 
     def handle(self, text: str, *, source: str = "voice") -> GitHubCommandResult:
@@ -497,18 +552,28 @@ class GitHubWatchdog:
                     action="failed_workflows",
                     message="GitHub Watchdog abhi config mein disabled hai.",
                 )
-            repos, failed_runs, _ = self.fetch_snapshot(include_runs=True, include_prs=False)
+            repos, failed_runs, _, succeeded_calls, failed_calls = self._fetch_snapshot_with_stats(
+                include_runs=True,
+                include_prs=False,
+            )
             if not repos:
                 return GitHubCommandResult(
                     matched=True,
                     action="failed_workflows",
                     message=self._format_unconfigured(),
                 )
+            if succeeded_calls == 0:
+                return GitHubCommandResult(
+                    matched=True,
+                    action="failed_workflows",
+                    title="Perla · GitHub CI",
+                    message=self._format_unreachable(repos),
+                )
             return GitHubCommandResult(
                 matched=True,
                 action="failed_workflows",
                 title="Perla · GitHub CI",
-                message=self._format_failed_runs(repos, failed_runs),
+                message=self._format_failed_runs(repos, failed_runs, failed_calls=failed_calls),
             )
 
         if _OPEN_PRS_CMD_RE.match(clean):
@@ -518,18 +583,28 @@ class GitHubWatchdog:
                     action="open_prs",
                     message="GitHub Watchdog abhi config mein disabled hai.",
                 )
-            repos, _, open_prs = self.fetch_snapshot(include_runs=False, include_prs=True)
+            repos, _, open_prs, succeeded_calls, failed_calls = self._fetch_snapshot_with_stats(
+                include_runs=False,
+                include_prs=True,
+            )
             if not repos:
                 return GitHubCommandResult(
                     matched=True,
                     action="open_prs",
                     message=self._format_unconfigured(),
                 )
+            if succeeded_calls == 0:
+                return GitHubCommandResult(
+                    matched=True,
+                    action="open_prs",
+                    title="Perla · GitHub PRs",
+                    message=self._format_unreachable(repos),
+                )
             return GitHubCommandResult(
                 matched=True,
                 action="open_prs",
                 title="Perla · GitHub PRs",
-                message=self._format_open_prs(repos, open_prs),
+                message=self._format_open_prs(repos, open_prs, failed_calls=failed_calls),
             )
 
         if _STATUS_CMD_RE.match(clean):
@@ -539,18 +614,28 @@ class GitHubWatchdog:
                     action="status",
                     message="GitHub Watchdog abhi config mein disabled hai.",
                 )
-            repos, failed_runs, open_prs = self.fetch_snapshot(include_runs=True, include_prs=True)
+            repos, failed_runs, open_prs, succeeded_calls, failed_calls = self._fetch_snapshot_with_stats(
+                include_runs=True,
+                include_prs=True,
+            )
             if not repos:
                 return GitHubCommandResult(
                     matched=True,
                     action="status",
                     message=self._format_unconfigured(),
                 )
+            if succeeded_calls == 0:
+                return GitHubCommandResult(
+                    matched=True,
+                    action="status",
+                    title="Perla · GitHub Status",
+                    message=self._format_unreachable(repos),
+                )
             return GitHubCommandResult(
                 matched=True,
                 action="status",
                 title="Perla · GitHub Status",
-                message=self._format_combined_status(repos, failed_runs, open_prs),
+                message=self._format_combined_status(repos, failed_runs, open_prs, failed_calls=failed_calls),
             )
 
         return GitHubCommandResult(matched=False)

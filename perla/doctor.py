@@ -33,6 +33,7 @@ from perla.stt.faster_whisper_engine import (
     select_device_and_compute_type,
 )
 from perla.stt.smart_turn import SmartTurnDetector
+from perla.tts.sherpa_tts import discover_offline_tts_layout
 from perla.utils.autostart import install_autostart, uninstall_autostart
 from perla.utils.latency import LatencyProfiler
 from perla.utils.logging_manager import get_log_health
@@ -46,6 +47,32 @@ from perla.utils.model_provisioner import (
 from perla.utils.notes_timers import NotesAndTimersManager
 from perla.utils.screen import capture_screen
 from perla.vision.documents import is_sensitive_document_path
+
+
+def _check_sherpa_offline_tts(cfg: PerlaConfig) -> dict[str, Any]:
+    """Readiness check for `tts.engine: sherpa-offline` (Piper Hindi / Kokoro-82M via sherpa-onnx)."""
+    sherpa_ok = importlib.util.find_spec("sherpa_onnx") is not None
+    layout = discover_offline_tts_layout(cfg.tts.offline_model_dir)
+    if sherpa_ok and layout is not None:
+        return {
+            "name": "TTS Engine",
+            "ok": True,
+            "detail": f"Sherpa Offline Neural ({layout.kind}, {layout.model_dir.name})",
+            "fix": "",
+        }
+    if not sherpa_ok:
+        return {
+            "name": "TTS Engine",
+            "ok": False,
+            "detail": "sherpa-onnx missing for sherpa-offline TTS",
+            "fix": "uv pip install sherpa-onnx",
+        }
+    return {
+        "name": "TTS Engine",
+        "ok": False,
+        "detail": "Offline neural TTS model not provisioned",
+        "fix": "perla-doctor --setup-models --models offline-tts",
+    }
 
 
 def _check_apple_foundation_models(base_dir: Path) -> dict[str, Any]:
@@ -790,7 +817,7 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
             }
         )
 
-        # 6. TTS engine (Edge TTS / Kokoro)
+        # 6. TTS engine (Edge TTS / Kokoro / Sherpa Offline)
         tts_engine = cfg.tts.engine.lower()
         if tts_engine == "kokoro":
             m_ok = (base_dir / "models" / "kokoro-v1.0.onnx").is_file()
@@ -806,6 +833,8 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
                     "fix": "" if m_ok else "Models auto-download on first start",
                 }
             )
+        elif tts_engine in ("sherpa", "sherpa-offline", "sherpa_offline"):
+            checks.append(_check_sherpa_offline_tts(cfg))
         else:
             edge_mod_ok = importlib.util.find_spec("edge_tts") is not None
             ff_ok = bool(shutil.which("ffmpeg"))
@@ -977,6 +1006,8 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
                 "fix": "" if m_ok else "Models auto-download on first start",
             }
         )
+    elif tts_engine in ("sherpa", "sherpa-offline", "sherpa_offline"):
+        checks.append(_check_sherpa_offline_tts(cfg))
     else:
         checks.append(
             {

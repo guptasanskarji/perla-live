@@ -22,6 +22,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import os
+import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -97,6 +98,7 @@ class PluginManager:
         self._lock = threading.RLock()
         self._plugins: list[LoadedPlugin] = []
         self._load_errors: list[dict[str, str]] = []
+        self._loaded_module_names: list[str] = []
         self._load_counter: int = 0
         if auto_load:
             self.reload()
@@ -120,14 +122,27 @@ class PluginManager:
         with self._lock:
             return [p.to_metadata() for p in self._plugins]
 
+    def unload(self) -> None:
+        """Unload all tracked plugin modules from memory and `sys.modules`."""
+        with self._lock:
+            for mod_name in self._loaded_module_names:
+                sys.modules.pop(mod_name, None)
+            self._loaded_module_names = []
+            self._plugins = []
+            self._load_errors = []
+
     def reload(self) -> list[LoadedPlugin]:
         """Discover and safely load all valid `.py` plugins from `plugins_dir`."""
         pdir = self.plugins_dir
         loaded: list[LoadedPlugin] = []
         errors: list[dict[str, str]] = []
+        new_mod_names: list[str] = []
 
         if not pdir.is_dir():
             with self._lock:
+                for old_mod in self._loaded_module_names:
+                    sys.modules.pop(old_mod, None)
+                self._loaded_module_names = []
                 self._plugins = []
                 self._load_errors = []
             return []
@@ -137,6 +152,9 @@ class PluginManager:
         except OSError as exc:
             logger.warning("Could not list plugins directory %s: %s", pdir, exc)
             with self._lock:
+                for old_mod in self._loaded_module_names:
+                    sys.modules.pop(old_mod, None)
+                self._loaded_module_names = []
                 self._plugins = []
                 self._load_errors = [{"file": str(pdir), "error": redact_secrets(str(exc))}]
             return []
@@ -162,6 +180,7 @@ class PluginManager:
             if not resolved_entry.is_file():
                 continue
 
+            mod_name = ""
             try:
                 with self._lock:
                     self._load_counter += 1
@@ -171,14 +190,18 @@ class PluginManager:
                     errors.append({"file": name, "error": "invalid_module_spec"})
                     continue
                 module = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = module
                 spec.loader.exec_module(module)
             except Exception as exc:
+                if mod_name:
+                    sys.modules.pop(mod_name, None)
                 logger.warning("Failed to load plugin '%s': %s", name, redact_secrets(str(exc)))
                 errors.append({"file": name, "error": redact_secrets(str(exc))})
                 continue
 
             handle_fn = getattr(module, "handle", None)
             if not callable(handle_fn):
+                sys.modules.pop(mod_name, None)
                 logger.warning("Skipped plugin '%s': missing callable handle(text, context)", name)
                 errors.append({"file": name, "error": "missing_handle_callable"})
                 continue
@@ -192,6 +215,7 @@ class PluginManager:
             description = str(raw_desc).strip() if isinstance(raw_desc, str) else ""
             remote_safe = bool(getattr(module, "REMOTE_SAFE", False))
 
+            new_mod_names.append(mod_name)
             loaded.append(
                 LoadedPlugin(
                     name=redact_secrets(plugin_name),
@@ -204,6 +228,9 @@ class PluginManager:
             )
 
         with self._lock:
+            for old_mod in self._loaded_module_names:
+                sys.modules.pop(old_mod, None)
+            self._loaded_module_names = new_mod_names
             self._plugins = loaded
             self._load_errors = errors
         return list(loaded)
@@ -221,8 +248,8 @@ class PluginManager:
             return PluginResult(matched=False)
 
         src = (source or "voice").strip().lower()
-        is_telegram = src == "telegram"
-        if is_telegram:
+        is_remote = src not in ("voice", "local")
+        if is_remote:
             safe, _reason = _run_remote_safety_check(clean)
             if not safe:
                 return PluginResult(matched=False)
@@ -237,7 +264,7 @@ class PluginManager:
         ctx["source"] = src
 
         for plugin in plugins:
-            if is_telegram and not plugin.remote_safe:
+            if is_remote and not plugin.remote_safe:
                 continue
             try:
                 raw_res = plugin.handle_fn(clean, dict(ctx))
@@ -255,9 +282,10 @@ class PluginManager:
             if isinstance(raw_res, PluginResult):
                 if not raw_res.matched:
                     continue
+                redacted_name = redact_secrets((raw_res.plugin_name or "").strip()) or plugin.name
                 return PluginResult(
                     matched=True,
-                    plugin_name=raw_res.plugin_name or plugin.name,
+                    plugin_name=redacted_name,
                     title=redact_secrets(raw_res.title or f"Perla · {plugin.name}"),
                     message=redact_secrets((raw_res.message or "").strip()),
                     speak=bool(raw_res.speak),

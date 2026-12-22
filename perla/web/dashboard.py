@@ -59,6 +59,7 @@ from perla.plugins import loader as plugin_loader_mod
 from perla.proactive import automations as automations_mod
 from perla.proactive.automations import PersonalAutomationManager
 from perla.rag import DEFAULT_RAG_DB_PATH, SecondBrainIndex
+from perla.tts.sherpa_tts import discover_offline_tts_layout
 from perla.tts.text_cleaner import clean_for_speech
 from perla.utils.latency import LatencyProfiler
 from perla.utils.logging_manager import SECRET_PATTERNS, redact_secrets
@@ -203,6 +204,10 @@ def _has_secret_in_document(content: str) -> bool:
     return False
 
 
+_SECRET_LINEBREAK_RE = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029\x00]+")
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
 def _chmod_private(path: Path) -> None:
     if os.name == "posix":
         try:
@@ -217,7 +222,7 @@ def _update_secrets_env_file(
     value: Optional[str],
 ) -> None:
     """Atomically set or clear a whitelisted key in `secrets.env` with `0600` permissions."""
-    if key not in ALLOWED_SECRET_KEYS:
+    if key not in ALLOWED_SECRET_KEYS or not _ENV_KEY_RE.fullmatch(key):
         raise ValueError(f"Unsupported secret key: {key}")
 
     existing_lines: list[str] = []
@@ -226,7 +231,7 @@ def _update_secrets_env_file(
 
     new_lines: list[str] = []
     replaced = False
-    clean_val = None if value is None else value.replace("\r", "").replace("\n", "").strip()
+    clean_val = None if value is None else _SECRET_LINEBREAK_RE.sub("", value).strip()
 
     for line in existing_lines:
         stripped = line.strip()
@@ -245,10 +250,25 @@ def _update_secrets_env_file(
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     content = ("\n".join(new_lines) + "\n") if new_lines else ""
-    tmp.write_text(content, encoding="utf-8")
-    _chmod_private(tmp)
-    os.replace(tmp, path)
-    _chmod_private(path)
+    try:
+        if os.name == "posix":
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+        else:
+            tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, path)
+        _chmod_private(path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _read_tasks_state(path: Path) -> dict[str, Any]:
@@ -328,6 +348,7 @@ class DashboardServer:
         self._automations: Optional[PersonalAutomationManager] = automations
         self._notes_timers: Optional[NotesAndTimersManager] = notes_timers
         self._plugins: Optional[PluginManager] = plugins
+        self._plugins_sig: Optional[tuple[Any, ...]] = None
         self._clipboard_memory: Optional[ClipboardMemoryManager] = clipboard_memory
         self._session_watcher: MultiSessionManager = (
             session_watcher
@@ -975,8 +996,7 @@ class DashboardServer:
         raw_text = str(payload.get("text") or "").strip()
         if not raw_text:
             return HTTPStatus.BAD_REQUEST, {"error": "Preview text cannot be empty."}
-        capped = raw_text[:140]
-        redacted = redact_secrets(capped)
+        redacted = redact_secrets(raw_text[:2048])[:140]
         raw_mode = str(payload.get("mode") or "normal").strip().lower()
         mode = raw_mode if raw_mode in ("normal", "brief", "study", "focus") else "normal"
         spoken_text = clean_for_speech(redacted, apply_lexicon=True)
@@ -1008,15 +1028,29 @@ class DashboardServer:
                     "error": f"Voice preview failed: {redact_secrets(str(exc))}"
                 }
 
+        eng_low = self.config.tts.engine.strip().lower()
+        if eng_low == "edge":
+            voice_label = self.config.tts.edge_voice
+        elif eng_low in ("sherpa", "sherpa-offline", "sherpa_offline"):
+            layout = discover_offline_tts_layout(self.config.tts.offline_model_dir)
+            if layout is not None:
+                voice_label = f"{layout.kind}:{layout.model_dir.name}"
+            elif self.config.tts.offline_model_dir:
+                voice_label = Path(self.config.tts.offline_model_dir).expanduser().name
+            else:
+                voice_label = "sherpa-offline (unprovisioned)"
+        elif eng_low == "qwen3":
+            voice_label = self.config.tts.qwen3_model
+        elif eng_low in ("macos", "say", "macos-say"):
+            voice_label = self.config.tts.macos_voice
+        else:
+            voice_label = self.config.tts.voice
+
         return HTTPStatus.OK, {
             "ok": True,
             "mode": mode,
             "engine": self.config.tts.engine,
-            "voice": (
-                self.config.tts.edge_voice
-                if self.config.tts.engine.lower() == "edge"
-                else self.config.tts.voice
-            ),
+            "voice": voice_label,
             "original_text": redacted,
             "spoken_text": spoken_text,
             "rate": rate,
@@ -1030,16 +1064,45 @@ class DashboardServer:
             return Path(self.paths.plugins_dir).expanduser()
         return plugin_loader_mod.DEFAULT_PLUGINS_DIR
 
+    @staticmethod
+    def _compute_plugins_dir_signature(pdir: Path) -> tuple[Any, ...]:
+        try:
+            if not pdir.is_dir():
+                return (False,)
+            dir_st = pdir.stat()
+            items: list[tuple[str, int, int]] = []
+            for entry in sorted(pdir.iterdir(), key=lambda p: p.name.lower()):
+                if entry.name.startswith("_") or entry.suffix.lower() != ".py":
+                    continue
+                try:
+                    st = entry.stat()
+                    items.append((entry.name, st.st_mtime_ns, st.st_size))
+                except OSError:
+                    items.append((entry.name, -1, -1))
+            return (True, dir_st.st_mtime_ns, tuple(items))
+        except OSError:
+            return (False,)
+
     def _get_plugins_manager(self) -> PluginManager:
         target = self._get_plugins_dir()
-        if self._plugins is not None:
-            try:
-                if self._plugins.plugins_dir.resolve(strict=False) == target.resolve(strict=False):
+        sig = self._compute_plugins_dir_signature(target)
+        with self._lock:
+            if self._plugins is not None:
+                same_dir = False
+                try:
+                    same_dir = self._plugins.plugins_dir.resolve(strict=False) == target.resolve(strict=False)
+                except OSError:
+                    same_dir = self._plugins.plugins_dir == target
+                if same_dir:
+                    if self._plugins_sig is None:
+                        self._plugins_sig = sig
+                    elif self._plugins_sig != sig:
+                        self._plugins.reload()
+                        self._plugins_sig = sig
                     return self._plugins
-            except OSError:
-                if self._plugins.plugins_dir == target:
-                    return self._plugins
-        return PluginManager(plugins_dir=target)
+            self._plugins = PluginManager(plugins_dir=target)
+            self._plugins_sig = sig
+            return self._plugins
 
     def _get_plugins(self) -> dict[str, Any]:
         mgr = self._get_plugins_manager()

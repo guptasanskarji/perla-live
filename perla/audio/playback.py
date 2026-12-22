@@ -1222,18 +1222,22 @@ class AudioPlayback:
             if not used_stream:
                 logger.debug("OutputStream unavailable (%s), falling back to play_async", exc)
                 # Collect any remaining chunks for fallback playback
-                for item in chunk_iter:
-                    if _aborted():
-                        return False
-                    if isinstance(item, tuple) and len(item) >= 2:
-                        raw_samples, item_sr = item[0], max(1, int(item[1]))
-                    elif isinstance(item, tuple):
-                        raw_samples, item_sr = item[0], active_sr
-                    else:
-                        raw_samples, item_sr = item, active_sr
-                    arr = _to_float32(raw_samples).reshape(-1)
-                    if arr.size > 0:
-                        fallback_chunks.append((arr, item_sr))
+                try:
+                    for item in chunk_iter:
+                        if _aborted():
+                            return False
+                        if isinstance(item, tuple) and len(item) >= 2:
+                            raw_samples, item_sr = item[0], max(1, int(item[1]))
+                        elif isinstance(item, tuple):
+                            raw_samples, item_sr = item[0], active_sr
+                        else:
+                            raw_samples, item_sr = item, active_sr
+                        arr = _to_float32(raw_samples).reshape(-1)
+                        if arr.size > 0:
+                            fallback_chunks.append((arr, item_sr))
+                except Exception as iter_exc:
+                    logger.warning("Streaming PCM chunk iterator failed during fallback: %s", iter_exc)
+                    return False
                 if fallback_chunks:
                     return self._fallback_play_chunks(
                         fallback_chunks,
@@ -1244,7 +1248,7 @@ class AudioPlayback:
                         call_stop_event=call_stop_event,
                         my_gen=my_gen,
                     )
-                return True
+                return False
             logger.warning("Streaming PCM playback error: %s", exc)
             return False
         finally:
