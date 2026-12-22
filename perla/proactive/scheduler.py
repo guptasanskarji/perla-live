@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -69,7 +70,6 @@ _IMPORTANT_OVERRIDE_HINTS: tuple[str, ...] = (
     "offer",
     "urgent",
     "payment",
-    "otp",
     "receipt",
 )
 
@@ -125,13 +125,20 @@ def fetch_important_gmail_summary(
     mcp_config_path: Optional[str | Path] = None,
     *,
     timeout: float = 8.0,
+    secrets_path: Optional[Path] = None,
 ) -> str:
-    """Optionally query a configured Gmail MCP server for today's important emails.
+    """Optionally query ONLY a single configured Gmail MCP server for today's important emails.
 
     Returns an empty string immediately if no Gmail-capable MCP server is enabled locally.
-    Never raises or blocks Morning Briefing on missing auth/network errors.
+    Never boots unrelated MCP servers and enforces one shared monotonic deadline across all calls.
     """
-    from perla.mcp.client import DEFAULT_MCP_CONFIG_PATH, MCPManager, load_mcp_server_configs
+    from perla.mcp.client import (
+        DEFAULT_MCP_CONFIG_PATH,
+        MCPStdioClient,
+        _expand_env_map,
+        format_mcp_call_result,
+        load_mcp_server_configs,
+    )
 
     cfg_path = (
         Path(mcp_config_path).expanduser()
@@ -145,27 +152,64 @@ def fetch_important_gmail_summary(
     except Exception:
         return ""
 
-    email = ""
-    has_gmail_server = False
-    srv_iter = configs.values() if isinstance(configs, dict) else configs
-    for srv in srv_iter:
-        if getattr(srv, "disabled", False):
-            continue
+    gmail_cfg = None
+    srv_list = [
+        srv
+        for srv in (configs.values() if isinstance(configs, dict) else configs)
+        if not getattr(srv, "disabled", False)
+    ]
+    for srv in srv_list:
         name_low = srv.name.lower()
-        args_low = " ".join(srv.args).lower()
-        if "gmail" in name_low or "gmail" in args_low or "google-workspace" in name_low:
-            has_gmail_server = True
-            email = str((srv.env or {}).get("USER_GOOGLE_EMAIL") or "").strip()
+        if "gmail" in name_low or "google-workspace" in name_low:
+            gmail_cfg = srv
             break
-    if not has_gmail_server:
+    if gmail_cfg is None:
+        for srv in srv_list:
+            if any(
+                ("gmail" in Path(a).name.lower())
+                if os.path.isabs(a)
+                else ("gmail" in a.lower())
+                for a in srv.args
+            ):
+                gmail_cfg = srv
+                break
+    if gmail_cfg is None:
         return ""
 
-    mgr = MCPManager(config_path=cfg_path)
+    expanded_env = _expand_env_map(gmail_cfg.env or {}, secrets_path=secrets_path)
+    email = str(
+        expanded_env.get("USER_GOOGLE_EMAIL")
+        or os.environ.get("USER_GOOGLE_EMAIL")
+        or ""
+    ).strip()
+
+    deadline = time.monotonic() + max(2.0, float(timeout))
+
+    def _remaining() -> float:
+        return deadline - time.monotonic()
+
+    client = MCPStdioClient(gmail_cfg, secrets_path=secrets_path)
     try:
-        tools = mgr.discover_tools()
-        search_tool = next((t for t in tools if t.name == "search_gmail_messages"), None)
-        batch_tool = next((t for t in tools if t.name == "get_gmail_messages_content_batch"), None)
-        if search_tool is None or batch_tool is None:
+        rem = _remaining()
+        if rem <= 0.0:
+            return ""
+        client.start(timeout=rem)
+
+        rem = _remaining()
+        if rem <= 0.0:
+            return ""
+        raw_tools = client.list_tools(timeout=rem)
+        tool_names = {
+            str(t.get("name") or "").strip() for t in raw_tools if isinstance(t, dict)
+        }
+        if (
+            "search_gmail_messages" not in tool_names
+            or "get_gmail_messages_content_batch" not in tool_names
+        ):
+            return ""
+
+        rem = _remaining()
+        if rem <= 0.0:
             return ""
         search_args: dict[str, Any] = {
             "query": "newer_than:1d in:inbox -category:promotions -category:social",
@@ -173,21 +217,24 @@ def fetch_important_gmail_summary(
         }
         if email:
             search_args["user_google_email"] = email
-        raw_search = mgr.call_tool(
-            search_tool.server_name, search_tool.name, search_args, timeout=timeout
-        )
+        raw_search_res = client.call_tool("search_gmail_messages", search_args, timeout=rem)
+        raw_search = format_mcp_call_result(raw_search_res)
         if not raw_search or "ACTION REQUIRED" in raw_search or raw_search.startswith("MCP tool error"):
             return ""
         msg_ids = re.findall(r"Message ID:\s*([0-9a-fA-F]+)", raw_search)
         if not msg_ids:
             return "Aaj koi urgent mail nahi aaya."
 
+        rem = _remaining()
+        if rem <= 0.0:
+            return ""
         batch_args: dict[str, Any] = {"message_ids": msg_ids[:8], "format": "metadata"}
         if email:
             batch_args["user_google_email"] = email
-        raw_meta = mgr.call_tool(
-            batch_tool.server_name, batch_tool.name, batch_args, timeout=timeout
+        raw_meta_res = client.call_tool(
+            "get_gmail_messages_content_batch", batch_args, timeout=rem
         )
+        raw_meta = format_mcp_call_result(raw_meta_res)
         if not raw_meta or raw_meta.startswith("MCP tool error"):
             return ""
         important = _parse_and_filter_important_gmail(raw_meta, max_items=3)
@@ -199,7 +246,7 @@ def fetch_important_gmail_summary(
         logger.debug("Morning briefing Gmail check skipped: %s", exc)
         return ""
     finally:
-        mgr.close()
+        client.close()
 
 _MORNING_BRIEFING_RE = re.compile(
     r"^(?:please\s+|perla\s+)?"
@@ -330,6 +377,7 @@ class ProactiveScheduler:
         self._session_start_epoch: float = self._now().timestamp()
         self._last_activity_epoch: float = self._session_start_epoch
         self._user_interacted_today: bool = False
+        self._morning_briefing_inflight: bool = False
         self._state: dict[str, Any] = self._load_state()
 
     def _now(self) -> datetime:
@@ -519,6 +567,19 @@ class ProactiveScheduler:
 
         return " ".join(sections)
 
+    def should_trigger_morning_briefing(self, *, now: Optional[datetime] = None) -> bool:
+        """Fast non-blocking check indicating whether the daily Morning Briefing is eligible right now."""
+        ref_now = now or self._now()
+        today_str = ref_now.strftime("%Y-%m-%d")
+        with self._lock:
+            if not self.enabled or not self.morning_briefing:
+                return False
+            if self._morning_briefing_inflight:
+                return False
+            if ref_now.hour < self.morning_start_hour:
+                return False
+            return self._state.get("last_morning_briefing_date") != today_str
+
     def trigger_morning_briefing(
         self,
         *,
@@ -536,19 +597,27 @@ class ProactiveScheduler:
                     return None
                 if self._state.get("last_morning_briefing_date") == today_str:
                     return None
+                if self._morning_briefing_inflight:
+                    return None
+                self._morning_briefing_inflight = True
 
-        msg = self.build_morning_briefing(now=ref_now)
-        note = self._dispatch(
-            "morning_briefing",
-            "Perla · Morning Briefing",
-            msg,
-            force_speak=force,
-        )
-        if note is not None or force:
-            with self._lock:
-                self._state["last_morning_briefing_date"] = today_str
-                self._save_state_locked()
-        return note
+        try:
+            msg = self.build_morning_briefing(now=ref_now)
+            note = self._dispatch(
+                "morning_briefing",
+                "Perla · Morning Briefing",
+                msg,
+                force_speak=force,
+            )
+            if note is not None or force:
+                with self._lock:
+                    self._state["last_morning_briefing_date"] = today_str
+                    self._save_state_locked()
+            return note
+        finally:
+            if not force:
+                with self._lock:
+                    self._morning_briefing_inflight = False
 
     # ------------------------------------------------------------------
     # 2. 5-Minute Pre-Meeting / Upcoming Reminder Nudge
@@ -597,8 +666,13 @@ class ProactiveScheduler:
     # 3. Deep-Work Break Coach
     # ------------------------------------------------------------------
 
-    def record_user_activity(self, *, now: Optional[datetime] = None) -> Optional[ProactiveNotification]:
-        """Record active user interaction; triggers first-of-day Morning Briefing when eligible."""
+    def record_user_activity(
+        self,
+        *,
+        now: Optional[datetime] = None,
+        trigger_briefing: bool = True,
+    ) -> Optional[ProactiveNotification]:
+        """Record active user interaction; optionally triggers first-of-day Morning Briefing when eligible."""
         ref_now = now or self._now()
         now_ts = ref_now.timestamp()
         with self._lock:
@@ -607,7 +681,7 @@ class ProactiveScheduler:
                 self._session_start_epoch = now_ts
             self._last_activity_epoch = now_ts
             self._user_interacted_today = True
-        if self.enabled and self.morning_briefing:
+        if trigger_briefing and self.enabled and self.morning_briefing:
             return self.trigger_morning_briefing(force=False, now=ref_now)
         return None
 

@@ -28,7 +28,7 @@ import time
 import urllib.parse
 from collections import deque
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any, Callable, Optional
 
 from perla.gateway.claude_watcher import (
@@ -390,11 +390,29 @@ class _WatchedSessionHandle:
     last_summary: str = ""
 
 
+def _sqlite_readonly_uri(db_path: Path | PurePath | str) -> str:
+    """Build a cross-platform SQLite read-only URI (`?mode=ro`) safe on POSIX and Windows."""
+    if isinstance(db_path, Path):
+        return f"{db_path.resolve().as_uri()}?mode=ro"
+    if isinstance(db_path, PurePath):
+        if db_path.is_absolute():
+            return f"{db_path.as_uri()}?mode=ro"
+        quoted = urllib.parse.quote(db_path.as_posix(), safe="/:")
+        return f"file:{quoted}?mode=ro"
+    return f"{Path(str(db_path)).resolve().as_uri()}?mode=ro"
+
+
 def _is_agy_print_timeout(returncode: int, stdout: str, stderr: str) -> bool:
-    """Detect `agy --print` print-timeout exit code or stderr/stdout markers."""
-    if int(returncode) == 3:
+    """Detect `agy --print` print-timeout exit code or stderr/short-stdout markers."""
+    rc = int(returncode)
+    if rc == 3:
         return True
-    combined = f"{stdout}\n{stderr}".lower()
+    if rc == 0:
+        return False
+    err_low = (stderr or "").lower()
+    out_str = (stdout or "").strip()
+    short_out_low = out_str.lower() if len(out_str) <= 600 else ""
+    combined = f"{err_low}\n{short_out_low}"
     return (
         "deadline_exceeded" in combined
         or "print_timeout" in combined
@@ -791,8 +809,7 @@ class MultiSessionManager:
             return {}
         conn: Optional[sqlite3.Connection] = None
         try:
-            quoted = urllib.parse.quote(str(db_path), safe="/:")
-            conn = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True, timeout=0.5)
+            conn = sqlite3.connect(_sqlite_readonly_uri(db_path), uri=True, timeout=0.5)
             cur = conn.execute(
                 "SELECT conversation_id, title, parent_conversation_id, nesting_depth, status "
                 "FROM conversation_summaries"
@@ -2052,13 +2069,31 @@ class MultiSessionManager:
                 live_fn = self._live_agy_responder
             if live_id and target.session_id == live_id and live_fn is not None:
                 try:
-                    try:
-                        ok, reply = live_fn(clean_prompt, timeout=eff_timeout)
-                    except TypeError:
+                    if cancel_event is not None:
                         try:
-                            ok, reply = live_fn(clean_prompt, eff_timeout)
+                            ok, reply = live_fn(
+                                clean_prompt,
+                                timeout=eff_timeout,
+                                cancel_event=cancel_event,
+                            )
                         except TypeError:
-                            ok, reply = live_fn(clean_prompt)
+                            try:
+                                ok, reply = live_fn(clean_prompt, timeout=eff_timeout)
+                            except TypeError:
+                                try:
+                                    ok, reply = live_fn(clean_prompt, eff_timeout)
+                                except TypeError:
+                                    ok, reply = live_fn(clean_prompt)
+                    else:
+                        try:
+                            ok, reply = live_fn(clean_prompt, timeout=eff_timeout)
+                        except TypeError:
+                            try:
+                                ok, reply = live_fn(clean_prompt, eff_timeout)
+                            except TypeError:
+                                ok, reply = live_fn(clean_prompt)
+                    if cancel_event is not None and cancel_event.is_set():
+                        return (False, "Session prompt cancelled.")
                     clean_reply = redact_secrets(str(reply or "").strip())
                     if ok and clean_reply:
                         return (True, clean_reply)

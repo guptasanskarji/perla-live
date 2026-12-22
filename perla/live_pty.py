@@ -313,6 +313,7 @@ _SUPERSEDE_FILLER_WORDS: frozenset[str] = frozenset(
         "yep",
         "yes",
         "yup",
+        "no",
         "nah",
         "nope",
         "hey",
@@ -652,6 +653,7 @@ _SLEEP_LEADING_SINGLE_PREFIXES: frozenset[str] = frozenset(
         "han",
         "accha",
         "acha",
+        "actually",
     }
 )
 
@@ -1592,8 +1594,8 @@ class PerlaLivePTY:
                     (getattr(self, "_stop_event", None) is not None and self._stop_event.is_set())
                     or (getattr(self, "_muted_event", None) is not None and self._muted_event.is_set())
                     or (
-                        getattr(self, "_speaking_event", None) is not None
-                        and self._speaking_event.is_set()
+                        getattr(self, "_is_speaking", None) is not None
+                        and self._is_speaking.is_set()
                     )
                     or (
                         getattr(self, "_follow_up_event", None) is not None
@@ -1796,6 +1798,25 @@ class PerlaLivePTY:
             self._clear_inflight_query()
         if not self._muted_event.is_set():
             self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}"')
+
+    def _restore_inflight_hud(self) -> None:
+        """Restore Thinking HUD after dropping noise while a query is still in-flight."""
+        if self._stop_event.is_set() or self._muted_event.is_set():
+            return
+        if self._has_inflight_query():
+            with self._inflight_lock:
+                inflight_q = (self._inflight_query or "").strip()
+            self._hud(
+                "processing",
+                "Perla · Thinking...",
+                inflight_q[:80] or "Working on your request...",
+            )
+        else:
+            self._hud(
+                "idle",
+                "Perla · Ready",
+                f'Say "{self.config.wake.phrase.title()}" · ⌥Space talk',
+            )
 
     def _has_inflight_query(self) -> bool:
         """Return True when a prior LLM query is still in-flight & unanswered within the supersede window."""
@@ -2375,11 +2396,30 @@ class PerlaLivePTY:
         self._turn_sent_ts = time.monotonic()
         self._inject_prompt(prompt)
 
+    def _trigger_morning_briefing_async(self) -> None:
+        """Run first-of-day Morning Briefing on a tracked daemon thread so voice turns stay 0ms non-blocking."""
+        if self._stop_event.is_set():
+            return
+
+        def _run() -> None:
+            if self._stop_event.is_set():
+                return
+            try:
+                self.proactive.trigger_morning_briefing(force=False)
+            except Exception as exc:
+                logger.debug("Async morning briefing trigger failed: %s", exc)
+
+        t = threading.Thread(target=_run, name="perla-morning-briefing", daemon=True)
+        self._register_worker_thread(t)
+        t.start()
+
     def _dispatch_user_query(self, text: str, stt_ms: Optional[float] = None) -> None:
         """Route user speech: instant local commands (~1ms) -> screen -> fast context -> live LLM PTY."""
         try:
             if self.proactive.is_running:
-                self.proactive.record_user_activity()
+                self.proactive.record_user_activity(trigger_briefing=False)
+                if self.proactive.should_trigger_morning_briefing():
+                    self._trigger_morning_briefing_async()
             t0 = time.monotonic()
             cmd_res = self.commands.handle(text)
             if cmd_res.matched:
@@ -2777,23 +2817,47 @@ class PerlaLivePTY:
                 return False
         return True
 
-    def dispatch_remote_agy_query(self, text: str, timeout: float = 90.0) -> tuple[bool, str]:
+    def dispatch_remote_agy_query(
+        self,
+        text: str,
+        timeout: float = 90.0,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> tuple[bool, str]:
         """Thread-safe remote query injector routing a Telegram turn into the live `agy` PTY.
 
         Serializes concurrent remote queries via ``self._remote_agy_lock``, captures the next
         ``PLANNER_RESPONSE`` from ``transcript.jsonl`` without enqueuing laptop speaker TTS,
-        and returns ``(False, reason)`` on timeout/unavailability so Telegram falls back to Brain.
+        supports cooperative cancellation via ``cancel_event``, and returns ``(False, reason)``
+        on timeout/cancel/unavailability so Telegram falls back or terminates promptly.
         """
         clean = _sanitize_pty_prompt(text)
         if not clean:
             return (False, "Empty query")
+        if cancel_event is not None and cancel_event.is_set():
+            return (False, "agy query cancelled")
         if not self._is_agy_pty_active():
             return (False, "agy PTY not active")
         if self._resolve_agy_transcript_path() is None:
             return (False, "agy transcript path not configured")
 
         eff_timeout = max(0.1, float(timeout))
-        with self._remote_agy_lock:
+        deadline = time.monotonic() + eff_timeout
+        acquired = False
+        while not self._stop_event.is_set():
+            if cancel_event is not None and cancel_event.is_set():
+                return (False, "agy query cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return (False, "agy session timeout/unavailable")
+            if self._remote_agy_lock.acquire(timeout=min(0.1, remaining)):
+                acquired = True
+                break
+        if not acquired:
+            return (False, "agy session shutting down")
+
+        try:
+            if cancel_event is not None and cancel_event.is_set():
+                return (False, "agy query cancelled")
             if not self._is_agy_pty_active():
                 return (False, "agy PTY not active")
 
@@ -2802,14 +2866,17 @@ class PerlaLivePTY:
                 self._remote_reply_event.clear()
                 self._remote_reply_active = True
 
+            cancelled = False
             try:
                 # Subtle non-intrusive HUD indicator (no laptop speaker audio!)
                 self._hud("thinking", "Perla · Telegram → agy", clean[:80])
                 self._inject_prompt(f"[Telegram] {clean}")
 
-                deadline = time.monotonic() + eff_timeout
                 got_reply = False
                 while not self._stop_event.is_set():
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.0:
                         break
@@ -2831,7 +2898,11 @@ class PerlaLivePTY:
             finally:
                 with self._remote_reply_lock:
                     self._remote_reply_active = False
+                    self._remote_reply_text = ""
+                    self._remote_reply_event.clear()
 
+            if cancelled or (cancel_event is not None and cancel_event.is_set()):
+                return (False, "agy query cancelled")
             if self._stop_event.is_set():
                 return (False, "agy session shutting down")
             if not got_reply or not reply or is_agy_failure_response(reply):
@@ -2840,6 +2911,8 @@ class PerlaLivePTY:
             if not self._muted_event.is_set():
                 self._hud("idle", "Perla · Ready", "Telegram replied via agy")
             return (True, reply)
+        finally:
+            self._remote_agy_lock.release()
 
     def _inject_prompt(self, text: str) -> None:
         """Type spoken text directly into the live `agy`/`claude` PTY or dispatch to StandaloneBrain."""
@@ -4446,6 +4519,7 @@ class PerlaLivePTY:
                             )
                             query_stt_ms = fin_ms + (time.monotonic() - stt_t0) * 1000.0
                             if not query:
+                                self._restore_inflight_hud()
                                 continue
                             if is_inflight_cancel_or_sleep(query):
                                 self._abort_inflight_and_sleep()
@@ -4455,6 +4529,7 @@ class PerlaLivePTY:
                                 self._last_spoken_text,
                                 time.monotonic() - self._last_spoken_at,
                             ):
+                                self._restore_inflight_hud()
                                 continue
                             w_matched, w_rem = match_wake_phrase(
                                 query, phrase=wake_cfg.phrase, aliases=wake_cfg.aliases
@@ -4462,6 +4537,7 @@ class PerlaLivePTY:
                             if w_matched:
                                 query = w_rem
                             if not query:
+                                self._restore_inflight_hud()
                                 continue
                             if is_inflight_cancel_or_sleep(query):
                                 self._abort_inflight_and_sleep()
@@ -4473,6 +4549,7 @@ class PerlaLivePTY:
                                     "Dropped non-substantive in-flight fragment: %r",
                                     query,
                                 )
+                                self._restore_inflight_hud()
                                 continue
                             self._dispatch_user_query(query, stt_ms=query_stt_ms)
                             continue
@@ -4511,11 +4588,10 @@ class PerlaLivePTY:
                             ):
                                 continue
                         if kws_res.action == "sleep":
-                            self._clear_inflight_query()
-                            self._follow_up_event.clear()
+                            self._abort_inflight_and_sleep()
                         else:
                             self.trigger_stop_now()
-                        self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}"')
+                            self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}"')
                         continue
                     if not is_using_builtin_speakers():
                         self.cues.play_wake(blocking=False)
@@ -4609,6 +4685,7 @@ class PerlaLivePTY:
                     )
                     query_stt_ms = fin_ms + (time.monotonic() - stt_t0) * 1000.0
                     if not query:
+                        self._restore_inflight_hud()
                         continue
                     if is_inflight_cancel_or_sleep(query):
                         self._abort_inflight_and_sleep()
@@ -4618,6 +4695,7 @@ class PerlaLivePTY:
                         self._last_spoken_text,
                         time.monotonic() - self._last_spoken_at,
                     ):
+                        self._restore_inflight_hud()
                         continue
                     w_matched, w_rem = match_wake_phrase(
                         query, phrase=wake_cfg.phrase, aliases=wake_cfg.aliases
@@ -4625,6 +4703,7 @@ class PerlaLivePTY:
                     if w_matched:
                         query = w_rem
                     if not query:
+                        self._restore_inflight_hud()
                         continue
                     if is_inflight_cancel_or_sleep(query):
                         self._abort_inflight_and_sleep()
@@ -4636,6 +4715,7 @@ class PerlaLivePTY:
                             "Dropped non-substantive in-flight fragment: %r",
                             query,
                         )
+                        self._restore_inflight_hud()
                         continue
                     self._dispatch_user_query(query, stt_ms=query_stt_ms)
                     continue

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import http.client
 import inspect
 import json
 import logging
@@ -312,15 +313,19 @@ def run_agy_headless_query(
     timeout: float = 90.0,
     binary: str = "agy",
     extra_args: Optional[list[str]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> tuple[bool, str]:
     """Run a single bounded non-interactive `agy --print` query for standalone `perla-bridge`.
 
-    Returns ``(False, reason)`` on missing binary, non-zero exit, timeout, or auth/quota/subscription
-    failure so ``TelegramBridge`` immediately and silently falls back to ``StandaloneBrain``.
+    Supports cooperative subprocess cancellation via ``cancel_event`` and returns
+    ``(False, reason)`` on missing binary, cancel, non-zero exit, timeout, or auth/quota
+    failure so ``TelegramBridge`` immediately falls back or stops cleanly.
     """
     clean = (text or "").strip()
     if not clean:
         return (False, "Empty query")
+    if cancel_event is not None and cancel_event.is_set():
+        return (False, "agy headless query cancelled")
     agy_bin = _resolve_agy_binary(binary)
     if not agy_bin:
         return (False, "agy CLI not found")
@@ -336,25 +341,23 @@ def run_agy_headless_query(
         f"{int(eff_timeout)}s",
         f"--print={clean}",
     ]
+    from perla.gateway.session_watcher import _run_subprocess_cancellable
+
     try:
-        proc = subprocess.run(
+        timed_out, cancelled, rc, stdout, stderr = _run_subprocess_cancellable(
             cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
             timeout=eff_timeout + 5.0,
-            check=False,
-            **win_no_window_kwargs(),
+            cancel_event=cancel_event,
         )
-    except subprocess.TimeoutExpired:
-        return (False, "agy headless query timed out")
     except Exception as exc:
         return (False, redact_secrets(f"agy headless failed: {exc}"))
 
-    stdout = (proc.stdout or "").strip()
-    stderr = (proc.stderr or "").strip()
-    if proc.returncode != 0:
-        reason = redact_secrets((stderr or stdout or f"agy exited with code {proc.returncode}").strip())
+    if cancelled:
+        return (False, "agy headless query cancelled")
+    if timed_out:
+        return (False, "agy headless query timed out")
+    if rc != 0:
+        reason = redact_secrets((stderr or stdout or f"agy exited with code {rc}").strip())
         return (False, reason)
     if not stdout or is_agy_failure_response(stdout):
         return (False, redact_secrets(stdout or stderr or "agy returned empty/error response"))
@@ -829,26 +832,29 @@ class TelegramHTTPClient:
         self._token = (bot_token or "").strip()
         self._base_url = base_url.rstrip("/")
         self._resp_lock = threading.Lock()
-        self._active_resp: Any = None
+        self._active_resps: set[Any] = set()
 
     def abort_active(self) -> None:
-        """Interrupt any in-flight long-polling HTTP response so stop() returns promptly."""
+        """Interrupt all in-flight HTTP responses so stop() returns promptly."""
         with self._resp_lock:
-            resp = self._active_resp
-            self._active_resp = None
-        if resp is not None:
+            resps = list(self._active_resps)
+            self._active_resps.clear()
+        for resp in resps:
+            shut_down = False
             try:
                 fp = getattr(resp, "fp", None)
                 raw = getattr(fp, "raw", None)
                 sock = getattr(raw, "_sock", None)
                 if sock is not None:
                     sock.shutdown(2)
+                    shut_down = True
             except Exception:
                 pass
-            try:
-                resp.close()
-            except Exception:
-                pass
+            if not shut_down:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
 
     def _api_url(self, method: str) -> str:
         return f"{self._base_url}/bot{self._token}/{method}"
@@ -874,14 +880,20 @@ class TelegramHTTPClient:
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 with self._resp_lock:
-                    self._active_resp = resp
+                    self._active_resps.add(resp)
                 try:
                     raw = resp.read().decode("utf-8", errors="replace")
                 finally:
                     with self._resp_lock:
-                        if self._active_resp is resp:
-                            self._active_resp = None
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                        self._active_resps.discard(resp)
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            ValueError,
+            AttributeError,
+        ) as exc:
             raise TelegramAPIError(redact_secrets(f"Telegram API {method} failed: {exc}")) from exc
 
         try:
@@ -926,7 +938,13 @@ class TelegramHTTPClient:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = resp.read(cap + 1)
+                with self._resp_lock:
+                    self._active_resps.add(resp)
+                try:
+                    data = resp.read(cap + 1)
+                finally:
+                    with self._resp_lock:
+                        self._active_resps.discard(resp)
             if len(data) > cap:
                 raise TelegramAPIError(
                     f"Telegram file exceeds {max(1, cap // (1024 * 1024))} MB safety limit."
@@ -935,7 +953,14 @@ class TelegramHTTPClient:
             return dest_path
         except TelegramAPIError:
             raise
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            ValueError,
+            AttributeError,
+        ) as exc:
             raise TelegramAPIError(redact_secrets(f"Telegram file download failed: {exc}")) from exc
 
     def send_document(
@@ -961,7 +986,13 @@ class TelegramHTTPClient:
         )
         try:
             with urllib.request.urlopen(req, timeout=60.0) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
+                with self._resp_lock:
+                    self._active_resps.add(resp)
+                try:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                finally:
+                    with self._resp_lock:
+                        self._active_resps.discard(resp)
             data = json.loads(raw)
             if not isinstance(data, dict) or not data.get("ok"):
                 desc = redact_secrets(str(data.get("description", "unknown error")) if isinstance(data, dict) else raw)
@@ -986,7 +1017,13 @@ class TelegramHTTPClient:
         )
         try:
             with urllib.request.urlopen(req, timeout=25.0) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
+                with self._resp_lock:
+                    self._active_resps.add(resp)
+                try:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                finally:
+                    with self._resp_lock:
+                        self._active_resps.discard(resp)
             data = json.loads(raw)
             return data.get("result", {}) if isinstance(data, dict) else {}
         except Exception as exc:
@@ -1111,6 +1148,7 @@ class TelegramAsyncJob:
     finished_mono: Optional[float] = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     done_event: threading.Event = field(default_factory=threading.Event)
+    ack_sent_event: threading.Event = field(default_factory=threading.Event)
     promoted_to_async: bool = False
     route: str = "local"
     result_text: str = ""
@@ -1163,9 +1201,26 @@ class AsyncTelegramJobManager:
         self._jobs: dict[int, TelegramAsyncJob] = {}
         self._stopped = threading.Event()
 
+    @staticmethod
+    def _is_live_worker(job: TelegramAsyncJob) -> bool:
+        with job.state_lock:
+            t = job.thread
+            if t is not None and t.is_alive():
+                return True
+            return job.status == "running" and not job.done_event.is_set()
+
     def active_count(self) -> int:
         with self._lock:
-            return sum(1 for j in self._jobs.values() if j.status == "running")
+            return sum(1 for j in self._jobs.values() if self._is_live_worker(j))
+
+    def mark_ack_sent(self, job_id: Optional[int]) -> None:
+        """Signal that the foreground ack for `job_id` has been sent so pushes preserve ordering."""
+        if job_id is None:
+            return
+        with self._lock:
+            job = self._jobs.get(int(job_id))
+        if job is not None:
+            job.ack_sent_event.set()
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -1205,6 +1260,7 @@ class AsyncTelegramJobManager:
             if job.status != "running":
                 return (False, f"Job #{job.job_id} already {job.status} hai.")
             job.cancel_event.set()
+            job.ack_sent_event.set()
             job.status = "cancelled"
             job.finished_mono = time.monotonic()
             label = redact_secrets(job.label)
@@ -1215,7 +1271,11 @@ class AsyncTelegramJobManager:
         if len(self._jobs) <= self.max_recent:
             return
         finished = sorted(
-            (j.job_id for j in self._jobs.values() if j.status != "running"),
+            (
+                j.job_id
+                for j in self._jobs.values()
+                if j.status != "running" and not (j.thread is not None and j.thread.is_alive())
+            ),
         )
         excess = len(self._jobs) - self.max_recent
         for jid in finished[:excess]:
@@ -1237,6 +1297,13 @@ class AsyncTelegramJobManager:
                 error=redact_secrets(str(exc)),
             )
 
+    def _wait_for_ack_sent(self, job: TelegramAsyncJob) -> bool:
+        """Wait until foreground ack has been sent (or cancelled/stopped); return True if safe to push."""
+        while not job.ack_sent_event.wait(timeout=0.05):
+            if self._stopped.is_set() or job.cancel_event.is_set():
+                return False
+        return not (self._stopped.is_set() or job.cancel_event.is_set())
+
     def submit(
         self,
         *,
@@ -1244,11 +1311,20 @@ class AsyncTelegramJobManager:
         label: str,
         work_fn: Callable[[threading.Event, Callable[[str], None]], tuple[str, str]],
         sync_wait_seconds: Optional[float] = None,
+        defer_ack_signal: bool = False,
     ) -> tuple[bool, str, str, Optional[int]]:
         """Execute `work_fn(cancel_event, on_progress)` with sync fast-path & async promotion.
 
         Returns `(promoted_to_async, reply_text, route, job_id)`.
         """
+        if self._stopped.is_set():
+            return (
+                False,
+                "Background job manager band ho raha hai — naya job accept nahi hoga.",
+                "local",
+                None,
+            )
+
         eff_wait = (
             max(0.01, float(sync_wait_seconds))
             if sync_wait_seconds is not None
@@ -1257,7 +1333,14 @@ class AsyncTelegramJobManager:
         clean_label = re.sub(r"\s+", " ", redact_secrets((label or "").strip()))[:64] or "task"
 
         with self._lock:
-            active_now = sum(1 for j in self._jobs.values() if j.status == "running")
+            if self._stopped.is_set():
+                return (
+                    False,
+                    "Background job manager band ho raha hai — naya job accept nahi hoga.",
+                    "local",
+                    None,
+                )
+            active_now = sum(1 for j in self._jobs.values() if self._is_live_worker(j))
             if active_now >= self.max_concurrent:
                 return (
                     False,
@@ -1298,6 +1381,8 @@ class AsyncTelegramJobManager:
                     return
                 job.last_progress_mono = now_m
                 job.progress_count += 1
+            if not self._wait_for_ack_sent(job):
+                return
             self._push(job.chat_id, f"[Job #{job.job_id} progress] {clean_p}", "job_progress")
 
         def _worker() -> None:
@@ -1340,6 +1425,8 @@ class AsyncTelegramJobManager:
                 job.done_event.set()
 
             if should_push:
+                if not self._wait_for_ack_sent(job):
+                    return
                 if failed:
                     final_msg = f"[Job #{job.job_id} failed] {redacted_reply or 'Unknown error.'}"
                 else:
@@ -1357,15 +1444,27 @@ class AsyncTelegramJobManager:
             name=f"perla-tg-job-{job.job_id}",
             daemon=True,
         )
-        job.thread = worker
+        with job.state_lock:
+            job.thread = worker
         worker.start()
 
         job.done_event.wait(timeout=eff_wait)
 
         with job.state_lock:
             if job.done_event.is_set():
-                return (False, job.result_text, job.route, job.job_id)
-            job.promoted_to_async = True
+                job.ack_sent_event.set()
+                res_tuple = (False, job.result_text, job.route, job.job_id)
+                sync_done = True
+            else:
+                job.promoted_to_async = True
+                if not defer_ack_signal:
+                    job.ack_sent_event.set()
+                sync_done = False
+
+        if sync_done:
+            if worker.is_alive() and worker is not threading.current_thread():
+                worker.join(timeout=0.2)
+            return res_tuple
 
         ack = (
             f"Job #{job.job_id} background mein chal raha hai — complete hote hi Telegram par "
@@ -1383,6 +1482,7 @@ class AsyncTelegramJobManager:
         for job in jobs:
             with job.state_lock:
                 job.cancel_event.set()
+                job.ack_sent_event.set()
                 if job.status == "running":
                     job.status = "cancelled"
                     job.finished_mono = time.monotonic()
@@ -1657,7 +1757,21 @@ class TelegramBridge:
             return ("Job cancelled.", "cancelled")
 
         if self.brain is not None:
-            res = self.brain.respond(prompt, auto_persona=False)
+            if cancel_event is not None:
+                try:
+                    res = self.brain.respond(
+                        prompt,
+                        auto_persona=False,
+                        cancel_event=cancel_event,
+                    )
+                except TypeError:
+                    res = self.brain.respond(prompt, auto_persona=False)
+            else:
+                res = self.brain.respond(prompt, auto_persona=False)
+            if cancel_event is not None and cancel_event.is_set():
+                return ("Job cancelled.", "cancelled")
+            if getattr(res, "cancelled", False):
+                return ("Job cancelled.", "cancelled")
             if res.text:
                 return (res.text, "brain")
             if res.error:
@@ -1970,6 +2084,7 @@ class TelegramBridge:
         incoming_text: str,
         *,
         chat_id: Any,
+        _promoted_job_ids: Optional[list[int]] = None,
     ) -> tuple[str, str]:
         """Run text messages with strict pre-launch SafetyGate, instant job controls, and async promotion."""
         clean = (incoming_text or "").strip()
@@ -1992,6 +2107,8 @@ class TelegramBridge:
             return job_ctrl
 
         # 4. Run via bounded AsyncTelegramJobManager (sync fast-path <= sync_wait_seconds, auto-ack + push if slow)
+        eff_chat_id = str(chat_id) if chat_id is not None else self.allowed_chat_id
+
         def _work(
             cancel_event: threading.Event,
             on_progress: Callable[[str], None],
@@ -2004,12 +2121,15 @@ class TelegramBridge:
                 auto_resume_sessions=True,
             )
 
-        _promoted, reply, route, _job_id = self.job_manager.submit(
-            chat_id=str(chat_id),
+        promoted, reply, route, job_id = self.job_manager.submit(
+            chat_id=eff_chat_id,
             label=clean,
             work_fn=_work,
             sync_wait_seconds=self.sync_wait_seconds,
+            defer_ack_signal=(_promoted_job_ids is not None),
         )
+        if promoted and job_id is not None and _promoted_job_ids is not None:
+            _promoted_job_ids.append(job_id)
         return (reply, route)
 
     def process_text(self, text: str) -> str:
@@ -2076,61 +2196,74 @@ class TelegramBridge:
         reply_text: Optional[str] = None
         route: str = "local"
         is_voice = False
+        promoted_jobs: list[int] = []
 
-        if isinstance(msg.get("text"), str) and msg["text"].strip():
-            incoming_text = msg["text"].strip()
-            reply_text, route = self._handle_text_with_async_support(
-                incoming_text,
-                chat_id=chat_id,
+        try:
+            if isinstance(msg.get("text"), str) and msg["text"].strip():
+                incoming_text = msg["text"].strip()
+                reply_text, route = self._handle_text_with_async_support(
+                    incoming_text,
+                    chat_id=chat_id,
+                    _promoted_job_ids=promoted_jobs,
+                )
+            elif isinstance(msg.get("voice"), dict) and msg["voice"].get("file_id"):
+                is_voice = True
+                file_id = str(msg["voice"]["file_id"])
+                incoming_text, reply_text, route = self._handle_voice_note_routed(
+                    file_id,
+                    chat_id=chat_id,
+                    _promoted_job_ids=promoted_jobs,
+                )
+            elif isinstance(msg.get("photo"), list) and msg["photo"]:
+                caption = str(msg.get("caption") or "").strip()
+                incoming_text, reply_text, route = self._handle_photo_routed(msg["photo"], caption=caption)
+            elif isinstance(msg.get("document"), dict) and msg["document"].get("file_id"):
+                caption = str(msg.get("caption") or "").strip()
+                incoming_text, reply_text, route = self._handle_document_routed(msg["document"], caption=caption)
+
+            if not reply_text:
+                return None
+
+            self._last_route = route
+            self._record_chat_turn(
+                incoming_text=incoming_text or ("[Voice note]" if is_voice else ""),
+                reply_text=reply_text,
+                is_voice=is_voice,
+                route=route,
             )
-        elif isinstance(msg.get("voice"), dict) and msg["voice"].get("file_id"):
-            is_voice = True
-            file_id = str(msg["voice"]["file_id"])
-            incoming_text, reply_text, route = self._handle_voice_note_routed(file_id, chat_id=chat_id)
-        elif isinstance(msg.get("photo"), list) and msg["photo"]:
-            caption = str(msg.get("caption") or "").strip()
-            incoming_text, reply_text, route = self._handle_photo_routed(msg["photo"], caption=caption)
-        elif isinstance(msg.get("document"), dict) and msg["document"].get("file_id"):
-            caption = str(msg.get("caption") or "").strip()
-            incoming_text, reply_text, route = self._handle_document_routed(msg["document"], caption=caption)
+            log_event(
+                "telegram_message_handled",
+                route=route,
+                is_voice=is_voice,
+                reply_chars=len(reply_text),
+            )
 
-        if not reply_text:
-            return None
-
-        self._last_route = route
-        self._record_chat_turn(
-            incoming_text=incoming_text or ("[Voice note]" if is_voice else ""),
-            reply_text=reply_text,
-            is_voice=is_voice,
-            route=route,
-        )
-        log_event(
-            "telegram_message_handled",
-            route=route,
-            is_voice=is_voice,
-            reply_chars=len(reply_text),
-        )
-
-        if self.api is not None:
-            self.api.send_message(chat_id, reply_text)
-            if is_voice and self.voice_replies:
-                spoken_reply = condense_for_speech(reply_text, mode="normal") or reply_text
-                voice_path = self._synthesize_voice(spoken_reply)
-                if voice_path is not None:
-                    try:
-                        self.api.send_voice(chat_id, voice_path)
-                    except Exception as exc:
-                        log_event(
-                            "telegram_send_voice_error",
-                            level="WARNING",
-                            error=redact_secrets(str(exc)),
-                        )
-                    finally:
+            if self.api is not None:
+                self.api.send_message(chat_id, reply_text)
+                for jid in promoted_jobs:
+                    self.job_manager.mark_ack_sent(jid)
+                promoted_jobs.clear()
+                if is_voice and self.voice_replies and route != "job_ack":
+                    spoken_reply = condense_for_speech(reply_text, mode="normal") or reply_text
+                    voice_path = self._synthesize_voice(spoken_reply)
+                    if voice_path is not None:
                         try:
-                            voice_path.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-        return reply_text
+                            self.api.send_voice(chat_id, voice_path)
+                        except Exception as exc:
+                            log_event(
+                                "telegram_send_voice_error",
+                                level="WARNING",
+                                error=redact_secrets(str(exc)),
+                            )
+                        finally:
+                            try:
+                                voice_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+            return reply_text
+        finally:
+            for jid in promoted_jobs:
+                self.job_manager.mark_ack_sent(jid)
 
     def _maybe_save_vision_caption_action(self, caption: str, extracted_text: str) -> str:
         """If the user's photo caption explicitly asks to remember or add a todo, persist safely."""
@@ -2373,6 +2506,7 @@ class TelegramBridge:
         file_id: str,
         *,
         chat_id: Optional[str | int] = None,
+        _promoted_job_ids: Optional[list[int]] = None,
     ) -> tuple[str, str, str]:
         """Download Telegram `.ogg`, decode via ffmpeg to 16 kHz PCM, transcribe, and process."""
         if self.api is None:
@@ -2401,7 +2535,11 @@ class TelegramBridge:
                 return ("[Voice note]", "Voice note mein clear speech samajh nahi aayi.", "local")
 
             log_event("telegram_voice_transcribed", chars=len(transcript))
-            reply, route = self._process_text_routed(transcript, chat_id=chat_id)
+            reply, route = self._handle_text_with_async_support(
+                transcript,
+                chat_id=chat_id,
+                _promoted_job_ids=_promoted_job_ids,
+            )
             return (transcript, reply, route)
         except Exception as exc:
             err = redact_secrets(str(exc))
@@ -2627,12 +2765,17 @@ def build_bridge_from_config(
         agy_extra = list(agy_spec.get("extra_args") or [])
         if _resolve_agy_binary(agy_binary) is not None:
 
-            def _headless_agy(prompt: str, timeout: float = tg_cfg.agy_timeout_seconds) -> tuple[bool, str]:
+            def _headless_agy(
+                prompt: str,
+                timeout: float = tg_cfg.agy_timeout_seconds,
+                cancel_event: Optional[threading.Event] = None,
+            ) -> tuple[bool, str]:
                 return run_agy_headless_query(
                     prompt,
                     timeout=timeout,
                     binary=agy_binary,
                     extra_args=agy_extra,
+                    cancel_event=cancel_event,
                 )
 
             eff_agy_responder = _headless_agy

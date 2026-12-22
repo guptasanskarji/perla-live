@@ -31,7 +31,7 @@ def _make_stub_app(reset_sec: float = 0.05) -> tuple[PerlaLivePTY, _RecordingHUD
     app.config = SimpleNamespace(wake=SimpleNamespace(phrase="hey perla"))  # type: ignore[assignment]
     app._stop_event = threading.Event()
     app._muted_event = threading.Event()
-    app._speaking_event = threading.Event()
+    app._is_speaking = threading.Event()
     app._follow_up_event = threading.Event()
     app._hud_reset_lock = threading.Lock()
     app._hud_reset_timer = None
@@ -79,7 +79,7 @@ def test_newer_hud_state_cancels_pending_action_reset() -> None:
 
 
 def test_action_reset_skips_when_muted_speaking_or_stopped() -> None:
-    for event_attr in ("_muted_event", "_speaking_event", "_follow_up_event", "_stop_event"):
+    for event_attr in ("_muted_event", "_is_speaking", "_follow_up_event", "_stop_event"):
         app, hud = _make_stub_app(reset_sec=0.03)
         try:
             app._hud("action", "Perla · Action", "Done")

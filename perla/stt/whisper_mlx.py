@@ -441,15 +441,18 @@ class _DualModelCache:
                 key = (model_path, dtype)
                 with cls._lock:
                     cached = cls._models.get(key)
-                if cached is None:
-                    if callable(load_fn):
-                        cached = load_fn(model_path, dtype=dtype)
-                    else:
-                        cached = orig_get(model_path, dtype)
-                    with cls._lock:
-                        cls._models[key] = cached
-                holder_cls.model = cached
-                holder_cls.model_path = model_path
+                    if cached is not None:
+                        holder_cls.model = cached
+                        holder_cls.model_path = model_path
+                        return cached
+                if callable(load_fn):
+                    loaded = load_fn(model_path, dtype=dtype)
+                else:
+                    loaded = orig_get(model_path, dtype)
+                with cls._lock:
+                    cached = cls._models.setdefault(key, loaded)
+                    holder_cls.model = cached
+                    holder_cls.model_path = model_path
                 return cached
 
             holder.get_model = cached_get_model
@@ -468,16 +471,16 @@ class _DualModelCache:
             for k in drop_keys:
                 cls._models.pop(k, None)
                 removed += 1
-        mod = sys.modules.get("mlx_whisper.transcribe")
-        if mod is not None and hasattr(mod, "ModelHolder"):
-            try:
-                if getattr(mod.ModelHolder, "model_path", None) == model_path:
-                    mod.ModelHolder.model = None
-                    mod.ModelHolder.model_path = None
-                    if removed == 0:
-                        removed = 1
-            except Exception:
-                pass
+            mod = sys.modules.get("mlx_whisper.transcribe")
+            if mod is not None and hasattr(mod, "ModelHolder"):
+                try:
+                    if getattr(mod.ModelHolder, "model_path", None) == model_path:
+                        mod.ModelHolder.model = None
+                        mod.ModelHolder.model_path = None
+                        if removed == 0:
+                            removed = 1
+                except Exception:
+                    pass
         return removed
 
     @classmethod
@@ -486,13 +489,13 @@ class _DualModelCache:
         with cls._lock:
             count = len(cls._models)
             cls._models.clear()
-        mod = sys.modules.get("mlx_whisper.transcribe")
-        if mod is not None and hasattr(mod, "ModelHolder"):
-            try:
-                mod.ModelHolder.model = None
-                mod.ModelHolder.model_path = None
-            except Exception:
-                pass
+            mod = sys.modules.get("mlx_whisper.transcribe")
+            if mod is not None and hasattr(mod, "ModelHolder"):
+                try:
+                    mod.ModelHolder.model = None
+                    mod.ModelHolder.model_path = None
+                except Exception:
+                    pass
         return count
 
 
@@ -633,11 +636,13 @@ class WhisperMLXEngine:
             )
 
     def unload_primary_model(self) -> bool:
-        """Unload only the heavy primary Whisper model while keeping lightweight wake_model warm."""
+        """Unload the heavy primary Whisper model while keeping any distinct lightweight wake_model warm."""
         with self._stt_lock:
             if not self._primary_loaded:
                 return False
-            if not self.wake_model or self._wake_model_path == self._model_path:
+            if not self.wake_model:
+                return self.unload_models()
+            if self._wake_model_path == self._model_path:
                 return False
             _DualModelCache.remove(self._model_path)
             self._primary_loaded = False
