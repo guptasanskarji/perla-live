@@ -126,6 +126,7 @@ def _create_queue_stream_source(
     mp3_queue: "queue.Queue[tuple[str, Any]]",
     is_cancelled: Callable[[], bool],
     producer_error: list[BaseException],
+    producer_done: threading.Event,
 ) -> Any:
     """Create a `miniaudio.StreamableSource` reading MP3 chunks incrementally from `mp3_queue`."""
 
@@ -149,6 +150,9 @@ def _create_queue_stream_source(
                 try:
                     kind, payload = mp3_queue.get(timeout=0.04)
                 except queue.Empty:
+                    if producer_done.is_set() and mp3_queue.empty():
+                        self._eof = True
+                        break
                     if self._buf:
                         break
                     continue
@@ -163,6 +167,8 @@ def _create_queue_stream_source(
                             try:
                                 k2, p2 = mp3_queue.get_nowait()
                             except queue.Empty:
+                                if producer_done.is_set() and mp3_queue.empty():
+                                    self._eof = True
                                 break
                             if k2 == "data":
                                 if p2:
@@ -171,7 +177,7 @@ def _create_queue_stream_source(
                                         remain = _MINIAUDIO_REPLAY_CAP_BYTES - len(self.replay_bytes)
                                         self.replay_bytes.extend(p2[:remain])
                             elif k2 == "error":
-                                if isinstance(p2, BaseException):
+                                if isinstance(p2, BaseException) and p2 not in producer_error:
                                     producer_error.append(p2)
                                 self._eof = True
                                 break
@@ -179,7 +185,7 @@ def _create_queue_stream_source(
                                 self._eof = True
                                 break
                 elif kind == "error":
-                    if isinstance(payload, BaseException):
+                    if isinstance(payload, BaseException) and payload not in producer_error:
                         producer_error.append(payload)
                     self._eof = True
                     break
@@ -234,6 +240,8 @@ class EdgeTTSEngine:
         self._ws_lock: Optional[asyncio.Lock] = None
         self._standby_ws: Any = None
         self._standby_ws_ts: float = 0.0
+        self._warming_ws: bool = False
+        self._warming_event: Optional[asyncio.Event] = None
         self._active_ws: set[Any] = set()
 
         # Diagnostics / telemetry counters
@@ -259,54 +267,89 @@ class EdgeTTSEngine:
 
         atexit.register(_cleanup)
 
-    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
-        """Lazily start a single persistent background asyncio event-loop thread."""
-        with self._loop_lock:
-            if (
-                self._loop is not None
-                and not self._loop.is_closed()
-                and self._loop_thread is not None
-                and self._loop_thread.is_alive()
-            ):
-                return self._loop
+    def _live_connector(self) -> Any:
+        """Return the shared `aiohttp.TCPConnector` only when open and reusable."""
+        conn = self._connector
+        if conn is not None and not getattr(conn, "closed", False):
+            return conn
+        return None
 
-            self._closing = False
-            ready = threading.Event()
-            holder: dict[str, asyncio.AbstractEventLoop] = {}
-
-            def _run_loop() -> None:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                holder["loop"] = loop
-                ready.set()
-                try:
-                    loop.run_forever()
-                finally:
-                    try:
-                        pending = asyncio.all_tasks(loop)
-                        for task in pending:
-                            task.cancel()
-                        if pending:
-                            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-                    except Exception:
-                        pass
-                    try:
-                        loop.run_until_complete(loop.shutdown_asyncgens())
-                    except Exception:
-                        pass
-                    try:
-                        loop.close()
-                    except Exception:
-                        pass
-
-            thread = threading.Thread(target=_run_loop, name="perla-edge-tts-loop", daemon=True)
-            thread.start()
-            ready.wait(timeout=2.0)
-            self._loop = holder["loop"]
-            self._loop_thread = thread
-            self._ws_lock = None
-            self._register_atexit_once()
+    def _start_loop_locked(self) -> Optional[asyncio.AbstractEventLoop]:
+        """Start the persistent background event loop while holding `self._loop_lock`."""
+        if self._closing:
+            return None
+        if (
+            self._loop is not None
+            and not self._loop.is_closed()
+            and self._loop.is_running()
+            and self._loop_thread is not None
+            and self._loop_thread.is_alive()
+        ):
             return self._loop
+
+        ready = threading.Event()
+        holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+        def _run_loop() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            holder["loop"] = loop
+            loop.call_soon(ready.set)
+            try:
+                loop.run_forever()
+            finally:
+                try:
+                    pending = asyncio.all_tasks(loop)
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                except Exception:
+                    pass
+                try:
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                except Exception:
+                    pass
+                try:
+                    loop.close()
+                except Exception:
+                    pass
+
+        thread = threading.Thread(target=_run_loop, name="perla-edge-tts-loop", daemon=True)
+        thread.start()
+        if not ready.wait(timeout=2.0) or "loop" not in holder:
+            return None
+        self._loop = holder["loop"]
+        self._loop_thread = thread
+        self._ws_lock = None
+        self._register_atexit_once()
+        return self._loop
+
+    def _ensure_loop(self) -> Optional[asyncio.AbstractEventLoop]:
+        """Lazily start a single persistent background asyncio event-loop thread (sticky after close)."""
+        with self._loop_lock:
+            return self._start_loop_locked()
+
+    def _submit_coro(self, coro: Any) -> Optional[concurrent.futures.Future[Any]]:
+        """Atomically submit `coro` to the background loop under `_loop_lock` without resurrecting after close."""
+        with self._loop_lock:
+            if self._closing:
+                coro.close()
+                return None
+            loop = self._start_loop_locked()
+            if (
+                self._closing
+                or loop is None
+                or loop.is_closed()
+                or not loop.is_running()
+            ):
+                coro.close()
+                return None
+            try:
+                return asyncio.run_coroutine_threadsafe(coro, loop)
+            except RuntimeError:
+                coro.close()
+                return None
 
     async def _ensure_session_coro(self) -> Any:
         """Lazily create a shared `aiohttp.TCPConnector` + `ClientSession` on `_loop`."""
@@ -420,9 +463,12 @@ class EdgeTTSEngine:
                 pass
 
     async def _warm_standby_coro(self) -> bool:
-        """Ensure 1 warm standby Edge WebSocket is open and ready."""
+        """Ensure 1 warm standby Edge WebSocket is open and ready (coalesces concurrent calls)."""
         if self._closing or not self._use_warm_ws:
             return False
+        acquired_warming = False
+        wait_event: Optional[asyncio.Event] = None
+        old_ws: Any = None
         try:
             await self._ensure_session_coro()
             assert self._ws_lock is not None
@@ -433,9 +479,24 @@ class EdgeTTSEngine:
                     and (time.monotonic() - self._standby_ws_ts) <= _WS_MAX_IDLE_SECONDS
                 ):
                     return True
-                old_ws = self._standby_ws
-                self._standby_ws = None
-                self._standby_ws_ts = 0.0
+                if self._warming_ws and self._warming_event is not None:
+                    wait_event = self._warming_event
+                else:
+                    self._warming_ws = True
+                    self._warming_event = asyncio.Event()
+                    acquired_warming = True
+                    old_ws = self._standby_ws
+                    self._standby_ws = None
+                    self._standby_ws_ts = 0.0
+
+            if wait_event is not None:
+                await wait_event.wait()
+                return (
+                    not self._closing
+                    and self._standby_ws is not None
+                    and not self._standby_ws.closed
+                )
+
             if old_ws is not None:
                 try:
                     await old_ws.close()
@@ -443,10 +504,17 @@ class EdgeTTSEngine:
                     pass
             ws = await self._open_edge_ws_coro()
             await self._release_warm_ws_coro(ws, reusable=True)
-            return True
+            return not self._closing
         except Exception as exc:
             logger.debug("Edge TTS warm_connection skipped: %s", exc)
             return False
+        finally:
+            if acquired_warming:
+                ev = self._warming_event
+                self._warming_ws = False
+                self._warming_event = None
+                if ev is not None:
+                    ev.set()
 
     def warm_connection(self, *, wait: bool = False, timeout: float = 5.0) -> bool:
         """Pre-open a standby Edge WebSocket off the critical path (non-blocking by default)."""
@@ -461,8 +529,9 @@ class EdgeTTSEngine:
             return False
 
         try:
-            loop = self._ensure_loop()
-            fut = asyncio.run_coroutine_threadsafe(self._warm_standby_coro(), loop)
+            fut = self._submit_coro(self._warm_standby_coro())
+            if fut is None:
+                return False
             if wait:
                 return bool(fut.result(timeout=max(0.1, float(timeout))))
             return True
@@ -472,6 +541,12 @@ class EdgeTTSEngine:
 
     async def _close_network_resources_coro(self) -> None:
         """Close all pooled/active WebSockets, `ClientSession`, and `TCPConnector` on `_loop`."""
+        ev = self._warming_event
+        self._warming_ws = False
+        self._warming_event = None
+        if ev is not None:
+            ev.set()
+
         sockets: list[Any] = list(self._active_ws)
         self._active_ws.clear()
         if self._standby_ws is not None:
@@ -510,8 +585,8 @@ class EdgeTTSEngine:
 
     def close(self) -> None:
         """Cleanly close pooled sockets/sessions and stop the background event loop (idempotent)."""
-        self._closing = True
         with self._loop_lock:
+            self._closing = True
             loop = self._loop
             thread = self._loop_thread
             self._loop = None
@@ -520,11 +595,14 @@ class EdgeTTSEngine:
         if loop is not None and not loop.is_closed():
             if thread is not None and thread.is_alive():
                 try:
-                    fut = asyncio.run_coroutine_threadsafe(
-                        self._close_network_resources_coro(),
-                        loop,
-                    )
-                    fut.result(timeout=2.0)
+                    coro = self._close_network_resources_coro()
+                    try:
+                        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+                    except RuntimeError:
+                        coro.close()
+                        fut = None
+                    if fut is not None:
+                        fut.result(timeout=2.0)
                 except Exception:
                     pass
             try:
@@ -542,6 +620,8 @@ class EdgeTTSEngine:
         has_ffmpeg = bool(shutil.which("ffmpeg"))
         if not has_miniaudio and not has_ffmpeg:
             raise RuntimeError("miniaudio or ffmpeg is required for edge-tts playback")
+        with self._loop_lock:
+            self._closing = False
         self._ensure_loop()
         self._loaded = True
         decoder_name = "miniaudio" if has_miniaudio else "ffmpeg"
@@ -575,10 +655,11 @@ class EdgeTTSEngine:
         sample_rate: int = _DEFAULT_SAMPLE_RATE,
     ) -> tuple[np.ndarray, int]:
         """Fallback decode path when Communicate only provides `save()` (e.g. older mocks/wrappers)."""
-        loop = self._ensure_loop()
         with tempfile.TemporaryDirectory() as tmpdir:
             mp3_path = Path(tmpdir) / "speech.mp3"
-            fut = asyncio.run_coroutine_threadsafe(comm.save(str(mp3_path)), loop)
+            fut = self._submit_coro(comm.save(str(mp3_path)))
+            if fut is None:
+                return np.zeros(0, dtype=np.float32), sample_rate
             fut.result(timeout=30.0)
             raw_bytes = mp3_path.read_bytes()
 
@@ -740,6 +821,7 @@ class EdgeTTSEngine:
         producer_error: list[BaseException],
         abort_flag: threading.Event,
         cancel_event: Optional[threading.Event],
+        producer_done: Optional[threading.Event] = None,
     ) -> Iterator[tuple[np.ndarray, int]]:
         """Decode MP3 bytes via a low-delay `ffmpeg` pipe with deadlock-safe cancellation."""
         self._ffmpeg_decode_count += 1
@@ -780,7 +862,11 @@ class EdgeTTSEngine:
         stdin_closed = False
 
         def _is_cancelled() -> bool:
-            return abort_flag.is_set() or (cancel_event is not None and cancel_event.is_set())
+            return (
+                self._closing
+                or abort_flag.is_set()
+                or (cancel_event is not None and cancel_event.is_set())
+            )
 
         def _close_stdin_safe() -> None:
             nonlocal stdin_closed
@@ -832,12 +918,17 @@ class EdgeTTSEngine:
                     try:
                         kind, payload = mp3_queue.get(timeout=0.04)
                     except queue.Empty:
+                        if (
+                            (producer_done is not None and producer_done.is_set())
+                            or producer_fut.done()
+                        ) and mp3_queue.empty():
+                            return
                         continue
                     if kind == "data":
                         if payload and not _write_stdin_blocking(payload):
                             return
                     elif kind == "error":
-                        if isinstance(payload, BaseException):
+                        if isinstance(payload, BaseException) and payload not in producer_error:
                             producer_error.append(payload)
                         return
                     else:
@@ -953,7 +1044,7 @@ class EdgeTTSEngine:
         """
         import edge_tts
 
-        if cancel_event is not None and cancel_event.is_set():
+        if self._closing or (cancel_event is not None and cancel_event.is_set()):
             return
 
         clean_text = (text or "").strip()
@@ -979,23 +1070,27 @@ class EdgeTTSEngine:
                 voice=target_voice,
                 rate=eff_rate,
                 pitch=eff_pitch,
-                connector=self._connector if real_edge else None,
+                connector=self._live_connector() if real_edge else None,
             )
             if not hasattr(comm, "stream"):
                 samples, sr = self._synthesize_via_save_fallback(comm, ffmpeg_bin, sample_rate)
-                if samples.size > 0 and not (cancel_event is not None and cancel_event.is_set()):
+                if samples.size > 0 and not self._closing and not (cancel_event is not None and cancel_event.is_set()):
                     yield samples, sr
                 return
 
         read_size = max(1024, (int(chunk_bytes) // 4) * 4)
-        loop = self._ensure_loop()
 
         abort_flag = threading.Event()
+        producer_done = threading.Event()
         mp3_queue: "queue.Queue[tuple[str, Any]]" = queue.Queue(maxsize=8)
         producer_error: list[BaseException] = []
 
         def _is_cancelled() -> bool:
-            return abort_flag.is_set() or (cancel_event is not None and cancel_event.is_set())
+            return (
+                self._closing
+                or abort_flag.is_set()
+                or (cancel_event is not None and cancel_event.is_set())
+            )
 
         def _put_queue_blocking(item: tuple[str, Any]) -> bool:
             while not _is_cancelled():
@@ -1008,6 +1103,7 @@ class EdgeTTSEngine:
 
         async def _produce_mp3() -> None:
             emitted_any = False
+            run_loop = asyncio.get_running_loop()
 
             async def _push_async(data: bytes) -> None:
                 nonlocal emitted_any
@@ -1015,7 +1111,7 @@ class EdgeTTSEngine:
                 try:
                     mp3_queue.put_nowait(("data", data))
                 except queue.Full:
-                    await loop.run_in_executor(None, _put_queue_blocking, ("data", data))
+                    await run_loop.run_in_executor(None, _put_queue_blocking, ("data", data))
 
             try:
                 if real_edge and self._use_warm_ws:
@@ -1044,7 +1140,7 @@ class EdgeTTSEngine:
                             voice=target_voice,
                             rate=eff_rate,
                             pitch=eff_pitch,
-                            connector=self._connector,
+                            connector=self._live_connector(),
                         )
                         async for item in fallback_comm.stream():
                             if _is_cancelled():
@@ -1052,7 +1148,7 @@ class EdgeTTSEngine:
                             if item.get("type") == "audio":
                                 data = item.get("data")
                                 if data:
-                                    ok = await loop.run_in_executor(
+                                    ok = await run_loop.run_in_executor(
                                         None, _put_queue_blocking, ("data", data)
                                     )
                                     if not ok:
@@ -1066,7 +1162,7 @@ class EdgeTTSEngine:
                     if item.get("type") == "audio":
                         data = item.get("data")
                         if data:
-                            ok = await loop.run_in_executor(
+                            ok = await run_loop.run_in_executor(
                                 None, _put_queue_blocking, ("data", data)
                             )
                             if not ok:
@@ -1074,18 +1170,22 @@ class EdgeTTSEngine:
             except asyncio.CancelledError:
                 pass
             except BaseException as exc:
-                producer_error.append(exc)
+                if exc not in producer_error:
+                    producer_error.append(exc)
                 try:
                     mp3_queue.put_nowait(("error", exc))
                 except queue.Full:
                     pass
             finally:
+                producer_done.set()
                 try:
                     mp3_queue.put_nowait(("eof", None))
                 except queue.Full:
                     pass
 
-        fut: concurrent.futures.Future[Any] = asyncio.run_coroutine_threadsafe(_produce_mp3(), loop)
+        fut = self._submit_coro(_produce_mp3())
+        if fut is None:
+            return
 
         # Wait for the first non-empty MP3 audio chunk so we can select miniaudio vs ffmpeg cleanly
         first_chunk: Optional[bytes] = None
@@ -1094,7 +1194,7 @@ class EdgeTTSEngine:
                 try:
                     kind, payload = mp3_queue.get(timeout=0.04)
                 except queue.Empty:
-                    if fut.done() and mp3_queue.empty():
+                    if (producer_done.is_set() or fut.done()) and mp3_queue.empty():
                         break
                     continue
                 if kind == "data":
@@ -1102,7 +1202,7 @@ class EdgeTTSEngine:
                         first_chunk = payload
                         break
                 elif kind == "error":
-                    if isinstance(payload, BaseException):
+                    if isinstance(payload, BaseException) and payload not in producer_error:
                         producer_error.append(payload)
                     break
                 else:
@@ -1124,6 +1224,7 @@ class EdgeTTSEngine:
                     mp3_queue,
                     _is_cancelled,
                     producer_error,
+                    producer_done,
                 )
                 frames_to_read = max(512, min(2048, read_size // 4))
                 yielded_any = False
@@ -1173,6 +1274,7 @@ class EdgeTTSEngine:
                         producer_error=producer_error,
                         abort_flag=abort_flag,
                         cancel_event=cancel_event,
+                        producer_done=producer_done,
                     )
                     return
 
@@ -1199,6 +1301,7 @@ class EdgeTTSEngine:
                 producer_error=producer_error,
                 abort_flag=abort_flag,
                 cancel_event=cancel_event,
+                producer_done=producer_done,
             )
         finally:
             abort_flag.set()

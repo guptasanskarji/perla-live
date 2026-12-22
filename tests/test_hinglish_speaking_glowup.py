@@ -690,7 +690,7 @@ class TestModeProsodyLexiconAndP3Polishes:
         # Hinglish contractions & common words
         h_in = "nhi krdo krna bta btao gyi gya kyu rha rhi bilkul bahut"
         h_out = normalize_hinglish_for_indian_english_tts(h_in)
-        assert h_out == "nahee kar do karna bata batao gayi gaya kyun rahaa rahee bilkool bahot"
+        assert h_out == "nahee kar do karna bata bataao gayi gaya kyun rahaa rahee bilkool bahot"
 
         # Full Hinglish + Dev/CLI pronunciation lexicon
         dev_in = (
@@ -771,3 +771,665 @@ class TestModeProsodyLexiconAndP3Polishes:
         assert route == "local"
         assert "band ho raha hai" in msg
         assert not ran.is_set()
+
+
+# ---------------------------------------------------------------------------
+# 6. Skeptic QA Wave-5 Regressions (1 P0 + 2 P1 + 4 P2 + 3 P3)
+# ---------------------------------------------------------------------------
+
+
+class TestSkepticQAWave5Regressions:
+    # --- P0-1: Backpressured mp3_queue full (8/8) at EOF & Error ---
+
+    @pytest.mark.parametrize("use_miniaudio", [True, False])
+    def test_p0_1_backpressured_full_mp3_queue_at_eof_never_deadlocks(
+        self,
+        use_miniaudio: bool,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Generate ~1.0s MP3 and slice into >20 small chunks so mp3_queue (maxsize=8) fills 8/8!
+        mp3_bytes = _generate_real_mp3_bytes(duration_s=0.9, freq_hz=440.0)
+        chunk_size = max(128, len(mp3_bytes) // 24)
+        mp3_chunks = [mp3_bytes[i : i + chunk_size] for i in range(0, len(mp3_bytes), chunk_size)]
+        assert len(mp3_chunks) >= 20
+
+        class _FastBurstCommunicate:
+            def __init__(self, text: str, voice: str, rate: str) -> None:
+                pass
+
+            async def stream(self):
+                for part in mp3_chunks:
+                    yield {"type": "audio", "data": part}
+
+        monkeypatch.setitem(sys.modules, "edge_tts", types.SimpleNamespace(Communicate=_FastBurstCommunicate))
+
+        eng = EdgeTTSEngine(
+            voice="en-IN-NeerjaExpressiveNeural",
+            rate="+2%",
+            use_miniaudio=use_miniaudio,
+        )
+        result: dict[str, Any] = {"chunks": [], "error": None}
+
+        def _slow_consume() -> None:
+            try:
+                for pcm, sr in eng.synthesize_stream("Backpressure deadlock regression test"):
+                    result["chunks"].append((pcm, sr))
+                    # Deliberately slow consumer so producer fills mp3_queue 8/8 and exits while full
+                    time.sleep(0.012)
+            except BaseException as exc:
+                result["error"] = exc
+
+        try:
+            eng.load()
+            t = threading.Thread(target=_slow_consume, daemon=True)
+            t.start()
+            t.join(timeout=8.0)
+            assert not t.is_alive(), f"DEADLOCK detected on full mp3_queue (use_miniaudio={use_miniaudio})!"
+            assert result["error"] is None
+            assert len(result["chunks"]) >= 2
+            total_samples = sum(c[0].size for c in result["chunks"])
+            assert total_samples >= 15000
+        finally:
+            eng.close()
+
+    def test_p0_1_full_mp3_queue_at_producer_error_never_deadlocks_or_drops_error(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        mp3_bytes = _generate_real_mp3_bytes(duration_s=0.6, freq_hz=440.0)
+        chunk_size = max(128, len(mp3_bytes) // 18)
+        mp3_chunks = [mp3_bytes[i : i + chunk_size] for i in range(0, len(mp3_bytes), chunk_size)]
+
+        class _ErrorAfterFullQueueCommunicate:
+            def __init__(self, text: str, voice: str, rate: str) -> None:
+                pass
+
+            async def stream(self):
+                for part in mp3_chunks:
+                    yield {"type": "audio", "data": part}
+                raise RuntimeError("upstream network drop at full queue")
+
+        monkeypatch.setitem(
+            sys.modules,
+            "edge_tts",
+            types.SimpleNamespace(Communicate=_ErrorAfterFullQueueCommunicate),
+        )
+        eng = EdgeTTSEngine(voice="en-IN-NeerjaExpressiveNeural", rate="+2%", use_miniaudio=True)
+        done = threading.Event()
+        chunks_out: list[np.ndarray] = []
+
+        def _consume() -> None:
+            for pcm, _sr in eng.synthesize_stream("Error after full queue test"):
+                chunks_out.append(pcm)
+                time.sleep(0.01)
+            done.set()
+
+        try:
+            eng.load()
+            t = threading.Thread(target=_consume, daemon=True)
+            t.start()
+            assert done.wait(timeout=6.0), "Deadlocked on producer error when mp3_queue was full!"
+            t.join(timeout=2.0)
+            assert len(chunks_out) >= 1
+        finally:
+            eng.close()
+
+    # --- P1-1: EdgeTTSEngine.close() vs synthesize_stream() / _ensure_loop() Race ---
+
+    def test_p1_1_close_racing_with_synthesize_stream_never_resurrects_or_raises_closed_loop(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        mp3_bytes = _generate_real_mp3_bytes(duration_s=0.35, freq_hz=440.0)
+
+        class _SlowStreamCommunicate:
+            def __init__(self, text: str, voice: str, rate: str) -> None:
+                pass
+
+            async def stream(self):
+                for idx in range(0, len(mp3_bytes), 512):
+                    await asyncio.sleep(0.008)
+                    yield {"type": "audio", "data": mp3_bytes[idx : idx + 512]}
+
+        monkeypatch.setitem(sys.modules, "edge_tts", types.SimpleNamespace(Communicate=_SlowStreamCommunicate))
+
+        eng = EdgeTTSEngine(voice="en-IN-NeerjaExpressiveNeural", rate="+2%")
+        eng.load()
+
+        # 1) Active race between synthesize_stream() and close() across multiple iterations
+        for _ in range(5):
+            errors: list[BaseException] = []
+            started = threading.Event()
+
+            def _synth() -> None:
+                try:
+                    started.set()
+                    for _pcm, _sr in eng.synthesize_stream("Race close test"):
+                        pass
+                except BaseException as exc:
+                    errors.append(exc)
+
+            th = threading.Thread(target=_synth, daemon=True)
+            th.start()
+            assert started.wait(timeout=1.0)
+            time.sleep(0.005)
+            eng.close()
+            th.join(timeout=4.0)
+            assert not th.is_alive(), "synthesize_stream() hung after close()!"
+            assert not any("Event loop is closed" in str(e) for e in errors), f"Unexpected race error: {errors}"
+            assert eng._loop is None
+
+            # 2) Post-close calls MUST NOT resurrect the loop or raise!
+            assert list(eng.synthesize_stream("Post close must be empty")) == []
+            assert eng.warm_connection(wait=True, timeout=1.0) is False
+            assert eng._loop is None
+            assert eng._loop_thread is None
+
+            # 3) Explicit load() cleanly re-enables the engine
+            eng.load()
+            assert eng._loop is not None
+
+        eng.close()
+        assert eng._loop is None
+
+    # --- P1-2: Prefetch Thread Cleanup & Parent Cancel Propagation ---
+
+    def test_p1_2_feed_clause_raising_cancels_current_pre_and_joins_all_prefetch_threads(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr("perla.live_pty.is_using_builtin_speakers", lambda: False)
+        monkeypatch.setattr("perla.live_pty.time.sleep", lambda _s: None)
+
+        app = _make_minimal_app(tmp_path)
+        cancelled_clauses: list[str] = []
+        clause2_started = threading.Event()
+
+        class _BlockingLookaheadTTS:
+            def synthesize_stream(
+                self,
+                text: str,
+                cancel_event: Optional[threading.Event] = None,
+                rate: Optional[str] = None,
+                pitch: Optional[str] = None,
+            ):
+                if "Two" in text:
+                    clause2_started.set()
+                for _ in range(80):
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled_clauses.append(text)
+                        return
+                    yield np.full(512, 0.2, dtype=np.float32), 24000
+                    time.sleep(0.01)
+
+        feed_calls = {"n": 0}
+
+        class _FailingSecondClauseTurnStream:
+            def feed_clause(self, chunk_iter, **_kw) -> bool:
+                feed_calls["n"] += 1
+                if feed_calls["n"] == 1:
+                    # Wait briefly so Clause 2 prefetch starts, then finish Clause 1
+                    clause2_started.wait(timeout=1.5)
+                    next(iter(chunk_iter), None)
+                    return True
+                # Raise mid-consumption of Clause 2 while current_pre & prefetched Clause 3 are active!
+                next(iter(chunk_iter), None)
+                raise RuntimeError("simulated audio device disconnect")
+
+            def finish(self, **_kw) -> bool:
+                return False
+
+        app.tts = _BlockingLookaheadTTS()
+        app._can_use_persistent_turn_stream = lambda: True  # type: ignore[method-assign]
+        app.playback.begin_turn_stream = lambda **_kw: _FailingSecondClauseTurnStream()  # type: ignore[method-assign]
+        app.config.tts.fallback_to_macos_say = False
+
+        try:
+            app._speak_text("One starts cleanly. Two fails mid feed. Three is prefetched.")
+            # Every single perla-tts-pre worker MUST have exited (shutdown(wait=True))!
+            alive_pre = [t for t in threading.enumerate() if t.name.startswith("perla-tts-pre") and t.is_alive()]
+            assert alive_pre == [], f"Leaked prefetch threads survived _speak_text(): {alive_pre}"
+            assert any("Two" in txt for txt in cancelled_clauses), (
+                f"current_pre (Clause Two) was NOT cancelled on feed_clause exception: {cancelled_clauses}"
+            )
+
+            # Also verify _speaker_worker() joins its prefetch_pool cleanly on stop
+            worker_clause2_started = threading.Event()
+            worker_clause2_cancelled = threading.Event()
+
+            class _SlowWorkerTTS:
+                def synthesize_stream(self, text: str, cancel_event=None, **_kw):
+                    if "Second" in text:
+                        worker_clause2_started.set()
+                    for _ in range(100):
+                        if cancel_event is not None and cancel_event.is_set():
+                            if "Second" in text:
+                                worker_clause2_cancelled.set()
+                            return
+                        yield np.full(256, 0.15, dtype=np.float32), 24000
+                        time.sleep(0.01)
+
+            app.tts = _SlowWorkerTTS()
+            app._can_use_persistent_turn_stream = lambda: False  # type: ignore[method-assign]
+            app.playback.play_pcm_stream = lambda it, **_kw: (  # type: ignore[method-assign]
+                [time.sleep(0.01) for _ in zip(range(3), it)],
+                True,
+            )[1]
+            app._speak_queue.put(("__clause__", "First worker clause"))
+            app._speak_queue.put(("__clause__", "Second worker clause"))
+            wt = threading.Thread(target=app._speaker_worker, daemon=True)
+            wt.start()
+            assert worker_clause2_started.wait(timeout=2.0)
+            app._stop_event.set()
+            wt.join(timeout=3.0)
+            assert not wt.is_alive()
+            assert worker_clause2_cancelled.is_set()
+            alive_clause_pre = [
+                t for t in threading.enumerate() if t.name.startswith("perla-clause-pre") and t.is_alive()
+            ]
+            assert alive_clause_pre == [], f"Leaked speaker_worker prefetch threads: {alive_clause_pre}"
+        finally:
+            app._stop_event.set()
+            app.notes_timers.shutdown()
+
+    # --- P2-1: Concurrent warm_connection() Coalescing ---
+
+    def test_p2_1_concurrent_warm_connection_coalesces_to_single_ws_handshake(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        server_state = {"ws_upgrades": 0}
+
+        async def _slow_ws_handler(request: web.Request) -> web.WebSocketResponse:
+            # Delay slightly before upgrade so concurrent callers genuinely overlap in flight
+            await asyncio.sleep(0.06)
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            server_state["ws_upgrades"] += 1
+            async for _msg in ws:
+                pass
+            return ws
+
+        srv_loop = asyncio.new_event_loop()
+        ready = threading.Event()
+        holder: dict[str, Any] = {}
+
+        async def _start():
+            app = web.Application()
+            app.router.add_get("/edge", _slow_ws_handler)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            holder["port"] = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+            holder["runner"] = runner
+            ready.set()
+
+        def _run_srv():
+            asyncio.set_event_loop(srv_loop)
+            srv_loop.run_until_complete(_start())
+            srv_loop.run_forever()
+            srv_loop.run_until_complete(holder["runner"].cleanup())
+            srv_loop.close()
+
+        srv_thread = threading.Thread(target=_run_srv, daemon=True)
+        srv_thread.start()
+        assert ready.wait(timeout=3.0)
+
+        import edge_tts.constants as edge_constants
+
+        monkeypatch.setattr(
+            edge_constants,
+            "WSS_URL",
+            f"ws://127.0.0.1:{holder['port']}/edge?TrustedClientToken=TEST",
+        )
+
+        eng = EdgeTTSEngine(voice="en-IN-NeerjaExpressiveNeural", rate="+2%")
+        try:
+            eng.load()
+            barrier = threading.Barrier(5)
+            results: list[bool] = []
+            res_lock = threading.Lock()
+
+            def _call_warm() -> None:
+                barrier.wait(timeout=3.0)
+                ok = eng.warm_connection(wait=True, timeout=4.0)
+                with res_lock:
+                    results.append(ok)
+
+            threads = [threading.Thread(target=_call_warm, daemon=True) for _ in range(5)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+                assert not t.is_alive()
+
+            assert results == [True] * 5
+            assert eng._ws_connect_count == 1
+            assert server_state["ws_upgrades"] == 1
+        finally:
+            eng.close()
+            srv_loop.call_soon_threadsafe(srv_loop.stop)
+            srv_thread.join(timeout=3.0)
+
+    # --- P2-2: AudioPlayback OutputStream Leak on start() Failure ---
+
+    def test_p2_2_output_stream_start_failure_closes_stream_and_clears_playback_state(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        closed_instances: list[Any] = []
+
+        class _FakeCallbackStop(Exception):
+            pass
+
+        class _StartFailingCallbackStream:
+            def __init__(self, samplerate, channels, dtype, callback, blocksize=256) -> None:
+                self.closed = False
+
+            def start(self) -> None:
+                raise RuntimeError("PortAudio start failed")
+
+            def close(self) -> None:
+                self.closed = True
+                closed_instances.append(self)
+
+        fake_sd = types.SimpleNamespace(
+            OutputStream=_StartFailingCallbackStream,
+            CallbackStop=_FakeCallbackStop,
+        )
+        monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
+
+        pb = AudioPlayback()
+        # 1) _TurnAudioStream._open_for_rate()
+        ts = pb.begin_turn_stream(sample_rate=24000)
+        assert ts is not None
+        with pytest.raises(RuntimeError, match="PortAudio start failed"):
+            ts.feed_clause([np.full(512, 0.2, dtype=np.float32)], trim_silence=False, normalize=False)
+        assert len(closed_instances) == 1
+        assert pb._out_stream is None
+        assert pb._active_cb_state is None
+        assert pb._stream_playing is False
+        ts.finish(aborted=True)
+
+        # 2) play_pcm_stream() callback path (stub fallback_play_chunks so we test stream cleanup directly)
+        closed_instances.clear()
+        pb._fallback_play_chunks = lambda *a, **kw: True  # type: ignore[method-assign]
+        pb.play_pcm_stream(
+            [np.full(512, 0.2, dtype=np.float32)],
+            sample_rate=24000,
+            trim_silence=False,
+            normalize=False,
+        )
+        assert len(closed_instances) == 1
+        assert pb._out_stream is None
+        assert pb._active_cb_state is None
+        assert pb._stream_playing is False
+
+        # 3) play_pcm_stream() legacy blocking OutputStream path
+        closed_instances.clear()
+
+        class _StartFailingLegacyStream:
+            def __init__(self, samplerate, channels, dtype) -> None:
+                pass
+
+            def start(self) -> None:
+                raise RuntimeError("Legacy start failed")
+
+            def close(self) -> None:
+                closed_instances.append(self)
+
+        monkeypatch.setitem(sys.modules, "sounddevice", types.SimpleNamespace(OutputStream=_StartFailingLegacyStream))
+        pb.play_pcm_stream(
+            [np.full(512, 0.2, dtype=np.float32)],
+            sample_rate=24000,
+            trim_silence=False,
+            normalize=False,
+        )
+        assert len(closed_instances) == 1
+        assert pb._out_stream is None
+        assert pb._active_cb_state is None
+        assert pb._stream_playing is False
+
+    # --- P2-3: Stale pending_next Clause Race on Query Supersede ---
+
+    def test_p2_3_query_supersede_drops_stale_pending_next_and_preserves_turn_b_thinking_hud(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr("perla.live_pty.is_using_builtin_speakers", lambda: False)
+        monkeypatch.setattr("perla.live_pty.time.sleep", lambda _s: None)
+
+        app = _make_minimal_app(tmp_path)
+        hud_history: list[tuple[str, str, str]] = []
+        app._hud = lambda state, title="", subtitle="": hud_history.append((state, title, subtitle))  # type: ignore[method-assign]
+
+        c1_playing = threading.Event()
+        c2_prefetched = threading.Event()
+        supersede_done = threading.Event()
+        spoken_clauses: list[str] = []
+
+        class _SupersedeTTS:
+            def synthesize_stream(self, text: str, cancel_event=None, **_kw):
+                if "ClauseTwoStale" in text:
+                    c2_prefetched.set()
+                yield np.full(512, 0.2, dtype=np.float32), 24000
+
+        def _fake_play_pcm_stream(chunk_iter, **_kw) -> bool:
+            # Capture which clause is actively speaking via last speaking HUD caption
+            if hud_history and hud_history[-1][0] == "speaking":
+                spoken_clauses.append(hud_history[-1][2])
+            if spoken_clauses and "ClauseOne" in spoken_clauses[-1]:
+                c1_playing.set()
+                # Wait until supersede bumps _speech_gen while ClauseTwoStale is in pending_next!
+                supersede_done.wait(timeout=2.0)
+                list(chunk_iter)
+                return False
+            list(chunk_iter)
+            return True
+
+        app.tts = _SupersedeTTS()
+        app._can_use_persistent_turn_stream = lambda: False  # type: ignore[method-assign]
+        app.playback.play_pcm_stream = _fake_play_pcm_stream  # type: ignore[method-assign]
+
+        wt = threading.Thread(target=app._speaker_worker, daemon=True)
+        wt.start()
+        try:
+            app._stream_turn_active.set()
+            app._speak_queue.put(("__clause__", "ClauseOne from Turn A"))
+            app._speak_queue.put(("__clause__", "ClauseTwoStale from Turn A"))
+
+            assert c1_playing.wait(timeout=2.0)
+            assert c2_prefetched.wait(timeout=2.0)
+
+            # Simulate Turn B supersede (bumps _speech_gen & sets Thinking HUD WITHOUT setting _barge_in_event!)
+            app._speech_gen += 1
+            app._hud("processing", "Perla · Updated query...", "Turn B new question")
+            app._stream_turn_active.clear()
+            supersede_done.set()
+
+            # Let speaker worker process supersede cleanly
+            deadline = time.monotonic() + 2.0
+            while app._is_speaking.is_set() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.08)
+
+            assert not any("ClauseTwoStale" in c for c in spoken_clauses), (
+                f"Stale pending_next played after supersede: {spoken_clauses}"
+            )
+            assert not app._follow_up_event.is_set(), (
+                "Superseded turn must NOT arm _follow_up_event while Turn B is thinking!"
+            )
+            assert hud_history[-1][0] == "processing", (
+                f"Superseded turn overwrote Turn B Thinking HUD: {hud_history}"
+            )
+
+            # Timing 2: Clause 1 finishes (returns True) right AFTER _speech_gen bumped ->
+            # pending_next popped at top of _speaker_worker loop MUST be dropped cleanly!
+            hud_history.clear()
+            spoken_clauses.clear()
+            c1_playing.clear()
+            c2_prefetched.clear()
+            supersede_done.clear()
+
+            def _fake_play_returns_true_on_c1(chunk_iter, **_kw) -> bool:
+                if hud_history and hud_history[-1][0] == "speaking":
+                    spoken_clauses.append(hud_history[-1][2])
+                if spoken_clauses and "ClauseOne" in spoken_clauses[-1]:
+                    c1_playing.set()
+                    supersede_done.wait(timeout=2.0)
+                    list(chunk_iter)
+                    return True
+                list(chunk_iter)
+                return True
+
+            app.playback.play_pcm_stream = _fake_play_returns_true_on_c1  # type: ignore[method-assign]
+            app._stream_turn_active.set()
+            app._speak_queue.put(("__clause__", "ClauseOne timing two"))
+            app._speak_queue.put(("__clause__", "ClauseTwoStale timing two"))
+            assert c1_playing.wait(timeout=2.0)
+            assert c2_prefetched.wait(timeout=2.0)
+
+            app._speech_gen += 1
+            app._hud("processing", "Perla · Thinking...", "Turn C new question")
+            app._stream_turn_active.clear()
+            supersede_done.set()
+
+            deadline = time.monotonic() + 2.0
+            while app._is_speaking.is_set() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.08)
+
+            assert not any("ClauseTwoStale" in c for c in spoken_clauses), (
+                f"Stale pending_next leaked when Clause 1 returned True: {spoken_clauses}"
+            )
+            assert not app._follow_up_event.is_set()
+            assert hud_history[-1][0] == "processing"
+        finally:
+            app._stop_event.set()
+            wt.join(timeout=3.0)
+            app.notes_timers.shutdown()
+
+    # --- P2-4: miniaudio in pyproject.toml + Closed Connector Guard ---
+
+    def test_p2_4_miniaudio_dependency_and_closed_connector_fallback_guard(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        pyproject_text = pyproject_path.read_text(encoding="utf-8")
+        assert '"miniaudio>=1.61"' in pyproject_text
+
+        eng = EdgeTTSEngine(voice="en-IN-NeerjaExpressiveNeural", use_warm_ws=False)
+        open_conn = types.SimpleNamespace(closed=False)
+        closed_conn = types.SimpleNamespace(closed=True)
+        eng._connector = open_conn
+        assert eng._live_connector() is open_conn
+        eng._connector = closed_conn
+        assert eng._live_connector() is None
+
+        # Verify synthesize_stream passes connector=None when self._connector is closed
+        seen_connectors: list[Any] = []
+        mp3_bytes = _generate_real_mp3_bytes(duration_s=0.15, freq_hz=440.0)
+
+        class _ConnectorSpyCommunicate:
+            __module__ = "edge_tts.communicate"
+
+            def __init__(self, text: str, voice: str, rate: str, pitch: str = "+0Hz", connector: Any = None) -> None:
+                seen_connectors.append(connector)
+
+            async def stream(self):
+                yield {"type": "audio", "data": mp3_bytes}
+
+        monkeypatch.setitem(sys.modules, "edge_tts", types.SimpleNamespace(Communicate=_ConnectorSpyCommunicate))
+        try:
+            eng.load()
+            eng._connector = closed_conn
+            chunks = list(eng.synthesize_stream("Closed connector check"))
+            assert len(chunks) >= 1
+            assert seen_connectors == [None]
+        finally:
+            eng.close()
+
+    # --- P3-1, P3-2, P3-3: Fade Hold, NaN/Stereo Sanitization, Lexicon Edge Cases ---
+
+    def test_p3_1_multiblock_short_tail_fade_never_double_attenuates(self) -> None:
+        from perla.audio.playback import _CallbackStreamState, _make_audio_callback
+
+        class _Stop(Exception):
+            pass
+
+        state = _CallbackStreamState(max_samples=4096, sample_rate=24000, fade_out_ms=20.0)
+        assert state.fade_out_samples == 480
+        state.samples_emitted = 512
+        state.last_sample = 0.60
+        # Short queued tail (only 100 samples < 480) ending at 0.60
+        state.buf.append(np.full(100, 0.60, dtype=np.float32))
+        state.buf_samples = 100
+        state.abort_and_clear()
+
+        cb = _make_audio_callback(state, lambda: False, _Stop)
+        blocks: list[np.ndarray] = []
+        for _ in range(3):
+            out = np.zeros((256, 1), dtype=np.float32)
+            try:
+                cb(out, 256, None, None)
+                blocks.append(out[:, 0].copy())
+            except _Stop:
+                blocks.append(out[:, 0].copy())
+                break
+
+        full = np.concatenate(blocks)[:480]
+        # Exact theoretical cosine fade of constant 0.60 across all 480 samples (ZERO double-attenuation!)
+        idx = np.arange(480, dtype=np.float32)
+        expected = 0.60 * (0.5 * (1.0 + np.cos(np.pi * (idx + 1.0) / 480.0))).astype(np.float32)
+        assert np.allclose(full, expected, atol=1e-5), (
+            f"Multi-block fade deviated from pure cosine (double-attenuation bug): "
+            f"boundary jump={abs(float(full[256] - full[255])):.5f}"
+        )
+
+    def test_p3_2_nan_inf_sanitization_and_2d_stereo_downmix(self) -> None:
+        from perla.audio.playback import _to_float32
+
+        dirty = np.array([0.2, np.nan, np.inf, -np.inf, -0.5, 2.5], dtype=np.float32)
+        clean = _to_float32(dirty)
+        assert np.all(np.isfinite(clean))
+        assert np.allclose(clean, np.array([0.2, 0.0, 1.0, -1.0, -0.5, 1.0], dtype=np.float32))
+
+        normed = normalize_audio_loudness(dirty)
+        assert np.all(np.isfinite(normed))
+        assert float(np.max(np.abs(normed))) <= 0.92 + 1e-6
+
+        # 2D stereo (N, 2) must downmix to 1D mono (N,) via mean, NOT flatten to (2*N,)!
+        stereo = np.column_stack(
+            [
+                np.full(100, 0.4, dtype=np.float32),
+                np.full(100, 0.0, dtype=np.float32),
+            ]
+        )
+        mono = _to_float32(stereo)
+        assert mono.shape == (100,)
+        assert np.allclose(mono, np.full(100, 0.2, dtype=np.float32))
+
+    def test_p3_3_lexicon_edge_cases_btao_hn_file_ext_and_trailing_ellipsis(self) -> None:
+        # 1) "btao" aligned with "batao" -> "bataao"
+        assert apply_tts_pronunciation_lexicon("btao aur batao") == "bataao aur bataao"
+
+        # 2) Uppercase "HN" preserved (Hacker News), while lowercase/titlecase "hn"/"Hn" -> "haan"/"Haan"
+        assert apply_tts_pronunciation_lexicon("Check HN today") == "Check HN today"
+        assert apply_tts_pronunciation_lexicon("hn bilkul") == "haan bilkool"
+        assert apply_tts_pronunciation_lexicon("Hn, sab theek hai.") == "Haan, sab theek hai."
+
+        # 3) File extension ".pls" must NOT expand to ".please", while standalone "pls." still expands
+        assert apply_tts_pronunciation_lexicon("Open playlist.pls now") == "Open playlist.pls now"
+        assert apply_tts_pronunciation_lexicon("Check pls.") == "Check please."
+
+        # 4) Trailing ellipsis becomes clean period (no trailing comma), mid-sentence ellipsis -> ", "
+        assert apply_tts_pronunciation_lexicon("Ek second...") == "Ek second."
+        assert (
+            apply_tts_pronunciation_lexicon("Ek second... chalo start karte hain")
+            == "Ek second, chullo start karte hain"
+        )
+        assert apply_tts_pronunciation_lexicon("Really?...") == "Really?"

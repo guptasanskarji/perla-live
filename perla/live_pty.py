@@ -1076,6 +1076,45 @@ def _call_tts_synthesize(
         return fn(text)
 
 
+class _CompositeCancelEvent:
+    """Lightweight threading.Event-compatible wrapper propagating parent cancel & abort predicate."""
+
+    def __init__(
+        self,
+        local_cancel: threading.Event,
+        parent_cancel: Optional[threading.Event] = None,
+        should_abort: Any = None,
+    ) -> None:
+        self._local = local_cancel
+        self._parent = parent_cancel
+        self._should_abort = should_abort
+
+    def is_set(self) -> bool:
+        return (
+            self._local.is_set()
+            or (self._parent is not None and self._parent.is_set())
+            or (self._should_abort is not None and bool(self._should_abort()))
+        )
+
+    def set(self) -> None:
+        self._local.set()
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        if self.is_set():
+            return True
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
+        while not self.is_set():
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return self.is_set()
+                step = min(0.015, rem)
+            else:
+                step = 0.015
+            self._local.wait(timeout=step)
+        return True
+
+
 class _PrefetchedClauseStream:
     """Background 1-clause streaming lookahead prefetch with instant barge-in invalidation."""
 
@@ -1094,39 +1133,36 @@ class _PrefetchedClauseStream:
         self._local_cancel = threading.Event()
         self._parent_cancel = parent_cancel
         self._should_abort = should_abort
+        self._effective_cancel = _CompositeCancelEvent(
+            self._local_cancel,
+            parent_cancel=self._parent_cancel,
+            should_abort=self._should_abort,
+        )
         self._queue: "queue.Queue[tuple[str, Any]]" = queue.Queue(maxsize=32)
         self._done = threading.Event()
-
-        def _is_cancelled() -> bool:
-            return (
-                self._local_cancel.is_set()
-                or self._parent_cancel.is_set()
-                or bool(self._should_abort())
-            )
-
-        self._is_cancelled = _is_cancelled
+        self._is_cancelled = self._effective_cancel.is_set
 
         def _worker() -> None:
             try:
-                if _is_cancelled():
+                if self._effective_cancel.is_set():
                     return
                 for samples, sr in _iter_tts_stream(
                     tts_engine,
                     text,
-                    cancel_event=self._local_cancel,
+                    cancel_event=self._effective_cancel,  # type: ignore[arg-type]
                     rate=rate,
                     pitch=pitch,
                 ):
-                    if _is_cancelled():
+                    if self._effective_cancel.is_set():
                         return
-                    while not _is_cancelled():
+                    while not self._effective_cancel.is_set():
                         try:
                             self._queue.put(("chunk", (samples, sr)), timeout=0.04)
                             break
                         except queue.Full:
                             continue
             except BaseException as exc:
-                if not _is_cancelled():
+                if not self._effective_cancel.is_set():
                     try:
                         self._queue.put(("error", exc), timeout=0.2)
                     except queue.Full:
@@ -3253,6 +3289,7 @@ class PerlaLivePTY:
 
                         if turn_stream is not None or use_lookahead:
                             pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="perla-tts-pre")
+                            current_pre: Optional[_PrefetchedClauseStream] = None
                             prefetched: Optional[_PrefetchedClauseStream] = None
                             try:
                                 for idx, chunk in enumerate(chunks):
@@ -3317,17 +3354,22 @@ class PerlaLivePTY:
                                             cancel_event=self._barge_in_event,
                                             on_audio_start=self._arm_barge_in,
                                         )
+                                    if current_pre is not None:
+                                        current_pre.cancel()
+                                        current_pre = None
                                     if not ok or _turn_aborted():
                                         interrupted = self._barge_in_event.is_set()
-                                        if current_pre is not None:
-                                            current_pre.cancel()
                                         if prefetched is not None:
                                             prefetched.cancel()
                                             prefetched = None
                                         break
                             finally:
+                                if current_pre is not None:
+                                    current_pre.cancel()
+                                    current_pre = None
                                 if prefetched is not None:
                                     prefetched.cancel()
+                                    prefetched = None
                                 if turn_stream is not None:
                                     finished_ok = turn_stream.finish(
                                         aborted=interrupted or _turn_aborted(),
@@ -3335,7 +3377,7 @@ class PerlaLivePTY:
                                     )
                                     if not finished_ok and self._barge_in_event.is_set():
                                         interrupted = True
-                                pool.shutdown(wait=False, cancel_futures=True)
+                                pool.shutdown(wait=True, cancel_futures=True)
                             return
 
                         for idx, chunk in enumerate(chunks):
@@ -3488,116 +3530,141 @@ class PerlaLivePTY:
         *,
         turn_stream: Any = None,
         prefetched: Optional[_PrefetchedClauseStream] = None,
+        expected_gen: Optional[int] = None,
     ) -> bool:
         """Speak one streaming clause using zero-disk streaming TTS + OutputStream playback."""
-        if self._muted_event.is_set() or self._stop_event.is_set() or self._barge_in_event.is_set():
-            if prefetched is not None:
-                prefetched.cancel()
-            return False
-        cleaned = clean_for_speech(clause)
-        if not cleaned:
-            if prefetched is not None:
-                prefetched.cancel()
-            return True
 
-        with self._backchannel_lock:
-            if self._active_bc_cancel is not None:
-                self._active_bc_cancel.set()
-            if not self._is_speaking.is_set():
-                self._barge_in_event.clear()
-                self._disarm_barge_in(fetching=True)
-                self._speak_started_at = time.monotonic()
-                self._last_spoken_text = cleaned
-                self._is_speaking.set()
-            else:
-                # Disarm barge-in between streaming clauses when not using a gapless persistent turn stream
-                if turn_stream is None:
+        def _is_superseded() -> bool:
+            return expected_gen is not None and self._speech_gen != expected_gen
+
+        try:
+            if (
+                self._muted_event.is_set()
+                or self._stop_event.is_set()
+                or self._barge_in_event.is_set()
+                or _is_superseded()
+            ):
+                return False
+            cleaned = clean_for_speech(clause)
+            if not cleaned:
+                return True
+
+            with self._backchannel_lock:
+                if self._active_bc_cancel is not None:
+                    self._active_bc_cancel.set()
+                if not self._is_speaking.is_set():
+                    self._barge_in_event.clear()
                     self._disarm_barge_in(fetching=True)
-                self._last_spoken_text = f"{self._last_spoken_text} {cleaned}".strip()
+                    self._speak_started_at = time.monotonic()
+                    self._last_spoken_text = cleaned
+                    self._is_speaking.set()
+                else:
+                    # Disarm barge-in between streaming clauses when not using a gapless persistent turn stream
+                    if turn_stream is None:
+                        self._disarm_barge_in(fetching=True)
+                    self._last_spoken_text = f"{self._last_spoken_text} {cleaned}".strip()
 
-        self._hud("speaking", "Perla · Speaking", cleaned)
+            self._hud("speaking", "Perla · Speaking", cleaned)
 
-        with self._tts_lock:
-            tts_engine = self.tts
-        cfg = self.config
-        eff_rate, eff_pitch = self._current_tts_prosody()
+            with self._tts_lock:
+                tts_engine = self.tts
+            cfg = self.config
+            eff_rate, eff_pitch = self._current_tts_prosody()
 
-        def _on_level(rms: float) -> None:
-            self._current_tts_rms = rms
-            self.hud.send_level(min(1.0, rms * 5.0), min_interval=0.04)
+            def _on_level(rms: float) -> None:
+                self._current_tts_rms = rms
+                self.hud.send_level(min(1.0, rms * 5.0), min_interval=0.04)
 
-        tts_t0 = time.monotonic()
-        recorded_first = False
+            tts_t0 = time.monotonic()
+            recorded_first = False
 
-        def _record_first_audio_latency() -> None:
-            nonlocal recorded_first
-            if recorded_first:
-                return
-            recorded_first = True
-            self._record_turn_latency(tts_t0)
+            def _record_first_audio_latency() -> None:
+                nonlocal recorded_first
+                if recorded_first:
+                    return
+                recorded_first = True
+                self._record_turn_latency(tts_t0)
 
-        if tts_engine is not None:
-            try:
-                if hasattr(tts_engine, "synthesize_stream"):
-                    def _wrapped_chunks():
-                        src = (
-                            prefetched.iter_chunks()
-                            if prefetched is not None
-                            else _iter_tts_stream(
-                                tts_engine,
-                                cleaned,
-                                cancel_event=self._barge_in_event,
-                                rate=eff_rate,
-                                pitch=eff_pitch,
+            if tts_engine is not None:
+                try:
+                    if hasattr(tts_engine, "synthesize_stream"):
+                        def _wrapped_chunks():
+                            src = (
+                                prefetched.iter_chunks()
+                                if prefetched is not None
+                                else _iter_tts_stream(
+                                    tts_engine,
+                                    cleaned,
+                                    cancel_event=self._barge_in_event,
+                                    rate=eff_rate,
+                                    pitch=eff_pitch,
+                                )
                             )
-                        )
-                        for samples, sr in src:
-                            arr = np.asarray(samples)
-                            if arr.size > 0:
-                                _record_first_audio_latency()
-                            yield samples, sr
+                            for samples, sr in src:
+                                if _is_superseded():
+                                    return
+                                arr = np.asarray(samples)
+                                if arr.size > 0:
+                                    _record_first_audio_latency()
+                                yield samples, sr
 
-                    if turn_stream is not None:
-                        ok = turn_stream.feed_clause(
-                            _wrapped_chunks(),
-                            on_level=_on_level,
-                            cancel_event=self._barge_in_event,
-                            on_audio_start=self._arm_barge_in,
+                        if turn_stream is not None:
+                            ok = turn_stream.feed_clause(
+                                _wrapped_chunks(),
+                                on_level=_on_level,
+                                cancel_event=self._barge_in_event,
+                                on_audio_start=self._arm_barge_in,
+                            )
+                        else:
+                            ok = self.playback.play_pcm_stream(
+                                _wrapped_chunks(),
+                                sample_rate=24000,
+                                on_level=_on_level,
+                                cancel_event=self._barge_in_event,
+                                on_audio_start=self._arm_barge_in,
+                            )
+                        return (
+                            ok
+                            and not self._barge_in_event.is_set()
+                            and not self._stop_event.is_set()
+                            and not _is_superseded()
                         )
-                    else:
-                        ok = self.playback.play_pcm_stream(
-                            _wrapped_chunks(),
-                            sample_rate=24000,
-                            on_level=_on_level,
-                            cancel_event=self._barge_in_event,
-                            on_audio_start=self._arm_barge_in,
-                        )
-                    return ok and not self._barge_in_event.is_set() and not self._stop_event.is_set()
-                samples, sr = _call_tts_synthesize(
-                    tts_engine, cleaned, rate=eff_rate, pitch=eff_pitch
+                    samples, sr = _call_tts_synthesize(
+                        tts_engine, cleaned, rate=eff_rate, pitch=eff_pitch
+                    )
+                    if _is_superseded():
+                        return False
+                    _record_first_audio_latency()
+                    return self._play_interruptible(samples, sr) and not _is_superseded()
+                except Exception as exc:
+                    logger.warning("Streaming TTS failed (%s), using macOS fallback", exc)
+                    log_event("tts_error", level="WARNING", backend=self.backend, error=str(exc))
+
+            if (
+                sys.platform == "darwin"
+                and cfg.tts.fallback_to_macos_say
+                and not self._barge_in_event.is_set()
+                and not _is_superseded()
+            ):
+                self._arm_barge_in()
+                MacOSFallbackTTS.speak(
+                    cleaned,
+                    voice=cfg.tts.macos_voice,
+                    rate=cfg.tts.macos_rate,
+                    cancel_event=self._barge_in_event,
                 )
-                _record_first_audio_latency()
-                return self._play_interruptible(samples, sr)
-            except Exception as exc:
-                logger.warning("Streaming TTS failed (%s), using macOS fallback", exc)
-                log_event("tts_error", level="WARNING", backend=self.backend, error=str(exc))
-
-        if sys.platform == "darwin" and cfg.tts.fallback_to_macos_say and not self._barge_in_event.is_set():
-            self._arm_barge_in()
-            MacOSFallbackTTS.speak(
-                cleaned,
-                voice=cfg.tts.macos_voice,
-                rate=cfg.tts.macos_rate,
-                cancel_event=self._barge_in_event,
-            )
-        return not self._barge_in_event.is_set()
+            return not self._barge_in_event.is_set() and not _is_superseded()
+        finally:
+            if prefetched is not None:
+                prefetched.cancel()
 
     def _speaker_worker(self) -> None:
         """Dedicated background thread speaking queued replies & gapless streaming turns in order."""
         in_streaming_turn = False
+        active_turn_gen = 0
         active_turn_stream: Any = None
         prefetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="perla-clause-pre")
-        pending_next: Optional[tuple[str, _PrefetchedClauseStream]] = None
+        pending_next: Optional[tuple[str, _PrefetchedClauseStream, int]] = None
         deferred_item: Any = None
 
         def _close_turn_stream(aborted: bool) -> None:
@@ -3616,12 +3683,38 @@ class PerlaLivePTY:
                 except Exception:
                     pass
 
+        def _finish_aborted_turn_state(turn_gen: int) -> None:
+            superseded = (
+                turn_gen != self._speech_gen
+                and not self._barge_in_event.is_set()
+                and not self._muted_event.is_set()
+            )
+            if superseded:
+                # Leave Turn B's Thinking/Updated-query HUD and speak queue untouched; do NOT arm follow-up!
+                self._disarm_barge_in()
+                self._current_tts_rms = 0.0
+                self.hud.send_level(0.0, min_interval=0.0)
+                self._is_speaking.clear()
+            else:
+                self._finish_speaking_state(interrupted=self._barge_in_event.is_set())
+
         try:
             while not self._stop_event.is_set():
                 if pending_next is not None:
-                    clause_txt, pre_stream = pending_next
+                    clause_txt, pre_stream, pre_gen = pending_next
                     pending_next = None
-                    item: Any = ("__prefetched_clause__", (clause_txt, pre_stream))
+                    if (
+                        pre_gen != self._speech_gen
+                        or self._barge_in_event.is_set()
+                        or self._muted_event.is_set()
+                    ):
+                        pre_stream.cancel()
+                        if in_streaming_turn:
+                            _close_turn_stream(aborted=True)
+                            in_streaming_turn = False
+                            _finish_aborted_turn_state(pre_gen)
+                        continue
+                    item: Any = ("__prefetched_clause__", (clause_txt, pre_stream, pre_gen))
                 elif deferred_item is not None:
                     item = deferred_item
                     deferred_item = None
@@ -3631,9 +3724,14 @@ class PerlaLivePTY:
                     except queue.Empty:
                         if in_streaming_turn and not self._stream_turn_active.is_set():
                             try:
-                                _close_turn_stream(aborted=self._barge_in_event.is_set())
+                                superseded = (
+                                    active_turn_gen != self._speech_gen
+                                    and not self._barge_in_event.is_set()
+                                    and not self._muted_event.is_set()
+                                )
+                                _close_turn_stream(aborted=self._barge_in_event.is_set() or superseded)
                                 in_streaming_turn = False
-                                self._finish_speaking_state(interrupted=self._barge_in_event.is_set())
+                                _finish_aborted_turn_state(active_turn_gen)
                             except Exception as exc:
                                 logger.exception("Speaker worker recovered from idle-finish error: %s", exc)
                                 log_event("speaker_worker_error", level="ERROR", error=str(exc))
@@ -3649,7 +3747,14 @@ class PerlaLivePTY:
                         kind, payload = item
                         if kind in ("__clause__", "__prefetched_clause__"):
                             if kind == "__prefetched_clause__":
-                                clause_text, pre_stream = payload
+                                clause_text, pre_stream, pre_gen = payload
+                                if pre_gen != self._speech_gen:
+                                    pre_stream.cancel()
+                                    if in_streaming_turn:
+                                        _close_turn_stream(aborted=True)
+                                        in_streaming_turn = False
+                                        _finish_aborted_turn_state(pre_gen)
+                                    continue
                             else:
                                 clause_text = str(payload)
                                 pre_stream = None
@@ -3657,6 +3762,7 @@ class PerlaLivePTY:
                             if not in_streaming_turn:
                                 in_streaming_turn = True
                                 self._speech_gen += 1
+                                active_turn_gen = self._speech_gen
                                 if (
                                     active_turn_stream is None
                                     and self._can_use_persistent_turn_stream()
@@ -3671,7 +3777,12 @@ class PerlaLivePTY:
                                         )
 
                             # If another streaming clause is already queued, start 1-clause lookahead prefetch!
-                            if pending_next is None and deferred_item is None and not self._barge_in_event.is_set():
+                            if (
+                                pending_next is None
+                                and deferred_item is None
+                                and not self._barge_in_event.is_set()
+                                and active_turn_gen == self._speech_gen
+                            ):
                                 try:
                                     nxt = self._speak_queue.get_nowait()
                                 except queue.Empty:
@@ -3686,7 +3797,7 @@ class PerlaLivePTY:
                                             and hasattr(eng_pre, "synthesize_stream")
                                             and nxt_clean
                                         ):
-                                            cur_gen = self._speech_gen
+                                            cur_gen = active_turn_gen
                                             eff_r, eff_p = self._current_tts_prosody()
                                             pending_next = (
                                                 nxt_clean,
@@ -3704,6 +3815,7 @@ class PerlaLivePTY:
                                                     rate=eff_r,
                                                     pitch=eff_p,
                                                 ),
+                                                cur_gen,
                                             )
                                         else:
                                             deferred_item = nxt
@@ -3714,17 +3826,24 @@ class PerlaLivePTY:
                                 clause_text,
                                 turn_stream=active_turn_stream,
                                 prefetched=pre_stream,
+                                expected_gen=active_turn_gen,
                             )
                             if not ok:
                                 deferred_item = None
                                 _close_turn_stream(aborted=True)
                                 in_streaming_turn = False
-                                self._finish_speaking_state(interrupted=True)
+                                _finish_aborted_turn_state(active_turn_gen)
                         elif kind == "__turn_end__":
                             if in_streaming_turn or self._is_speaking.is_set():
-                                _close_turn_stream(aborted=self._barge_in_event.is_set())
+                                superseded = (
+                                    in_streaming_turn
+                                    and active_turn_gen != self._speech_gen
+                                    and not self._barge_in_event.is_set()
+                                    and not self._muted_event.is_set()
+                                )
+                                _close_turn_stream(aborted=self._barge_in_event.is_set() or superseded)
                                 in_streaming_turn = False
-                                self._finish_speaking_state(interrupted=self._barge_in_event.is_set())
+                                _finish_aborted_turn_state(active_turn_gen)
                         continue
 
                     if item:
@@ -3753,7 +3872,7 @@ class PerlaLivePTY:
                     continue
         finally:
             _close_turn_stream(aborted=True)
-            prefetch_pool.shutdown(wait=False, cancel_futures=True)
+            prefetch_pool.shutdown(wait=True, cancel_futures=True)
 
     def _transcript_watcher(self) -> None:
         """Tail `agy` transcript.jsonl or `claude` session JSONL from EOF and queue new replies for TTS."""

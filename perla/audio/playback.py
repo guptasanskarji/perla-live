@@ -32,14 +32,23 @@ _DEFAULT_PEAK_CEILING = 0.92
 
 def _to_float32(samples: np.ndarray) -> np.ndarray:
     arr = np.asarray(samples)
+    if arr.size == 0:
+        return np.zeros(0, dtype=np.float32)
     if arr.dtype == np.int16:
-        return arr.astype(np.float32) / 32768.0
-    return np.clip(arr.astype(np.float32), -1.0, 1.0)
+        out = arr.astype(np.float32) / 32768.0
+    else:
+        out = np.nan_to_num(arr.astype(np.float32), nan=0.0, posinf=1.0, neginf=-1.0)
+        out = np.clip(out, -1.0, 1.0)
+    if out.ndim == 2:
+        out = out.mean(axis=1, dtype=np.float32)
+    elif out.ndim > 2:
+        out = out.reshape(-1)
+    return out
 
 
 def _soft_ceiling_limit(samples: np.ndarray, *, peak_ceiling: float = _DEFAULT_PEAK_CEILING) -> np.ndarray:
     """Apply a smooth soft-knee tanh ceiling limiter so peaks never clip or exceed `peak_ceiling`."""
-    arr = np.asarray(samples, dtype=np.float32)
+    arr = np.nan_to_num(np.asarray(samples, dtype=np.float32), nan=0.0, posinf=1.0, neginf=-1.0)
     if arr.size == 0:
         return arr
     ceiling = float(np.clip(peak_ceiling, 0.2, 0.99))
@@ -284,6 +293,7 @@ class _CallbackStreamState:
         self.fade_in_samples: int = max(0, int(round(self.sample_rate * float(fade_in_ms) / 1000.0)))
         self.samples_emitted: int = 0
         self.last_sample: float = 0.0
+        self.fade_hold_sample: float = 0.0
         self.fading_out: bool = False
         self.fade_pos: int = 0
         self.fade_tail: np.ndarray = np.zeros(0, dtype=np.float32)
@@ -312,8 +322,10 @@ class _CallbackStreamState:
         self.buf_samples = 0
         if parts:
             self.fade_tail = parts[0] if len(parts) == 1 else np.concatenate(parts)
+            self.fade_hold_sample = float(self.fade_tail[-1])
         else:
             self.fade_tail = np.zeros(0, dtype=np.float32)
+            self.fade_hold_sample = self.last_sample
 
     def abort_and_clear(self) -> None:
         with self.cond:
@@ -359,7 +371,7 @@ def _make_audio_callback(
                 )
                 tail_slice = state.fade_tail[state.fade_pos : state.fade_pos + take]
                 if tail_slice.size < take:
-                    pad_val = state.last_sample
+                    pad_val = state.fade_hold_sample
                     pad = np.full(take - tail_slice.size, pad_val, dtype=np.float32)
                     src = np.concatenate([tail_slice, pad]) if tail_slice.size > 0 else pad
                 else:
@@ -399,7 +411,7 @@ def _make_audio_callback(
                 )
                 tail_slice = state.fade_tail[:take]
                 if tail_slice.size < take:
-                    pad = np.full(take - tail_slice.size, state.last_sample, dtype=np.float32)
+                    pad = np.full(take - tail_slice.size, state.fade_hold_sample, dtype=np.float32)
                     src = np.concatenate([tail_slice, pad]) if tail_slice.size > 0 else pad
                 else:
                     src = tail_slice
@@ -530,7 +542,22 @@ class _TurnAudioStream:
             except Exception:
                 pass
             return False
-        new_stream.start()
+        try:
+            new_stream.start()
+        except Exception:
+            with self._pb._stream_op_lock:
+                with self._pb._lock:
+                    if self._pb._out_stream is new_stream:
+                        self._pb._out_stream = None
+                        if self._pb._stream_gen == self._my_gen:
+                            self._pb._stream_playing = False
+                    if self._pb._active_cb_state is state:
+                        self._pb._active_cb_state = None
+                try:
+                    new_stream.close()
+                except Exception:
+                    pass
+            raise
         self._stream = new_stream
         self._cb_state = state
         self.sample_rate = target_sr
@@ -1031,7 +1058,22 @@ class AudioPlayback:
                     except Exception:
                         pass
                     return None, None
-                new_stream.start()
+                try:
+                    new_stream.start()
+                except Exception:
+                    with self._stream_op_lock:
+                        with self._lock:
+                            if self._out_stream is new_stream:
+                                self._out_stream = None
+                                if self._stream_gen == my_gen:
+                                    self._stream_playing = False
+                            if self._active_cb_state is state:
+                                self._active_cb_state = None
+                        try:
+                            new_stream.close()
+                        except Exception:
+                            pass
+                    raise
                 return new_stream, state
 
             new_stream = output_stream_cls(samplerate=target_sr, channels=1, dtype="float32")
@@ -1050,7 +1092,20 @@ class AudioPlayback:
                 except Exception:
                     pass
                 return None, None
-            new_stream.start()
+            try:
+                new_stream.start()
+            except Exception:
+                with self._stream_op_lock:
+                    with self._lock:
+                        if self._out_stream is new_stream:
+                            self._out_stream = None
+                            if self._stream_gen == my_gen:
+                                self._stream_playing = False
+                    try:
+                        new_stream.close()
+                    except Exception:
+                        pass
+                raise
             return new_stream, None
 
         try:

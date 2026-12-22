@@ -122,7 +122,7 @@ _HINGLISH_TTS_RESPELL: dict[str, str] = {
     "krti": "karti",
     "kro": "karo",
     "bta": "bata",
-    "btao": "batao",
+    "btao": "bataao",
     "btana": "bataana",
     "btaya": "bataaya",
     "gyi": "gayi",
@@ -211,8 +211,12 @@ _DEV_CLI_TTS_RESPELL: dict[str, str] = {
 
 _TTS_LEXICON_ALL: dict[str, str] = {**_HINGLISH_TTS_RESPELL, **_DEV_CLI_TTS_RESPELL}
 
+_HINGLISH_UPPERCASE_KEEP: frozenset[str] = frozenset({"HN"})
+
 _HINGLISH_TTS_RE = re.compile(
-    r"\b(" + "|".join(sorted(_HINGLISH_TTS_RESPELL.keys(), key=len, reverse=True)) + r")\b",
+    r"(?<![\w.-])\b("
+    + "|".join(sorted(_HINGLISH_TTS_RESPELL.keys(), key=len, reverse=True))
+    + r")\b(?![\w-]|\.\w)",
     flags=re.IGNORECASE,
 )
 _DEV_CLI_TTS_RE = re.compile(
@@ -222,12 +226,22 @@ _DEV_CLI_TTS_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _ABRUPT_DASH_RE = re.compile(r"\s+[—–-]\s+")
-_ELLIPSIS_PAUSE_RE = re.compile(r"\.{3,}")
+_MID_ELLIPSIS_PAUSE_RE = re.compile(r"\.{3,}(?=\s*\S)")
+_TRAILING_PUNCT_ELLIPSIS_RE = re.compile(r"([!?।])\.{3,}\s*$")
+_TRAILING_ELLIPSIS_RE = re.compile(r"\.{3,}\s*$")
 
 
-def _apply_respell_map(text: str, pattern: re.Pattern[str], mapping: dict[str, str]) -> str:
+def _apply_respell_map(
+    text: str,
+    pattern: re.Pattern[str],
+    mapping: dict[str, str],
+    *,
+    preserve_uppercase: frozenset[str] = frozenset(),
+) -> str:
     def _replace(match: re.Match[str]) -> str:
         word = match.group(0)
+        if preserve_uppercase and word in preserve_uppercase:
+            return word
         target = mapping[word.lower()]
         # Preserve explicit uppercase acronyms/phrases like "A G Y", "JSON lines", "M C P"
         if any(ch.isupper() for ch in target):
@@ -244,7 +258,12 @@ def normalize_hinglish_for_indian_english_tts(text: str) -> str:
     if not text:
         return ""
 
-    out = _apply_respell_map(text, _HINGLISH_TTS_RE, _HINGLISH_TTS_RESPELL)
+    out = _apply_respell_map(
+        text,
+        _HINGLISH_TTS_RE,
+        _HINGLISH_TTS_RESPELL,
+        preserve_uppercase=_HINGLISH_UPPERCASE_KEEP,
+    )
     out = _ABRUPT_DASH_RE.sub(", ", out)
     return out
 
@@ -261,12 +280,20 @@ def apply_tts_pronunciation_lexicon(
 
     out = text
     if include_hinglish:
-        out = _apply_respell_map(out, _HINGLISH_TTS_RE, _HINGLISH_TTS_RESPELL)
+        out = _apply_respell_map(
+            out,
+            _HINGLISH_TTS_RE,
+            _HINGLISH_TTS_RESPELL,
+            preserve_uppercase=_HINGLISH_UPPERCASE_KEEP,
+        )
     if include_dev_terms:
         out = _apply_respell_map(out, _DEV_CLI_TTS_RE, _DEV_CLI_TTS_RESPELL)
     out = _ABRUPT_DASH_RE.sub(", ", out)
-    out = _ELLIPSIS_PAUSE_RE.sub(", ", out)
+    out = _MID_ELLIPSIS_PAUSE_RE.sub(", ", out)
+    out = _TRAILING_PUNCT_ELLIPSIS_RE.sub(r"\1", out)
+    out = _TRAILING_ELLIPSIS_RE.sub(".", out)
     out = re.sub(r",\s*,+", ", ", out)
+    out = re.sub(r",\s*\.", ".", out)
     return _WHITESPACE_RE.sub(" ", out).strip()
 
 
