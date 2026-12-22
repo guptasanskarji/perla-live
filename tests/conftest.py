@@ -12,6 +12,7 @@ from perla.bridge import telegram as telegram_mod
 from perla.gateway import session_watcher as session_watcher_mod
 from perla.mcp import client as mcp_client_mod
 from perla.memory import clipboard_memory as clipboard_memory_mod
+from perla.plugins import loader as plugin_loader_mod
 from perla.proactive import automations as automations_mod
 from perla.utils import latency as latency_mod
 from perla.utils import logging_manager
@@ -32,6 +33,7 @@ def _isolate_perla_runtime_logs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     iso_pinned_sessions = iso_perla / "pinned_sessions.json"
     iso_mcp_config = iso_perla / "mcp_servers.json"
     iso_clipboard_history = iso_perla / "clipboard_history.json"
+    iso_plugins_dir = iso_perla / "plugins"
 
     monkeypatch.setattr(logging_manager, "_ACTIVE_LOG_DIR", iso_logs)
     monkeypatch.setattr(logging_manager, "DEFAULT_LOG_DIR", iso_logs)
@@ -45,6 +47,7 @@ def _isolate_perla_runtime_logs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     monkeypatch.setattr(session_watcher_mod, "DEFAULT_PINNED_SESSIONS_PATH", iso_pinned_sessions)
     monkeypatch.setattr(mcp_client_mod, "DEFAULT_MCP_CONFIG_PATH", iso_mcp_config)
     monkeypatch.setattr(clipboard_memory_mod, "DEFAULT_CLIPBOARD_HISTORY_PATH", iso_clipboard_history)
+    monkeypatch.setattr(plugin_loader_mod, "DEFAULT_PLUGINS_DIR", iso_plugins_dir)
     yield
     # Drain any async queued events into tmp_path before teardown
     try:

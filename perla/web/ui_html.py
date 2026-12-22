@@ -221,7 +221,7 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
   .row-left { min-width: 0; flex: 1; }
   .row-title { font-weight: 600; font-size: 0.9rem; word-break: break-word; }
   .row-sub { font-size: 0.78rem; color: var(--muted); word-break: break-word; }
-  input[type="text"], input[type="password"], textarea {
+  input[type="text"], input[type="password"], textarea, select {
     width: 100%;
     padding: 10px 12px;
     border-radius: 10px;
@@ -230,6 +230,18 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
     color: var(--text);
     font-family: inherit;
     font-size: 0.9rem;
+  }
+  .sparkline-wrap {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+  }
+  .sparkline-svg {
+    width: 100%;
+    height: 64px;
+    display: block;
   }
   textarea {
     font-family: var(--mono);
@@ -345,6 +357,49 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
   <!-- 1. Overview & Health -->
   <section id="panel-overview" class="panel active">
     <div class="grid" id="overview-metrics"></div>
+    <div class="card" id="telemetry-card" style="margin-bottom:18px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
+        <div>
+          <h2 style="margin:0;">Live Telemetry &amp; Latency Sparkline</h2>
+          <div class="row-sub" id="telemetry-summary">Loading runtime telemetry…</div>
+        </div>
+        <button type="button" onclick="loadTelemetry()">Refresh</button>
+      </div>
+      <div class="list" id="telemetry-engines"></div>
+      <div class="sparkline-wrap">
+        <div class="row-sub" id="telemetry-sparkline-label" style="margin-bottom:6px;">Recent turn total latency (ms)</div>
+        <div id="telemetry-sparkline-host"></div>
+      </div>
+    </div>
+    <div class="grid-2" style="margin-bottom:18px;">
+      <div class="card" id="plugins-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
+          <div>
+            <h2 style="margin:0;">Custom Plugins</h2>
+            <div class="row-sub" id="plugins-summary">Loading ~/.perla/plugins…</div>
+          </div>
+          <button type="button" onclick="loadPlugins()">Refresh</button>
+        </div>
+        <div class="list" id="plugins-list">
+          <div class="row-sub">No custom plugins loaded yet.</div>
+        </div>
+      </div>
+      <div class="card" id="clipboard-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
+          <div>
+            <h2 style="margin:0;">Clipboard Memory (24h Privacy-Filtered)</h2>
+            <div class="row-sub" id="clipboard-summary">Loading redacted clipboard history…</div>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" onclick="loadClipboard()">Refresh</button>
+            <button type="button" class="danger" onclick="clearClipboardHistory()">Clear</button>
+          </div>
+        </div>
+        <div class="list" id="clipboard-list">
+          <div class="row-sub">No clipboard entries stored yet.</div>
+        </div>
+      </div>
+    </div>
     <div class="card" style="margin-bottom:18px;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
         <div>
@@ -525,6 +580,20 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
 
   <!-- 7. Voiceprint & Routines -->
   <section id="panel-voice" class="panel">
+    <div class="card" id="voice-preview-card" style="margin-bottom:18px;">
+      <h2>Voice Studio Preview (Speech Cleaner &amp; Mode Prosody)</h2>
+      <div class="row-sub" style="margin-bottom:10px;">Test how Perla cleans text and applies mode rate/pitch (max 140 chars, secrets automatically redacted).</div>
+      <div class="inline-form">
+        <input type="text" id="voice-preview-input" maxlength="140" placeholder="Type a short line to preview (e.g. Hey! Build green hai aur 2 tasks pending hain)..." />
+        <select id="voice-preview-mode" style="width:auto;min-width:130px;">
+          <option value="normal">Normal</option>
+          <option value="brief">Brief</option>
+          <option value="study">Study</option>
+        </select>
+        <button type="button" class="primary" onclick="runVoicePreview()">Preview</button>
+      </div>
+      <div class="list" id="voice-preview-output"></div>
+    </div>
     <div class="grid-2">
       <div class="card">
         <h2>Owner Voiceprint Lock</h2>
@@ -619,11 +688,228 @@ async function loadOverview() {
     document.getElementById('doctor-checks').innerHTML = (data.checks || []).map(c =>
       `<div class="row"><div class="row-left"><div class="row-title">${esc(c.name)}</div><div class="row-sub">${esc(c.detail)}</div></div><span class="badge ${c.ok ? 'ok' : 'warn'}">${c.ok ? 'OK' : 'WARN'}</span></div>`
     ).join('');
+    loadTelemetry();
+    loadPlugins();
+    loadClipboard();
     loadRag();
     loadTelegramChat();
     loadSessions();
     loadAutomations();
     loadModels();
+  } catch (e) { toast(e.message, true); }
+}
+
+const SVG_NS = 'ht' + 'tp://www.w3.org/2000/svg';
+
+function renderLatencySparkline(values) {
+  const host = document.getElementById('telemetry-sparkline-host');
+  const lbl = document.getElementById('telemetry-sparkline-label');
+  if (!host) return;
+  host.textContent = '';
+  const nums = (Array.isArray(values) ? values : []).map(Number).filter(v => Number.isFinite(v) && v >= 0);
+  if (!nums.length) {
+    lbl.textContent = 'Recent turn total latency (ms) · No turns recorded yet';
+    const empty = document.createElement('div');
+    empty.className = 'row-sub';
+    empty.textContent = 'Speak a voice turn to populate the offline latency sparkline.';
+    host.appendChild(empty);
+    return;
+  }
+  const minVal = Math.min(...nums);
+  const maxVal = Math.max(...nums);
+  lbl.textContent = `Recent ${nums.length} turn(s) · min ${minVal.toFixed(0)} ms · max ${maxVal.toFixed(0)} ms · latest ${nums[nums.length - 1].toFixed(0)} ms`;
+
+  const w = 420;
+  const h = 64;
+  const pad = 6;
+  const span = Math.max(1, maxVal - minVal);
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+  svg.setAttribute('class', 'sparkline-svg');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', 'Latency sparkline');
+
+  const pts = nums.map((val, idx) => {
+    const x = nums.length === 1 ? (w / 2) : (pad + (idx * (w - pad * 2)) / (nums.length - 1));
+    const y = h - pad - ((val - minVal) / span) * (h - pad * 2);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+
+  if (nums.length > 1) {
+    const poly = document.createElementNS(SVG_NS, 'polyline');
+    poly.setAttribute('fill', 'none');
+    poly.setAttribute('stroke', 'currentColor');
+    poly.setAttribute('stroke-width', '2.2');
+    poly.setAttribute('stroke-linecap', 'round');
+    poly.setAttribute('stroke-linejoin', 'round');
+    poly.setAttribute('points', pts.join(' '));
+    poly.style.color = 'var(--accent)';
+    svg.appendChild(poly);
+  }
+  const lastPt = pts[pts.length - 1].split(',');
+  const dot = document.createElementNS(SVG_NS, 'circle');
+  dot.setAttribute('cx', lastPt[0]);
+  dot.setAttribute('cy', lastPt[1]);
+  dot.setAttribute('r', '3.5');
+  dot.setAttribute('fill', 'var(--ok)');
+  svg.appendChild(dot);
+
+  host.appendChild(svg);
+}
+
+async function loadTelemetry() {
+  try {
+    const data = await api('/api/telemetry');
+    const eng = data.engines || {};
+    const lat = data.latency || {};
+    const sumEl = document.getElementById('telemetry-summary');
+    sumEl.textContent = `RSS ${data.rss_mb || 0} MB · Uptime ${data.uptime_seconds || 0}s · ${lat.count || 0} recent turn(s)`;
+
+    const engEl = document.getElementById('telemetry-engines');
+    engEl.textContent = '';
+    const row = document.createElement('div');
+    row.className = 'row';
+    const left = document.createElement('div');
+    left.className = 'row-left';
+    const title = document.createElement('div');
+    title.className = 'row-title';
+    title.textContent = `Backend: ${eng.backend || 'agy'} · TTS: ${eng.tts || 'edge'} · STT: ${eng.stt || 'hybrid'}`;
+    const sub = document.createElement('div');
+    sub.className = 'row-sub';
+    sub.textContent = `KWS: ${eng.kws || 'auto'} · Smart-Turn: ${eng.smart_turn ? 'enabled' : 'off'}`;
+    left.appendChild(title);
+    left.appendChild(sub);
+    row.appendChild(left);
+    engEl.appendChild(row);
+
+    renderLatencySparkline(lat.recent_total_ms || []);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function loadPlugins() {
+  try {
+    const data = await api('/api/plugins');
+    const items = Array.isArray(data.plugins) ? data.plugins : [];
+    const sumEl = document.getElementById('plugins-summary');
+    sumEl.textContent = `${data.count || 0} plugin(s) loaded · ${data.plugins_dir || '~/.perla/plugins'}`;
+
+    const listEl = document.getElementById('plugins-list');
+    listEl.textContent = '';
+    if (!items.length) {
+      const empty = document.createElement('div');
+      empty.className = 'row-sub';
+      empty.textContent = 'No custom plugins loaded. Add .py files to ~/.perla/plugins/.';
+      listEl.appendChild(empty);
+      return;
+    }
+    for (const p of items) {
+      const row = document.createElement('div');
+      row.className = 'row';
+      const left = document.createElement('div');
+      left.className = 'row-left';
+      const title = document.createElement('div');
+      title.className = 'row-title';
+      title.textContent = String(p.name || p.filename || 'Plugin');
+      const sub = document.createElement('div');
+      sub.className = 'row-sub';
+      sub.textContent = `${p.description || 'Custom plugin'} · ${p.filename || ''}`;
+      left.appendChild(title);
+      left.appendChild(sub);
+
+      const badge = document.createElement('span');
+      badge.className = 'badge ' + (p.remote_safe ? 'ok' : 'off');
+      badge.textContent = p.remote_safe ? 'Remote-Safe' : 'Local-Only';
+
+      row.appendChild(left);
+      row.appendChild(badge);
+      listEl.appendChild(row);
+    }
+  } catch (e) { toast(e.message, true); }
+}
+
+async function loadClipboard() {
+  try {
+    const data = await api('/api/clipboard?limit=15');
+    const entries = Array.isArray(data.entries) ? data.entries : [];
+    const sumEl = document.getElementById('clipboard-summary');
+    sumEl.textContent = `${data.count || 0} redacted entry(s) in 24h rolling history`;
+
+    const listEl = document.getElementById('clipboard-list');
+    listEl.textContent = '';
+    if (!entries.length) {
+      const empty = document.createElement('div');
+      empty.className = 'row-sub';
+      empty.textContent = 'Clipboard history is empty.';
+      listEl.appendChild(empty);
+      return;
+    }
+    for (const e of entries) {
+      const row = document.createElement('div');
+      row.className = 'row';
+      const left = document.createElement('div');
+      left.className = 'row-left';
+      const title = document.createElement('div');
+      title.className = 'row-title';
+      title.textContent = String(e.preview || '');
+      const sub = document.createElement('div');
+      sub.className = 'row-sub';
+      const appPart = e.app_name ? (' · ' + String(e.app_name)) : '';
+      sub.textContent = `#${e.id} · ${e.kind || 'text'}${appPart}`;
+      left.appendChild(title);
+      left.appendChild(sub);
+
+      const badge = document.createElement('span');
+      badge.className = 'badge ok';
+      badge.textContent = String(e.kind || 'text');
+
+      row.appendChild(left);
+      row.appendChild(badge);
+      listEl.appendChild(row);
+    }
+  } catch (e) { toast(e.message, true); }
+}
+
+async function clearClipboardHistory() {
+  try {
+    const data = await api('/api/clipboard/clear', { method: 'POST', body: '{}' });
+    toast(`Cleared ${data.removed || 0} clipboard entry(s)`);
+    loadClipboard();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function runVoicePreview() {
+  const inp = document.getElementById('voice-preview-input');
+  const modeSel = document.getElementById('voice-preview-mode');
+  const outEl = document.getElementById('voice-preview-output');
+  const text = (inp.value || '').trim();
+  if (!text) { toast('Enter preview text first', true); return; }
+  try {
+    const data = await api('/api/voice/preview', {
+      method: 'POST',
+      body: JSON.stringify({ text, mode: modeSel.value || 'normal' }),
+    });
+    outEl.textContent = '';
+    const row = document.createElement('div');
+    row.className = 'row';
+    const left = document.createElement('div');
+    left.className = 'row-left';
+    const title = document.createElement('div');
+    title.className = 'row-title';
+    title.textContent = String(data.spoken_text || '');
+    const sub = document.createElement('div');
+    sub.className = 'row-sub';
+    sub.textContent = `Mode: ${data.mode} · Rate: ${data.rate} · Pitch: ${data.pitch} · Engine: ${data.engine} (${data.voice})`;
+    left.appendChild(title);
+    left.appendChild(sub);
+
+    const badge = document.createElement('span');
+    badge.className = 'badge ok';
+    badge.textContent = data.played ? 'Played' : 'Preview Ready';
+
+    row.appendChild(left);
+    row.appendChild(badge);
+    outEl.appendChild(row);
+    toast('Voice preview ready');
   } catch (e) { toast(e.message, true); }
 }
 

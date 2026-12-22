@@ -45,12 +45,14 @@ from perla.actions.calendar_sync import (
     is_calendar_query,
 )
 from perla.actions.commands import fetch_weather, search_local_files
+from perla.actions.github_watchdog import GitHubWatchdog
 from perla.brain import BrainTurnResult, StandaloneBrain
 from perla.brain.providers import DEFAULT_SECRETS_PATH, resolve_api_key
 from perla.brain.tools import BrainToolRegistry
 from perla.config import BrainConfig, PerlaConfig, load_config
 from perla.gateway.session_watcher import MultiSessionManager
 from perla.memory import ClipboardMemoryManager, PersonalMemoryManager
+from perla.plugins import PluginManager
 from perla.proactive.automations import PersonalAutomationManager
 from perla.tts.text_cleaner import condense_for_speech
 from perla.utils.logging_manager import init_logging, log_event, redact_secrets, shutdown_logging
@@ -1522,6 +1524,8 @@ class TelegramBridge:
         memory: Optional[PersonalMemoryManager] = None,
         notes_timers: Optional[NotesAndTimersManager] = None,
         clipboard_memory: Optional[ClipboardMemoryManager] = None,
+        github_watchdog: Optional[GitHubWatchdog] = None,
+        plugins: Optional[PluginManager] = None,
         brain: Optional[StandaloneBrain] = None,
         brain_config: Optional[BrainConfig] = None,
         vision: Optional[VisionClient] = None,
@@ -1559,6 +1563,8 @@ class TelegramBridge:
         self.memory = memory or PersonalMemoryManager()
         self.notes_timers = notes_timers or NotesAndTimersManager()
         self.clipboard_memory = clipboard_memory or ClipboardMemoryManager()
+        self.github_watchdog = github_watchdog or GitHubWatchdog(secrets_path=secrets_path)
+        self.plugins = plugins or PluginManager()
         self._owns_brain: bool = bool(_owns_brain)
         self.brain = _isolate_remote_brain(brain)
         self._brain_config = brain_config or (
@@ -2057,6 +2063,10 @@ class TelegramBridge:
         if clip_res.matched:
             return (clip_res.message, "local")
 
+        gh_res = self.github_watchdog.handle(clean, source="telegram")
+        if gh_res.matched:
+            return (gh_res.message, "local")
+
         nt_res = self.notes_timers.handle(clean)
         if nt_res.matched:
             return (nt_res.message, "local")
@@ -2082,6 +2092,15 @@ class TelegramBridge:
                     city = cand
             ok, summary = fetch_weather(city)
             return (summary if ok else f"Weather lookup failed: {summary}", "local")
+
+        # 5b. Opt-in Remote-Safe Custom Plugins (strictly AFTER core reflexes & Remote SafetyGate)
+        plugin_res = self.plugins.handle(
+            clean,
+            source="telegram",
+            context={"channel": "telegram", "chat_id": str(chat_id or "")},
+        )
+        if plugin_res.matched:
+            return (plugin_res.message, "plugin")
 
         # 6. Active agy session -> Automatic Free Fallback (Isolated StandaloneBrain)
         llm_reply, llm_route = self._answer_prompt_with_llm(
@@ -2736,6 +2755,8 @@ def build_bridge_from_config(
     memory: Optional[PersonalMemoryManager] = None,
     notes_timers: Optional[NotesAndTimersManager] = None,
     clipboard_memory: Optional[ClipboardMemoryManager] = None,
+    github_watchdog: Optional[GitHubWatchdog] = None,
+    plugins: Optional[PluginManager] = None,
     brain: Optional[StandaloneBrain] = None,
     vision: Optional[VisionClient] = None,
     automations: Optional[PersonalAutomationManager] = None,
@@ -2806,6 +2827,13 @@ def build_bridge_from_config(
         memory=mem,
         notes_timers=nt,
         clipboard_memory=clipboard_memory,
+        github_watchdog=github_watchdog
+        or GitHubWatchdog(
+            enabled=config.github_watchdog.enabled,
+            repos=config.github_watchdog.repos,
+            secrets_path=config.brain.secrets_file,
+        ),
+        plugins=plugins,
         brain=br,
         brain_config=config.brain,
         vision=vision or VisionClient(config=config.brain),

@@ -286,3 +286,8 @@ rag:
   max_file_mb: 5
   max_chunks_per_file: 40
   max_files: 5000
+
+github_watchdog:
+  # Optional GitHub CI Watchdog & PR Assistant (configure repos here or via PERLA_GITHUB_REPOS in ~/.perla/secrets.env).
+  enabled: true
+  repos: []

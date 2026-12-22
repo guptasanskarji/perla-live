@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 import urllib.parse
@@ -29,6 +30,11 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows fallback
+    resource = None  # type: ignore[assignment]
 
 from perla.actions.routines import RoutineManager
 from perla.audio.voiceprint import DEFAULT_VOICEPRINT_PATH, OwnerVoiceprintVerifier
@@ -42,18 +48,27 @@ from perla.bridge import telegram as telegram_mod
 from perla.config import PerlaConfig, load_config
 from perla.gateway.session_watcher import MultiSessionManager
 from perla.mcp import DEFAULT_MCP_CONFIG_PATH, setup_mcp_config
-from perla.memory import PersonalMemoryManager, contains_sensitive_secret
+from perla.memory import (
+    ClipboardMemoryManager,
+    PersonalMemoryManager,
+    contains_sensitive_secret,
+)
+from perla.memory import clipboard_memory as clipboard_memory_mod
+from perla.plugins import PluginManager
+from perla.plugins import loader as plugin_loader_mod
 from perla.proactive import automations as automations_mod
 from perla.proactive.automations import PersonalAutomationManager
 from perla.rag import DEFAULT_RAG_DB_PATH, SecondBrainIndex
+from perla.tts.text_cleaner import clean_for_speech
 from perla.utils.latency import LatencyProfiler
-from perla.utils.logging_manager import SECRET_PATTERNS
+from perla.utils.logging_manager import SECRET_PATTERNS, redact_secrets
 from perla.utils.model_provisioner import (
     get_models_dir,
     get_models_status,
     normalize_model_keys,
     provision_models,
 )
+from perla.utils.modes import VoiceModeManager
 from perla.utils.notes_timers import NotesAndTimersManager, _get_tasks_file_lock
 from perla.web.ui_html import render_dashboard_html
 
@@ -72,6 +87,21 @@ ALLOWED_SECRET_KEYS: tuple[str, ...] = (
 )
 
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+
+
+def _get_process_rss_mb() -> float:
+    """Return current process max RSS in MB using stdlib `resource` (zero dependencies)."""
+    if resource is None:
+        return 0.0
+    try:
+        rss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        if rss <= 0:
+            return 0.0
+        if sys.platform == "darwin":
+            return round(rss / (1024.0 * 1024.0), 1)
+        return round(rss / 1024.0, 1)
+    except Exception:
+        return 0.0
 
 
 @dataclass
@@ -94,6 +124,8 @@ class DashboardPaths:
     agy_brain_dir: Optional[Path] = None
     claude_projects_dir: Optional[Path] = None
     pinned_sessions_path: Optional[Path] = None
+    plugins_dir: Optional[Path] = None
+    clipboard_history_path: Optional[Path] = None
 
     @classmethod
     def from_config(cls, config_path: Path, cfg: PerlaConfig) -> "DashboardPaths":
@@ -118,6 +150,8 @@ class DashboardPaths:
             telegram_chat_path=telegram_mod.DEFAULT_TELEGRAM_CHAT_PATH,
             automations_path=automations_mod.DEFAULT_AUTOMATIONS_PATH,
             models_dir=get_models_dir(),
+            plugins_dir=plugin_loader_mod.DEFAULT_PLUGINS_DIR,
+            clipboard_history_path=clipboard_memory_mod.DEFAULT_CLIPBOARD_HISTORY_PATH,
         )
 
 
@@ -262,6 +296,9 @@ class DashboardServer:
         automations: Optional[PersonalAutomationManager] = None,
         notes_timers: Optional[NotesAndTimersManager] = None,
         provision_models_fn: Optional[Callable[..., list[Any]]] = None,
+        plugins: Optional[PluginManager] = None,
+        clipboard_memory: Optional[ClipboardMemoryManager] = None,
+        voice_preview_fn: Optional[Callable[..., Any]] = None,
     ) -> None:
         self.config_path = (
             Path(config_path)
@@ -274,8 +311,10 @@ class DashboardServer:
         self._requested_port = int(port)
         self._doctor_fn = doctor_fn
         self._provision_models_fn = provision_models_fn or provision_models
+        self._voice_preview_fn = voice_preview_fn
         self._heartbeat_interval_s = max(0.2, float(heartbeat_interval_s))
         self.csrf_token: str = secrets.token_urlsafe(32)
+        self._started_monotonic: float = time.monotonic()
 
         self._lock = threading.Lock()
         self._rag_lock = threading.Lock()
@@ -288,6 +327,8 @@ class DashboardServer:
         self._owns_session_watcher: bool = session_watcher is None
         self._automations: Optional[PersonalAutomationManager] = automations
         self._notes_timers: Optional[NotesAndTimersManager] = notes_timers
+        self._plugins: Optional[PluginManager] = plugins
+        self._clipboard_memory: Optional[ClipboardMemoryManager] = clipboard_memory
         self._session_watcher: MultiSessionManager = (
             session_watcher
             if session_watcher is not None
@@ -907,6 +948,155 @@ class DashboardServer:
             return Path(self.paths.models_dir).expanduser()
         return get_models_dir()
 
+    def _get_telemetry(self) -> dict[str, Any]:
+        profiler = LatencyProfiler(log_path=self.paths.latency_path)
+        summary = profiler.summarize(limit=30)
+        recent = profiler.read_recent(limit=30)
+        recent_total_ms = [
+            round(float(e["total_ms"]), 1)
+            for e in recent
+            if isinstance(e, dict) and e.get("total_ms") is not None
+        ]
+        summary["recent_total_ms"] = recent_total_ms
+        return {
+            "rss_mb": _get_process_rss_mb(),
+            "uptime_seconds": round(max(0.0, time.monotonic() - self._started_monotonic), 1),
+            "engines": {
+                "backend": self.config.gateway.active_backend,
+                "tts": self.config.tts.engine,
+                "stt": self.config.stt.engine,
+                "kws": self.config.wake.kws_engine,
+                "smart_turn": bool(self.config.stt.smart_turn_enabled),
+            },
+            "latency": summary,
+        }
+
+    def _voice_preview(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        raw_text = str(payload.get("text") or "").strip()
+        if not raw_text:
+            return HTTPStatus.BAD_REQUEST, {"error": "Preview text cannot be empty."}
+        capped = raw_text[:140]
+        redacted = redact_secrets(capped)
+        raw_mode = str(payload.get("mode") or "normal").strip().lower()
+        mode = raw_mode if raw_mode in ("normal", "brief", "study", "focus") else "normal"
+        spoken_text = clean_for_speech(redacted, apply_lexicon=True)
+        rate, pitch = VoiceModeManager(initial_mode=mode).get_tts_prosody(
+            default_rate=self.config.tts.edge_rate,
+            default_pitch="+0Hz",
+        )
+        played = False
+        preview_note = "Dry preview generated (non-blocking)."
+        if self._voice_preview_fn is not None:
+            try:
+                fn_out = self._voice_preview_fn(spoken_text, mode=mode, rate=rate, pitch=pitch)
+                played = True
+                if isinstance(fn_out, str) and fn_out.strip():
+                    preview_note = redact_secrets(fn_out.strip()[:200])
+                else:
+                    preview_note = "Voice preview dispatched."
+            except TypeError:
+                try:
+                    self._voice_preview_fn(spoken_text, mode)
+                    played = True
+                    preview_note = "Voice preview dispatched."
+                except Exception as exc:
+                    return HTTPStatus.INTERNAL_SERVER_ERROR, {
+                        "error": f"Voice preview failed: {redact_secrets(str(exc))}"
+                    }
+            except Exception as exc:
+                return HTTPStatus.INTERNAL_SERVER_ERROR, {
+                    "error": f"Voice preview failed: {redact_secrets(str(exc))}"
+                }
+
+        return HTTPStatus.OK, {
+            "ok": True,
+            "mode": mode,
+            "engine": self.config.tts.engine,
+            "voice": (
+                self.config.tts.edge_voice
+                if self.config.tts.engine.lower() == "edge"
+                else self.config.tts.voice
+            ),
+            "original_text": redacted,
+            "spoken_text": spoken_text,
+            "rate": rate,
+            "pitch": pitch,
+            "played": played,
+            "note": preview_note,
+        }
+
+    def _get_plugins_dir(self) -> Path:
+        if self.paths.plugins_dir is not None:
+            return Path(self.paths.plugins_dir).expanduser()
+        return plugin_loader_mod.DEFAULT_PLUGINS_DIR
+
+    def _get_plugins_manager(self) -> PluginManager:
+        target = self._get_plugins_dir()
+        if self._plugins is not None:
+            try:
+                if self._plugins.plugins_dir.resolve(strict=False) == target.resolve(strict=False):
+                    return self._plugins
+            except OSError:
+                if self._plugins.plugins_dir == target:
+                    return self._plugins
+        return PluginManager(plugins_dir=target)
+
+    def _get_plugins(self) -> dict[str, Any]:
+        mgr = self._get_plugins_manager()
+        items = mgr.list_plugins()
+        return {
+            "plugins_dir": str(mgr.plugins_dir),
+            "count": len(items),
+            "plugins": items,
+            "errors": mgr.load_errors,
+        }
+
+    def _get_clipboard_path(self) -> Path:
+        if self.paths.clipboard_history_path is not None:
+            return Path(self.paths.clipboard_history_path).expanduser()
+        return clipboard_memory_mod.DEFAULT_CLIPBOARD_HISTORY_PATH
+
+    def _get_clipboard_manager(self) -> ClipboardMemoryManager:
+        target = self._get_clipboard_path()
+        if self._clipboard_memory is not None:
+            try:
+                if self._clipboard_memory.path.resolve(strict=False) == target.resolve(strict=False):
+                    return self._clipboard_memory
+            except OSError:
+                if self._clipboard_memory.path == target:
+                    return self._clipboard_memory
+        return ClipboardMemoryManager(path=target)
+
+    def _get_clipboard(self, limit: int = 20) -> dict[str, Any]:
+        cap = max(1, min(60, int(limit)))
+        mgr = self._get_clipboard_manager()
+        entries = mgr.list_entries(limit=cap)
+        out: list[dict[str, Any]] = []
+        for e in entries:
+            compact = " ".join(redact_secrets(e.text).split())
+            preview = compact if len(compact) <= 140 else compact[:139].rstrip() + "…"
+            out.append(
+                {
+                    "id": e.id,
+                    "kind": e.kind,
+                    "preview": preview,
+                    "app_name": redact_secrets(e.app_name),
+                    "copied_at": e.copied_at,
+                    "urls_count": len(e.urls),
+                }
+            )
+        return {
+            "path": str(mgr.path),
+            "count": len(out),
+            "entries": out,
+        }
+
+    def _clear_clipboard(self) -> dict[str, Any]:
+        with self._lock:
+            mgr = self._get_clipboard_manager()
+            removed = mgr.clear()
+        return {"ok": True, "cleared": True, "removed": removed}
+
     def _get_models(self) -> dict[str, Any]:
         mdir = self._get_models_dir()
         items = get_models_status(models_dir=mdir)
@@ -1169,6 +1359,20 @@ class DashboardServer:
                 if route == "/api/models":
                     self._send_json(HTTPStatus.OK, dash._get_models())
                     return
+                if route == "/api/telemetry":
+                    self._send_json(HTTPStatus.OK, dash._get_telemetry())
+                    return
+                if route == "/api/plugins":
+                    self._send_json(HTTPStatus.OK, dash._get_plugins())
+                    return
+                if route == "/api/clipboard":
+                    raw_limit = (qs.get("limit") or ["20"])[0]
+                    try:
+                        limit = max(1, min(60, int(raw_limit)))
+                    except (TypeError, ValueError):
+                        limit = 20
+                    self._send_json(HTTPStatus.OK, dash._get_clipboard(limit=limit))
+                    return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})
 
@@ -1265,6 +1469,13 @@ class DashboardServer:
                 if route == "/api/models/setup":
                     status, data = dash._start_models_setup(body)
                     self._send_json(status, data)
+                    return
+                if route == "/api/voice/preview":
+                    status, data = dash._voice_preview(body)
+                    self._send_json(status, data)
+                    return
+                if route == "/api/clipboard/clear":
+                    self._send_json(HTTPStatus.OK, dash._clear_clipboard())
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})

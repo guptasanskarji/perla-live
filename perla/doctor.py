@@ -1157,9 +1157,19 @@ def main() -> None:
         action="store_true",
         help="Re-download and overwrite already installed models (used with --setup-models)",
     )
+    parser.add_argument(
+        "--wizard",
+        action="store_true",
+        help="Run the 60-second interactive setup wizard (API keys, wake phrase, default voice mode)",
+    )
     args = parser.parse_args()
 
     cfg_path = Path(args.config)
+    if args.wizard:
+        from perla.setup_wizard import run_setup_wizard
+
+        res = run_setup_wizard(config_path=cfg_path, doctor_fn=run_doctor)
+        sys.exit(0 if res.get("ok") else 1)
     if args.setup_models is not None:
         ok, msg = _setup_models_cli(args.setup_models, force=args.force)
         print(msg)

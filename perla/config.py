@@ -113,6 +113,11 @@ class ConversationConfig:
     barge_in_grace_seconds: float = 0.45
     hot_reload: bool = True
     auto_persona: bool = True
+    default_mode: str = "normal"
+
+    def __post_init__(self) -> None:
+        raw = str(self.default_mode or "normal").strip().lower()
+        self.default_mode = raw if raw in ("normal", "brief", "study", "focus") else "normal"
 
 
 @dataclass
@@ -293,6 +298,19 @@ class RagConfig:
 
 
 @dataclass
+class GitHubWatchdogConfig:
+    enabled: bool = True
+    repos: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.enabled = True if self.enabled is None else bool(self.enabled)
+        if isinstance(self.repos, list):
+            self.repos = [str(r).strip() for r in self.repos if r is not None and str(r).strip()]
+        else:
+            self.repos = []
+
+
+@dataclass
 class PerlaConfig:
     wake: WakeConfig = field(default_factory=WakeConfig)
     stt: STTConfig = field(default_factory=STTConfig)
@@ -311,6 +329,7 @@ class PerlaConfig:
     bridge: BridgeConfig = field(default_factory=BridgeConfig)
     dashboard: DashboardConfig = field(default_factory=DashboardConfig)
     rag: RagConfig = field(default_factory=RagConfig)
+    github_watchdog: GitHubWatchdogConfig = field(default_factory=GitHubWatchdogConfig)
 
 
 def _build_section(cls: type[T], raw: Any) -> T:
@@ -388,5 +407,6 @@ def load_config(path: Optional[str | Path] = None) -> PerlaConfig:
         bridge=bridge_cfg,
         dashboard=_build_section(DashboardConfig, raw_data.get("dashboard")),
         rag=_build_section(RagConfig, raw_data.get("rag")),
+        github_watchdog=_build_section(GitHubWatchdogConfig, raw_data.get("github_watchdog")),
     )
     return _apply_env_overrides(cfg)

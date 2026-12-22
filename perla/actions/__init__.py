@@ -24,6 +24,11 @@ from perla.actions.diagnostics import (
     is_diagnostics_request,
     run_voice_diagnostics,
 )
+from perla.actions.github_watchdog import (
+    GitHubCommandResult,
+    GitHubWatchdog,
+    validate_repo_slug,
+)
 from perla.actions.routines import RoutineManager, RoutineResult, RoutineSpec
 from perla.actions.safety import RiskLevel, SafetyDecision, SafetyGate
 
@@ -33,6 +38,8 @@ __all__ = [
     "BrowserConfirmationGate",
     "BrowserRisk",
     "CalendarEvent",
+    "GitHubCommandResult",
+    "GitHubWatchdog",
     "HUMAN_HANDOFF_MESSAGE",
     "InstantCommandEngine",
     "InstantCommandResult",
@@ -53,4 +60,5 @@ __all__ = [
     "parse_ics_events",
     "run_voice_diagnostics",
     "sanitize_accessibility_snapshot",
+    "validate_repo_slug",
 ]

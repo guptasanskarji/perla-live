@@ -336,6 +336,7 @@ class ProactiveScheduler:
         calendar_fetcher: Optional[Callable[[float, Optional[datetime]], tuple[bool, list[CalendarEvent], str]]] = None,
         mcp_calendar_summary_fn: Optional[Callable[[], str]] = None,
         mcp_mail_summary_fn: Optional[Callable[[], str]] = None,
+        mcp_github_summary_fn: Optional[Callable[[], str]] = None,
         gate_context_fn: Optional[Callable[[], dict[str, Any]]] = None,
         clock_fn: Optional[Callable[[], datetime]] = None,
         on_tick: Optional[Callable[[], None]] = None,
@@ -359,6 +360,7 @@ class ProactiveScheduler:
         self._calendar_fetcher = calendar_fetcher
         self._mcp_calendar_summary_fn = mcp_calendar_summary_fn
         self._mcp_mail_summary_fn = mcp_mail_summary_fn
+        self._mcp_github_summary_fn = mcp_github_summary_fn
         self._gate_context_fn = gate_context_fn
         self._clock_fn = clock_fn or (lambda: datetime.now().astimezone())
         self._on_tick = on_tick
@@ -562,6 +564,15 @@ class ProactiveScheduler:
                 mail_sum = (self._mcp_mail_summary_fn() or "").strip()
                 if mail_sum:
                     sections.append(mail_sum)
+            except Exception:
+                pass
+
+        # GitHub CI Watchdog & open PR summary (when repos are configured)
+        if self._mcp_github_summary_fn is not None:
+            try:
+                gh_sum = (self._mcp_github_summary_fn() or "").strip()
+                if gh_sum:
+                    sections.append(gh_sum)
             except Exception:
                 pass
 

@@ -58,6 +58,7 @@ neural = [
 perla = "perla.live_pty:main"
 perla-live = "perla.live_pty:main"
 perla-doctor = "perla.doctor:main"
+perla-setup = "perla.setup_wizard:main"
 perla-bridge = "perla.bridge.telegram:main"
 perla-dashboard = "perla.web.dashboard:main"
 

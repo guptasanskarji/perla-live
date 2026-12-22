@@ -47,6 +47,7 @@ import numpy as np
 from perla.actions import (
     BrowserActionGuard,
     BrowserConfirmationGate,
+    GitHubWatchdog,
     InstantCommandEngine,
     RoutineManager,
     SafetyGate,
@@ -72,6 +73,7 @@ from perla.gateway.multi_cli import MultiCLIGateway
 from perla.gateway.session_watcher import MultiSessionManager
 from perla.meetings import MeetingCopilot
 from perla.memory import ClipboardMemoryManager, PersonalMemoryManager
+from perla.plugins import PluginManager
 from perla.proactive import SPEAK as PROACTIVE_SPEAK
 from perla.proactive import (
     PersonalAutomationManager,
@@ -1294,10 +1296,16 @@ class PerlaLivePTY:
             SafetyGate(dry_run=False),
             default_city=config.weather.default_city,
         )
-        self.modes = VoiceModeManager(initial_mode="normal")
+        self.modes = VoiceModeManager(initial_mode=config.conversation.default_mode)
         self.notes_timers = NotesAndTimersManager(on_timer_fired=self._on_timer_fired)
         self.memory = PersonalMemoryManager()
         self.clipboard_memory = ClipboardMemoryManager()
+        self.github_watchdog = GitHubWatchdog(
+            enabled=config.github_watchdog.enabled,
+            repos=config.github_watchdog.repos,
+            secrets_path=config.brain.secrets_file,
+        )
+        self.plugins = PluginManager()
         self._offline_tts: Optional[SherpaOfflineTTSEngine] = None
         self.rag_index = SecondBrainIndex(
             db_path=config.rag.db_path,
@@ -1375,6 +1383,8 @@ class PerlaLivePTY:
                 memory=self.memory,
                 notes_timers=self.notes_timers,
                 clipboard_memory=self.clipboard_memory,
+                github_watchdog=self.github_watchdog,
+                plugins=self.plugins,
                 brain=None,
                 vision=self.vision,
                 automations=self.automations,
@@ -1407,6 +1417,7 @@ class PerlaLivePTY:
             notes_timers=self.notes_timers,
             on_notify=self._on_proactive_notification,
             mcp_mail_summary_fn=fetch_important_gmail_summary,
+            mcp_github_summary_fn=self.github_watchdog.build_briefing_summary,
             gate_context_fn=self._get_proactive_gate_context,
             on_tick=self._check_meeting_suggestion,
             automations=self.automations,
@@ -1421,6 +1432,8 @@ class PerlaLivePTY:
                 session_watcher=self.session_watcher,
                 automations=self.automations,
                 notes_timers=self.notes_timers,
+                plugins=self.plugins,
+                clipboard_memory=self.clipboard_memory,
             )
             if config.dashboard.enabled
             else None
@@ -4260,6 +4273,13 @@ class PerlaLivePTY:
                 self._enqueue_speech(clip_res.message, record_latency=False)
             return True
 
+        gh_res = self.github_watchdog.handle(text, source="voice")
+        if gh_res.matched:
+            self._hud("action", gh_res.title or "Perla · GitHub", gh_res.message)
+            if gh_res.speak and gh_res.message and not self._muted_event.is_set():
+                self._enqueue_speech(gh_res.message, record_latency=False)
+            return True
+
         if self._handle_rag_command(text):
             return True
 
@@ -4349,6 +4369,19 @@ class PerlaLivePTY:
         if lower in ("unmute", "unmute volume"):
             _adjust_system_volume("unmute")
             return True
+
+        # Custom opt-in plugins run LAST so they can never override core safety/sleep/mute/stop commands
+        plugin_res = self.plugins.handle(
+            text,
+            source="voice",
+            context={"mode": self.modes.name, "backend": self.backend},
+        )
+        if plugin_res.matched:
+            self._hud("action", plugin_res.title or "Perla · Plugin", plugin_res.message)
+            if plugin_res.speak and plugin_res.message and not self._muted_event.is_set():
+                self._enqueue_speech(plugin_res.message, record_latency=False)
+            return True
+
         return False
 
     def _handle_rag_command(self, text: str) -> bool:
