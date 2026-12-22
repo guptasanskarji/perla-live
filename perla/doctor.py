@@ -1150,7 +1150,7 @@ def main() -> None:
         nargs="*",
         metavar="MODEL",
         default=None,
-        help="Download & SHA-256 verify neural voice models into ~/.perla/models/ (kws, voiceprint, smart-turn; default: all)",
+        help="Download & SHA-256 verify neural voice models into ~/.perla/models/ (kws, voiceprint, smart-turn, offline-tts; default: core pack)",
     )
     parser.add_argument(
         "--force",

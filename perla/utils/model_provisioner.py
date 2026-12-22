@@ -126,6 +126,27 @@ NEURAL_MODELS: dict[str, NeuralModelSpec] = {
 
 MODEL_KEY_ORDER: tuple[str, ...] = ("kws", "voiceprint", "smart_turn")
 
+OPTIONAL_NEURAL_MODELS: dict[str, NeuralModelSpec] = {
+    "offline_tts": NeuralModelSpec(
+        key="offline_tts",
+        cli_key="offline-tts",
+        name="Offline Neural Voice (Piper Hindi Priyamvada Medium)",
+        url="https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-hi_IN-priyamvada-medium.tar.bz2",
+        filename="vits-piper-hi_IN-priyamvada-medium.tar.bz2",
+        target_name="vits-piper-hi_IN-priyamvada-medium",
+        size_bytes=67_240_610,
+        sha256="399d91cc97eb288725633261f26b715f9a971e3bf7ec4fa1d7910cd0080d37eb",
+        archive=True,
+        license="MIT",
+        description="100% offline Hindi/Hinglish neural voice via sherpa-onnx (~64.1 MB, bundles espeak-ng-data)",
+    ),
+}
+
+ALL_NEURAL_MODELS: dict[str, NeuralModelSpec] = {
+    **NEURAL_MODELS,
+    **OPTIONAL_NEURAL_MODELS,
+}
+
 _KEY_ALIASES: dict[str, str] = {
     "kws": "kws",
     "sherpa-kws": "kws",
@@ -136,6 +157,13 @@ _KEY_ALIASES: dict[str, str] = {
     "smart_turn": "smart_turn",
     "smart-turn": "smart_turn",
     "smartturn": "smart_turn",
+    "offline_tts": "offline_tts",
+    "offline-tts": "offline_tts",
+    "piper": "offline_tts",
+    "piper-hi": "offline_tts",
+    "piper_hi": "offline_tts",
+    "sherpa-tts": "offline_tts",
+    "sherpa_tts": "offline_tts",
 }
 
 
@@ -204,6 +232,52 @@ def discover_smart_turn_model_path(models_dir: Optional[str | Path] = None) -> O
     return None
 
 
+def is_valid_offline_tts_model_dir(model_dir: Path) -> bool:
+    """Return True if `model_dir` is a valid sherpa-onnx Piper VITS or Kokoro TTS directory."""
+    if not model_dir.is_dir():
+        return False
+    tokens = model_dir / "tokens.txt"
+    espeak = model_dir / "espeak-ng-data"
+    if not tokens.is_file() or not espeak.is_dir():
+        return False
+    # Kokoro layout: model.onnx + voices.bin + tokens.txt + espeak-ng-data
+    kokoro_model = model_dir / "model.onnx"
+    kokoro_voices = model_dir / "voices.bin"
+    if (
+        kokoro_model.is_file()
+        and kokoro_model.stat().st_size > 0
+        and kokoro_voices.is_file()
+        and kokoro_voices.stat().st_size > 0
+    ):
+        return True
+    # Piper VITS layout: any non-empty *.onnx + tokens.txt + espeak-ng-data
+    return any(p.is_file() and p.stat().st_size > 0 for p in model_dir.glob("*.onnx"))
+
+
+def discover_offline_tts_model_dir(models_dir: Optional[str | Path] = None) -> Optional[Path]:
+    """Auto-discover an installed sherpa-onnx Piper VITS or Kokoro TTS directory in `~/.perla/models/`."""
+    root = get_models_dir(models_dir)
+    if not root.is_dir():
+        return None
+    primary = root / OPTIONAL_NEURAL_MODELS["offline_tts"].target_name
+    if is_valid_offline_tts_model_dir(primary):
+        return primary
+    # Prefer vits-piper-* or kokoro-* directories deterministically
+    for prefix in ("vits-piper-", "kokoro-"):
+        for child in sorted(root.iterdir()):
+            if child.is_dir() and child.name.lower().startswith(prefix) and is_valid_offline_tts_model_dir(child):
+                return child
+    for child in sorted(root.iterdir()):
+        lname = child.name.lower()
+        if (
+            child.is_dir()
+            and ("piper" in lname or "kokoro" in lname or "tts" in lname)
+            and is_valid_offline_tts_model_dir(child)
+        ):
+            return child
+    return None
+
+
 def _discover_model(key: str, models_dir: Path) -> Optional[Path]:
     if key == "kws":
         return discover_kws_model_dir(models_dir)
@@ -211,7 +285,9 @@ def _discover_model(key: str, models_dir: Path) -> Optional[Path]:
         return discover_voiceprint_model_path(models_dir)
     if key == "smart_turn":
         return discover_smart_turn_model_path(models_dir)
-    spec = NEURAL_MODELS.get(key)
+    if key == "offline_tts":
+        return discover_offline_tts_model_dir(models_dir)
+    spec = ALL_NEURAL_MODELS.get(key)
     if spec is None:
         return None
     cand = models_dir / spec.target_name
@@ -225,10 +301,11 @@ def normalize_model_keys(
     *,
     specs: Optional[Mapping[str, NeuralModelSpec]] = None,
 ) -> list[str]:
-    """Normalize CLI/API model key selectors (`kws`, `voiceprint`, `smart-turn`, or `all`)."""
-    registry = specs if specs is not None else NEURAL_MODELS
-    default_order = [k for k in MODEL_KEY_ORDER if k in registry] + [
-        k for k in registry if k not in MODEL_KEY_ORDER
+    """Normalize CLI/API model key selectors (`kws`, `voiceprint`, `smart-turn`, `offline-tts`, or `all`)."""
+    default_registry = specs if specs is not None else NEURAL_MODELS
+    lookup_registry = specs if specs is not None else ALL_NEURAL_MODELS
+    default_order = [k for k in MODEL_KEY_ORDER if k in default_registry] + [
+        k for k in default_registry if k not in MODEL_KEY_ORDER
     ]
     if keys is None:
         return list(default_order)
@@ -247,8 +324,9 @@ def normalize_model_keys(
     resolved: list[str] = []
     for item in cleaned:
         canonical = _KEY_ALIASES.get(item, item)
-        if canonical not in registry:
-            valid = ", ".join(registry[k].cli_key for k in default_order)
+        if canonical not in lookup_registry:
+            all_order = list(default_order) + [k for k in lookup_registry if k not in default_order]
+            valid = ", ".join(lookup_registry[k].cli_key for k in all_order)
             raise ValueError(f"Unknown model key '{item}'. Valid options: {valid}, all")
         if canonical not in resolved:
             resolved.append(canonical)
@@ -259,10 +337,14 @@ def get_models_status(
     models_dir: Optional[str | Path] = None,
     *,
     specs: Optional[Mapping[str, NeuralModelSpec]] = None,
+    include_optional: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return install status metadata for all neural voice models."""
+    """Return install status metadata for neural voice models (core pack by default, or with optional models)."""
     root = get_models_dir(models_dir)
-    registry = specs if specs is not None else NEURAL_MODELS
+    if specs is not None:
+        registry = specs
+    else:
+        registry = ALL_NEURAL_MODELS if include_optional else NEURAL_MODELS
     order = [k for k in MODEL_KEY_ORDER if k in registry] + [
         k for k in registry if k not in MODEL_KEY_ORDER
     ]
@@ -282,6 +364,7 @@ def get_models_status(
                 "size_bytes": spec.size_bytes,
                 "license": spec.license,
                 "description": spec.description,
+                "optional": spec.key in OPTIONAL_NEURAL_MODELS,
             }
         )
     return items
@@ -507,8 +590,8 @@ def provision_models(
     max_download_bytes: Optional[int] = None,
 ) -> list[ProvisionResult]:
     """Download, SHA-256 verify, and install requested neural voice models idempotently."""
-    registry = specs if specs is not None else NEURAL_MODELS
-    selected_keys = normalize_model_keys(keys, specs=registry)
+    selected_keys = normalize_model_keys(keys, specs=specs)
+    registry = specs if specs is not None else ALL_NEURAL_MODELS
     root = get_models_dir(models_dir)
     root.mkdir(parents=True, exist_ok=True)
 
@@ -641,7 +724,10 @@ def provision_models(
                     promote_src = nested_target
                 else:
                     subdirs = [p for p in stage_dir.iterdir() if p.is_dir()]
-                    if len(subdirs) == 1 and is_valid_kws_model_dir(subdirs[0]):
+                    if len(subdirs) == 1 and (
+                        is_valid_kws_model_dir(subdirs[0])
+                        or is_valid_offline_tts_model_dir(subdirs[0])
+                    ):
                         promote_src = subdirs[0]
                     else:
                         promote_src = stage_dir
@@ -649,6 +735,10 @@ def provision_models(
                 if spec.key == "kws" and not is_valid_kws_model_dir(promote_src):
                     raise ValueError(
                         "Extracted KWS archive is missing required tokens.txt or encoder/decoder/joiner ONNX files."
+                    )
+                if spec.key == "offline_tts" and not is_valid_offline_tts_model_dir(promote_src):
+                    raise ValueError(
+                        "Extracted offline TTS archive is missing required tokens.txt, ONNX model, or espeak-ng-data."
                     )
 
                 _promote_directory(promote_src, target_path)

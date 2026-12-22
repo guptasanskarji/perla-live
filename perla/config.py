@@ -87,6 +87,7 @@ class TTSConfig:
     macos_voice: str = "Lekha"
     macos_rate: int = 200
     fallback_to_macos_say: bool = True
+    offline_model_dir: Optional[str] = None
 
 
 @dataclass
@@ -329,6 +330,8 @@ def _apply_env_overrides(cfg: PerlaConfig) -> PerlaConfig:
         cfg.stt.model = val
     if val := os.environ.get("PERLA_TTS_ENGINE"):
         cfg.tts.engine = val
+    if val := os.environ.get("PERLA_TTS_OFFLINE_MODEL_DIR"):
+        cfg.tts.offline_model_dir = val
     if val := os.environ.get("PERLA_TTS_VOICE"):
         cfg.tts.edge_voice = val
         cfg.tts.voice = val

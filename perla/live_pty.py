@@ -29,7 +29,7 @@ import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 if sys.platform != "win32":
     import fcntl
@@ -71,7 +71,7 @@ from perla.gateway.claude_watcher import ClaudeTranscriptWatcher
 from perla.gateway.multi_cli import MultiCLIGateway
 from perla.gateway.session_watcher import MultiSessionManager
 from perla.meetings import MeetingCopilot
-from perla.memory import PersonalMemoryManager
+from perla.memory import ClipboardMemoryManager, PersonalMemoryManager
 from perla.proactive import SPEAK as PROACTIVE_SPEAK
 from perla.proactive import (
     PersonalAutomationManager,
@@ -96,6 +96,7 @@ from perla.tts.edge_tts_engine import EdgeTTSEngine
 from perla.tts.kokoro_tts import KokoroTTSEngine
 from perla.tts.macos_fallback import MacOSFallbackTTS
 from perla.tts.qwen3_tts import Qwen3TTSEngine
+from perla.tts.sherpa_tts import SherpaOfflineTTSEngine
 from perla.tts.text_cleaner import clean_for_speech, condense_for_speech, split_sentences
 from perla.ui.hud import PerlaHUD
 from perla.utils.context import (
@@ -247,6 +248,7 @@ def _tts_signature(config: PerlaConfig) -> tuple:
         t.qwen3_voice,
         t.qwen3_instruct,
         t.qwen3_lang,
+        t.offline_model_dir,
     )
 
 
@@ -1295,6 +1297,8 @@ class PerlaLivePTY:
         self.modes = VoiceModeManager(initial_mode="normal")
         self.notes_timers = NotesAndTimersManager(on_timer_fired=self._on_timer_fired)
         self.memory = PersonalMemoryManager()
+        self.clipboard_memory = ClipboardMemoryManager()
+        self._offline_tts: Optional[SherpaOfflineTTSEngine] = None
         self.rag_index = SecondBrainIndex(
             db_path=config.rag.db_path,
             max_file_mb=config.rag.max_file_mb,
@@ -1370,6 +1374,7 @@ class PerlaLivePTY:
                 config,
                 memory=self.memory,
                 notes_timers=self.notes_timers,
+                clipboard_memory=self.clipboard_memory,
                 brain=None,
                 vision=self.vision,
                 automations=self.automations,
@@ -1546,7 +1551,76 @@ class PerlaLivePTY:
                 lang=cfg.tts.lang,
                 model_dir=str(self.base_dir / "models"),
             )
+        if engine in ("sherpa", "sherpa-offline", "sherpa_offline"):
+            return SherpaOfflineTTSEngine(
+                model_dir=cfg.tts.offline_model_dir,
+                speed=cfg.tts.speed,
+            )
         return None
+
+    def _get_offline_fallback_tts(self) -> Optional[SherpaOfflineTTSEngine]:
+        """Lazily load `SherpaOfflineTTSEngine` if an offline neural voice model is provisioned."""
+        with self._tts_lock:
+            if isinstance(self.tts, SherpaOfflineTTSEngine):
+                return self.tts if self.tts.is_loaded else None
+            if self._offline_tts is None:
+                self._offline_tts = SherpaOfflineTTSEngine(
+                    model_dir=self.config.tts.offline_model_dir,
+                    speed=self.config.tts.speed,
+                )
+            engine = self._offline_tts
+        if not engine.is_loaded:
+            if not engine.load():
+                return None
+        return engine
+
+    def _speak_with_offline_neural_fallback(
+        self,
+        cleaned: str,
+        *,
+        rate: Optional[str] = None,
+        pitch: Optional[str] = None,
+        on_level: Optional[Callable[[float], None]] = None,
+        expected_gen: Optional[int] = None,
+    ) -> bool:
+        """Speak via local `SherpaOfflineTTSEngine` when cloud TTS fails offline (before robotic say/SAPI5)."""
+        if (
+            self._stop_event.is_set()
+            or self._barge_in_event.is_set()
+            or self._muted_event.is_set()
+            or (expected_gen is not None and self._speech_gen != expected_gen)
+        ):
+            return False
+        offline = self._get_offline_fallback_tts()
+        if offline is None:
+            return False
+        try:
+            if hasattr(self.playback, "play_pcm_stream"):
+                ok = self.playback.play_pcm_stream(
+                    offline.synthesize_stream(
+                        cleaned,
+                        cancel_event=self._barge_in_event,
+                        rate=rate,
+                        pitch=pitch,
+                    ),
+                    sample_rate=offline.sample_rate,
+                    on_level=on_level,
+                    cancel_event=self._barge_in_event,
+                    on_audio_start=self._arm_barge_in,
+                )
+                return bool(ok or self._barge_in_event.is_set())
+            samples, sr = offline.synthesize(
+                cleaned,
+                rate=rate,
+                pitch=pitch,
+                cancel_event=self._barge_in_event,
+            )
+            if samples.size == 0:
+                return self._barge_in_event.is_set()
+            return bool(self._play_interruptible(samples, sr) or self._barge_in_event.is_set())
+        except Exception as exc:
+            logger.warning("Sherpa offline neural fallback failed (%s)", exc)
+            return False
 
     def reload_config(self) -> bool:
         """Hot-reload config.yaml live without restarting perla-live."""
@@ -1573,9 +1647,16 @@ class PerlaLivePTY:
             with self._tts_lock:
                 old_tts = self.tts
                 self.tts = new_tts
+                old_offline = self._offline_tts
+                self._offline_tts = None
             if old_tts is not None and old_tts is not new_tts and hasattr(old_tts, "close"):
                 try:
                     old_tts.close()
+                except Exception:
+                    pass
+            if old_offline is not None and old_offline is not old_tts:
+                try:
+                    old_offline.close()
                 except Exception:
                     pass
             voice_key = (
@@ -3450,7 +3531,17 @@ class PerlaLivePTY:
                                 break
                     return
                 except Exception as e:
-                    logger.warning("TTS failed (%s), using macOS fallback", e)
+                    logger.warning("TTS failed (%s), trying offline neural fallback", e)
+
+            if not _turn_aborted() and self._speak_with_offline_neural_fallback(
+                cleaned,
+                rate=eff_rate,
+                pitch=eff_pitch,
+                on_level=_on_level,
+                expected_gen=my_speech_gen,
+            ):
+                interrupted = interrupted or self._barge_in_event.is_set()
+                return
 
             if sys.platform == "darwin" and cfg.tts.fallback_to_macos_say and not self._barge_in_event.is_set():
                 self._arm_barge_in()
@@ -3637,8 +3728,21 @@ class PerlaLivePTY:
                     _record_first_audio_latency()
                     return self._play_interruptible(samples, sr) and not _is_superseded()
                 except Exception as exc:
-                    logger.warning("Streaming TTS failed (%s), using macOS fallback", exc)
+                    logger.warning("Streaming TTS failed (%s), trying offline neural fallback", exc)
                     log_event("tts_error", level="WARNING", backend=self.backend, error=str(exc))
+
+            if (
+                not self._barge_in_event.is_set()
+                and not _is_superseded()
+                and self._speak_with_offline_neural_fallback(
+                    cleaned,
+                    rate=eff_rate,
+                    pitch=eff_pitch,
+                    on_level=_on_level,
+                    expected_gen=expected_gen,
+                )
+            ):
+                return not self._barge_in_event.is_set() and not _is_superseded()
 
             if (
                 sys.platform == "darwin"
@@ -4148,6 +4252,13 @@ class PerlaLivePTY:
                 if mem_res.speak and mem_res.message and not self._muted_event.is_set():
                     self._enqueue_speech(mem_res.message, record_latency=False)
                 return True
+
+        clip_res = self.clipboard_memory.handle(text, source="voice")
+        if clip_res.matched:
+            self._hud("action", clip_res.title or "Perla · Clipboard", clip_res.message)
+            if clip_res.speak and clip_res.message and not self._muted_event.is_set():
+                self._enqueue_speech(clip_res.message, record_latency=False)
+            return True
 
         if self._handle_rag_command(text):
             return True
@@ -5549,6 +5660,9 @@ class PerlaLivePTY:
                 self.proactive.start()
             if self.rag_watcher is not None:
                 self.rag_watcher.start()
+            clip_thread = self.clipboard_memory.start()
+            if clip_thread is not None:
+                self._register_worker_thread(clip_thread)
 
             if self._stop_event.is_set():
                 return
@@ -5601,6 +5715,11 @@ class PerlaLivePTY:
             except Exception:
                 pass
         self.proactive.stop()
+        if hasattr(self, "clipboard_memory") and self.clipboard_memory is not None:
+            try:
+                self.clipboard_memory.stop(timeout=2.0)
+            except Exception:
+                pass
         if self.rag_watcher is not None:
             self.rag_watcher.stop(timeout=2.0)
         with self._rag_sync_lock:
@@ -5624,9 +5743,16 @@ class PerlaLivePTY:
         MacOSFallbackTTS.stop()
         with self._tts_lock:
             tts_engine = self.tts
+            offline_tts = self._offline_tts
+            self._offline_tts = None
         if tts_engine is not None and hasattr(tts_engine, "close"):
             try:
                 tts_engine.close()
+            except Exception:
+                pass
+        if offline_tts is not None and offline_tts is not tts_engine:
+            try:
+                offline_tts.close()
             except Exception:
                 pass
         self.hud.stop()

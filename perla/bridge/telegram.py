@@ -50,7 +50,7 @@ from perla.brain.providers import DEFAULT_SECRETS_PATH, resolve_api_key
 from perla.brain.tools import BrainToolRegistry
 from perla.config import BrainConfig, PerlaConfig, load_config
 from perla.gateway.session_watcher import MultiSessionManager
-from perla.memory import PersonalMemoryManager
+from perla.memory import ClipboardMemoryManager, PersonalMemoryManager
 from perla.proactive.automations import PersonalAutomationManager
 from perla.tts.text_cleaner import condense_for_speech
 from perla.utils.logging_manager import init_logging, log_event, redact_secrets, shutdown_logging
@@ -1521,6 +1521,7 @@ class TelegramBridge:
         environ: Optional[dict[str, str]] = None,
         memory: Optional[PersonalMemoryManager] = None,
         notes_timers: Optional[NotesAndTimersManager] = None,
+        clipboard_memory: Optional[ClipboardMemoryManager] = None,
         brain: Optional[StandaloneBrain] = None,
         brain_config: Optional[BrainConfig] = None,
         vision: Optional[VisionClient] = None,
@@ -1557,6 +1558,7 @@ class TelegramBridge:
         )
         self.memory = memory or PersonalMemoryManager()
         self.notes_timers = notes_timers or NotesAndTimersManager()
+        self.clipboard_memory = clipboard_memory or ClipboardMemoryManager()
         self._owns_brain: bool = bool(_owns_brain)
         self.brain = _isolate_remote_brain(brain)
         self._brain_config = brain_config or (
@@ -2046,10 +2048,14 @@ class TelegramBridge:
         if outbound_query is not None:
             return self._handle_outbound_file_request(outbound_query, chat_id=chat_id)
 
-        # 5. Instant local reflexes (Memory, Todos/Notes/Timers, Google Calendar, File Search, Weather)
+        # 5. Instant local reflexes (Memory, Clipboard Memory, Todos/Notes/Timers, Google Calendar, File Search, Weather)
         mem_res = self.memory.handle(clean)
         if mem_res.matched:
             return (mem_res.message, "local")
+
+        clip_res = self.clipboard_memory.handle(clean, source="telegram")
+        if clip_res.matched:
+            return (clip_res.message, "local")
 
         nt_res = self.notes_timers.handle(clean)
         if nt_res.matched:
@@ -2729,6 +2735,7 @@ def build_bridge_from_config(
     *,
     memory: Optional[PersonalMemoryManager] = None,
     notes_timers: Optional[NotesAndTimersManager] = None,
+    clipboard_memory: Optional[ClipboardMemoryManager] = None,
     brain: Optional[StandaloneBrain] = None,
     vision: Optional[VisionClient] = None,
     automations: Optional[PersonalAutomationManager] = None,
@@ -2798,6 +2805,7 @@ def build_bridge_from_config(
         secrets_path=config.brain.secrets_file,
         memory=mem,
         notes_timers=nt,
+        clipboard_memory=clipboard_memory,
         brain=br,
         brain_config=config.brain,
         vision=vision or VisionClient(config=config.brain),
