@@ -1444,9 +1444,23 @@ class AsyncTelegramJobManager:
             name=f"perla-tg-job-{job.job_id}",
             daemon=True,
         )
-        with job.state_lock:
-            job.thread = worker
-        worker.start()
+        with self._lock:
+            if self._stopped.is_set():
+                with job.state_lock:
+                    job.status = "cancelled"
+                    job.cancel_event.set()
+                    job.done_event.set()
+                    job.ack_sent_event.set()
+                self._jobs.pop(job.job_id, None)
+                return (
+                    False,
+                    "Background job manager band ho raha hai — naya job accept nahi hoga.",
+                    "local",
+                    None,
+                )
+            with job.state_lock:
+                job.thread = worker
+            worker.start()
 
         job.done_event.wait(timeout=eff_wait)
 

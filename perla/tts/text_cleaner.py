@@ -92,7 +92,10 @@ _GENERIC_LABEL_WORDS: frozenset[str] = frozenset(
     }
 )
 
+# Expanded Roman-Hinglish phonetic respelling map (~58 common contractions & vowel-drift fixes)
+# Preserves all existing mappings (`achchha`/`accha`->`achha`, `samajh`->`samujh`, `batao`->`bataao`, etc.)
 _HINGLISH_TTS_RESPELL: dict[str, str] = {
+    # Existing core mappings
     "achchha": "achha",
     "accha": "achha",
     "achha": "achha",
@@ -105,12 +108,135 @@ _HINGLISH_TTS_RESPELL: dict[str, str] = {
     "khatam": "khutam",
     "thoda": "thodaa",
     "batao": "bataao",
+    # Common Roman-Hinglish SMS contractions
+    "nhi": "nahee",
+    "nahi": "nahee",
+    "nahin": "nahee",
+    "krdo": "kar do",
+    "kardo": "kar do",
+    "krna": "karna",
+    "krni": "karni",
+    "krne": "karne",
+    "krte": "karte",
+    "krta": "karta",
+    "krti": "karti",
+    "kro": "karo",
+    "bta": "bata",
+    "btao": "batao",
+    "btana": "bataana",
+    "btaya": "bataaya",
+    "gyi": "gayi",
+    "gya": "gaya",
+    "gye": "gaye",
+    "kyu": "kyun",
+    "kyunki": "kyoonki",
+    "kyuki": "kyoonki",
+    "rha": "rahaa",
+    "rhi": "rahee",
+    "rhe": "rahe",
+    "hn": "haan",
+    "plz": "please",
+    "pls": "please",
+    "abt": "about",
+    "hogaya": "ho gayaa",
+    "hogayi": "ho gayee",
+    "hojayega": "ho jaayegaa",
+    "hojayegi": "ho jaayegee",
+    "chlega": "chalegaa",
+    "chlegi": "chalegee",
+    "milgaya": "mil gayaa",
+    # Natural vowel & cadence fixes for en-IN neural TTS
+    "abhi": "abhee",
+    "pehle": "pehlay",
+    "phir": "fir",
+    "bilkul": "bilkool",
+    "kuch": "kuchh",
+    "bahut": "bahot",
+    "samjha": "samjhaa",
+    "samjhi": "samjhee",
+    "padhai": "padhaai",
+    "dhyan": "dhyaan",
+    "shuru": "shuroo",
+    "jaldi": "jaldee",
+    "waise": "waisay",
+    "matlab": "mutlab",
+    "suno": "sunno",
+    "ruko": "rukko",
+    "chalo": "chullo",
+    "dekho": "dekhho",
+    "karungi": "karoongee",
+    "doongi": "doongee",
+    "dungi": "doongee",
+    "hoon": "hoonn",
 }
+
+# Dev, CLI, and Perla voice-pipeline pronunciation lexicon (~32 terms; ~90 total with Hinglish map)
+_DEV_CLI_TTS_RESPELL: dict[str, str] = {
+    "agy": "A G Y",
+    "tmux": "tee-mux",
+    "pytest": "pie-test",
+    "oauth": "oh-auth",
+    "sqlite": "sequel-lite",
+    "jsonl": "JSON lines",
+    "mcp": "M C P",
+    "kws": "K W S",
+    "vad": "V A D",
+    "stt": "S T T",
+    "tts": "T T S",
+    "onnx": "on-ix",
+    "venv": "vee-env",
+    "pypi": "pie-pie",
+    "kubectl": "kube-control",
+    "yaml": "yammel",
+    "yml": "yammel",
+    "mlx": "M L X",
+    "pty": "P T Y",
+    "cli": "C L I",
+    "kwargs": "kay-wargs",
+    "stdin": "standard in",
+    "stdout": "standard out",
+    "stderr": "standard error",
+    "regex": "rej-ex",
+    "nginx": "engine-x",
+    "npm": "N P M",
+    "sql": "sequel",
+    "ssh": "S S H",
+    "eof": "E O F",
+    "jwt": "J W T",
+    "sdk": "S D K",
+    "wsl": "W S L",
+    "grpc": "G R P C",
+    "toml": "tom-ul",
+}
+
+_TTS_LEXICON_ALL: dict[str, str] = {**_HINGLISH_TTS_RESPELL, **_DEV_CLI_TTS_RESPELL}
+
 _HINGLISH_TTS_RE = re.compile(
     r"\b(" + "|".join(sorted(_HINGLISH_TTS_RESPELL.keys(), key=len, reverse=True)) + r")\b",
     flags=re.IGNORECASE,
 )
+_DEV_CLI_TTS_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])\b("
+    + "|".join(sorted(_DEV_CLI_TTS_RESPELL.keys(), key=len, reverse=True))
+    + r")\b(?![A-Za-z0-9_-]|\.[A-Za-z0-9])",
+    flags=re.IGNORECASE,
+)
 _ABRUPT_DASH_RE = re.compile(r"\s+[—–-]\s+")
+_ELLIPSIS_PAUSE_RE = re.compile(r"\.{3,}")
+
+
+def _apply_respell_map(text: str, pattern: re.Pattern[str], mapping: dict[str, str]) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        word = match.group(0)
+        target = mapping[word.lower()]
+        # Preserve explicit uppercase acronyms/phrases like "A G Y", "JSON lines", "M C P"
+        if any(ch.isupper() for ch in target):
+            return target
+        if word[0].isupper():
+            return target[0].upper() + target[1:]
+        return target
+
+    return pattern.sub(_replace, text)
 
 
 def normalize_hinglish_for_indian_english_tts(text: str) -> str:
@@ -118,20 +244,39 @@ def normalize_hinglish_for_indian_english_tts(text: str) -> str:
     if not text:
         return ""
 
-    def _replace(match: re.Match[str]) -> str:
-        word = match.group(0)
-        target = _HINGLISH_TTS_RESPELL[word.lower()]
-        if word[0].isupper():
-            return target.capitalize()
-        return target
-
-    out = _HINGLISH_TTS_RE.sub(_replace, text)
+    out = _apply_respell_map(text, _HINGLISH_TTS_RE, _HINGLISH_TTS_RESPELL)
     out = _ABRUPT_DASH_RE.sub(", ", out)
     return out
 
 
-def clean_for_speech(text: str) -> str:
-    """Strip markdown formatting, code blocks, UUIDs, and URLs so TTS reads cleanly."""
+def apply_tts_pronunciation_lexicon(
+    text: str,
+    *,
+    include_hinglish: bool = True,
+    include_dev_terms: bool = True,
+) -> str:
+    """Apply the full Hinglish + Dev/CLI phonetic pronunciation lexicon with strict word boundaries."""
+    if not text:
+        return ""
+
+    out = text
+    if include_hinglish:
+        out = _apply_respell_map(out, _HINGLISH_TTS_RE, _HINGLISH_TTS_RESPELL)
+    if include_dev_terms:
+        out = _apply_respell_map(out, _DEV_CLI_TTS_RE, _DEV_CLI_TTS_RESPELL)
+    out = _ABRUPT_DASH_RE.sub(", ", out)
+    out = _ELLIPSIS_PAUSE_RE.sub(", ", out)
+    out = re.sub(r",\s*,+", ", ", out)
+    return _WHITESPACE_RE.sub(" ", out).strip()
+
+
+def clean_for_speech(text: str, *, apply_lexicon: bool = False) -> str:
+    """Strip markdown formatting, code blocks, UUIDs, and URLs so TTS reads cleanly.
+
+    When ``apply_lexicon=True``, also applies the expanded Hinglish + Dev/CLI phonetic
+    pronunciation lexicon (normally applied right before TTS synthesis so UI captions
+    keep clean canonical spelling).
+    """
     if not text:
         return ""
 
@@ -151,6 +296,8 @@ def clean_for_speech(text: str) -> str:
     out = re.sub(r"\(\s*\)", " ", out)
     out = re.sub(r"\[\s*\]", " ", out)
     out = _WHITESPACE_RE.sub(" ", out).strip()
+    if apply_lexicon and out:
+        out = apply_tts_pronunciation_lexicon(out)
     return out
 
 

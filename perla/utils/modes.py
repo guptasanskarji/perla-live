@@ -17,6 +17,8 @@ class VoiceModeSpec:
     allows_detailed_speech: bool = False
     speech_max_sentences: Optional[int] = 2
     speech_max_chars: Optional[int] = 260
+    tts_rate: Optional[str] = None
+    tts_pitch: Optional[str] = None
 
 
 VOICE_MODES: dict[str, VoiceModeSpec] = {
@@ -29,6 +31,8 @@ VOICE_MODES: dict[str, VoiceModeSpec] = {
         allows_detailed_speech=False,
         speech_max_sentences=2,
         speech_max_chars=260,
+        tts_rate=None,
+        tts_pitch=None,
     ),
     "brief": VoiceModeSpec(
         name="brief",
@@ -42,6 +46,8 @@ VOICE_MODES: dict[str, VoiceModeSpec] = {
         allows_detailed_speech=False,
         speech_max_sentences=1,
         speech_max_chars=160,
+        tts_rate="+6%",
+        tts_pitch="+0Hz",
     ),
     "study": VoiceModeSpec(
         name="study",
@@ -55,6 +61,8 @@ VOICE_MODES: dict[str, VoiceModeSpec] = {
         allows_detailed_speech=True,
         speech_max_sentences=None,
         speech_max_chars=None,
+        tts_rate="-4%",
+        tts_pitch="-1Hz",
     ),
     "focus": VoiceModeSpec(
         name="focus",
@@ -68,6 +76,8 @@ VOICE_MODES: dict[str, VoiceModeSpec] = {
         allows_detailed_speech=False,
         speech_max_sentences=2,
         speech_max_chars=220,
+        tts_rate=None,
+        tts_pitch=None,
     ),
 }
 
@@ -283,6 +293,26 @@ class VoiceModeManager:
     @property
     def speech_max_chars(self) -> Optional[int]:
         return VOICE_MODES[self._mode].speech_max_chars
+
+    @property
+    def tts_rate(self) -> Optional[str]:
+        return VOICE_MODES[self._mode].tts_rate
+
+    @property
+    def tts_pitch(self) -> Optional[str]:
+        return VOICE_MODES[self._mode].tts_pitch
+
+    def get_tts_prosody(
+        self,
+        default_rate: str = "+2%",
+        default_pitch: str = "+0Hz",
+    ) -> tuple[str, str]:
+        """Return `(rate, pitch)` for the active mode, falling back to config defaults."""
+        spec = VOICE_MODES[self._mode]
+        return (
+            spec.tts_rate if spec.tts_rate is not None else default_rate,
+            spec.tts_pitch if spec.tts_pitch is not None else default_pitch,
+        )
 
     def set_mode(self, mode_name: str) -> VoiceModeSpec:
         normalized = (mode_name or "normal").strip().lower()
