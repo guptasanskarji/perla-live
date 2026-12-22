@@ -70,10 +70,9 @@ _OPEN_PRS_CMD_RE = re.compile(
 
 def validate_repo_slug(slug: str) -> Optional[str]:
     """Strictly validate a GitHub `owner/repo` slug against injection and traversal."""
-    cleaned = (slug or "").strip()
-    if not cleaned or not REPO_SLUG_RE.fullmatch(cleaned):
+    if not isinstance(slug, str) or not slug or not REPO_SLUG_RE.fullmatch(slug):
         return None
-    owner, repo = cleaned.split("/", 1)
+    owner, repo = slug.split("/", 1)
     if not owner or not repo:
         return None
     if owner.startswith("-") or repo.startswith("-"):
@@ -284,7 +283,7 @@ class GitHubWatchdog:
         valid: list[str] = []
         seen: set[str] = set()
         for raw in candidates:
-            slug = validate_repo_slug(raw)
+            slug = validate_repo_slug(str(raw or "").strip())
             if slug is None:
                 logger.warning("GitHubWatchdog rejected invalid repo slug: %r", redact_secrets(str(raw)))
                 continue

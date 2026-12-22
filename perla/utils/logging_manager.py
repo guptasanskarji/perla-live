@@ -42,13 +42,13 @@ _TEMP_CAPTURE_PATTERNS: tuple[str, ...] = (
 
 # Canonical secret token patterns shared across logging_manager, memory/store, and web/dashboard
 SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bgsk_[A-Za-z0-9_-]{8,}\b"),
-    re.compile(r"\bnvapi-[A-Za-z0-9_-]{8,}\b"),
-    re.compile(r"\bAIza[A-Za-z0-9_-]{8,}\b"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\bgsk_[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"),
+    re.compile(r"\bnvapi-[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"),
+    re.compile(r"\bAIza[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"),
     re.compile(r"\bghp_[A-Za-z0-9]{12,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{12,}\b"),
-    re.compile(r"\bxox[bp]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"\bxox[bp]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"(?:bot)?(?<!\d)\d{8,12}:[A-Za-z0-9_-]{30,}"),
     re.compile(
@@ -59,13 +59,13 @@ SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 # Secret redaction rules (ordered from specific token prefixes to generic key=value pairs)
 _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bgsk_[A-Za-z0-9_-]{8,}\b"), "gsk_[REDACTED]"),
-    (re.compile(r"\bnvapi-[A-Za-z0-9_-]{8,}\b"), "nvapi-[REDACTED]"),
-    (re.compile(r"\bAIza[A-Za-z0-9_-]{8,}\b"), "AIza[REDACTED]"),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"), "sk-[REDACTED]"),
+    (re.compile(r"\bgsk_[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"), "gsk_[REDACTED]"),
+    (re.compile(r"\bnvapi-[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"), "nvapi-[REDACTED]"),
+    (re.compile(r"\bAIza[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"), "AIza[REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"), "sk-[REDACTED]"),
     (re.compile(r"\bghp_[A-Za-z0-9]{12,}\b"), "ghp_[REDACTED]"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{12,}\b"), "github_pat_[REDACTED]"),
-    (re.compile(r"\bxox([bp])-[A-Za-z0-9-]{10,}\b"), r"xox\1-[REDACTED]"),
+    (re.compile(r"\bxox([bp])-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])"), r"xox\1-[REDACTED]"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AKIA[REDACTED]"),
     (re.compile(r"(?:bot)?(?<!\d)\d{8,12}:[A-Za-z0-9_-]{30,}"), "[REDACTED_BOT_TOKEN]"),
     (re.compile(r"(private-)[A-Za-z0-9_-]{8,}", re.IGNORECASE), r"\1[REDACTED]"),

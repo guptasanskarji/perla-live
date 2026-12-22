@@ -48,6 +48,7 @@ dev = [
     "pytest>=8.0",
     "pytest-mock>=3.12",
     "ruff>=0.4.0",
+    "hypothesis>=6.100",
 ]
 neural = [
     "sherpa-onnx>=1.10.0",

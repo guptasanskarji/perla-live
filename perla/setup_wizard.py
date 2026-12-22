@@ -57,7 +57,12 @@ def save_secrets_env_atomic(
         if not key or not _ENV_KEY_RE.fullmatch(key):
             raise ValueError(f"Invalid secret key: {k!r}")
         val = _SECRET_LINEBREAK_RE.sub("", v or "").strip()
-        if val:
+        unquoted = (
+            val[1:-1]
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"')
+            else val
+        )
+        if unquoted:
             cleaned_updates[key] = val
 
     if not cleaned_updates:

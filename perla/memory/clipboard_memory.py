@@ -286,11 +286,12 @@ def should_skip_clipboard_entry(
 
 def is_safe_open_url(url: str) -> bool:
     """Strictly validate that `url` uses `http://` or `https://` with a valid host and no control chars."""
-    raw = (url or "").strip()
-    if not raw or any(ord(ch) < 32 or ch.isspace() for ch in raw):
+    if not isinstance(url, str) or not url:
+        return False
+    if any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F or ch.isspace() for ch in url):
         return False
     try:
-        parsed = urllib.parse.urlparse(raw)
+        parsed = urllib.parse.urlparse(url)
     except ValueError:
         return False
     if parsed.scheme.lower() not in ("http", "https"):

@@ -122,7 +122,9 @@ _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 def _is_valid_session_id(session_id: str) -> bool:
-    return bool(_SAFE_SESSION_ID_RE.match((session_id or "").strip()))
+    if not isinstance(session_id, str) or not session_id or ".." in session_id:
+        return False
+    return bool(_SAFE_SESSION_ID_RE.fullmatch(session_id))
 
 # Natural English & Hinglish command patterns
 _LIST_PINNED_PATTERNS: tuple[re.Pattern[str], ...] = (
