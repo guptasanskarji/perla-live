@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -30,6 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -218,6 +220,19 @@ _PHOTO_SAVE_MEMORY_RE = re.compile(
 )
 _PHOTO_SAVE_TODO_RE = re.compile(
     r"\b(?:todo\s+add|add\s+(?:this\s+)?(?:to\s+)?todo|todo\s+mein\s+add|task\s+add)\b",
+    re.IGNORECASE,
+)
+
+_JOBS_LIST_RE = re.compile(
+    r"^(?:please\s+|perla\s+)?"
+    r"(?:(?:running|background|active|my|mere|all|list|show)\s+)?jobs"
+    r"(?:\s+(?:batao|dikhao|status|list(?:\s+karo)?))?$",
+    re.IGNORECASE,
+)
+_JOB_CANCEL_RE = re.compile(
+    r"^(?:please\s+|perla\s+)?"
+    r"(?:(?:cancel|stop)\s+job\s+#?(?P<id1>\d+)|"
+    r"job\s+#?(?P<id2>\d+)\s+(?:ko\s+)?(?:cancel|stop|band)(?:\s+karo|\s+kar\s+do)?)$",
     re.IGNORECASE,
 )
 
@@ -1072,6 +1087,314 @@ def _isolate_remote_brain(brain: Optional[Any]) -> Optional[Any]:
     return _RemoteSafeBrainProxy(brain)
 
 
+def _format_job_elapsed(seconds: float) -> str:
+    sec = max(0, int(round(float(seconds))))
+    if sec < 60:
+        return f"{sec}s"
+    mins, rem = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}m {rem}s" if rem else f"{mins}m"
+    hrs, rem_m = divmod(mins, 60)
+    return f"{hrs}h {rem_m}m"
+
+
+@dataclass
+class TelegramAsyncJob:
+    """Tracked async background job for slow Telegram requests."""
+
+    job_id: int
+    chat_id: str
+    label: str
+    status: str = "running"  # "running" | "completed" | "failed" | "cancelled"
+    started_epoch: float = field(default_factory=time.time)
+    started_mono: float = field(default_factory=time.monotonic)
+    finished_mono: Optional[float] = None
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    done_event: threading.Event = field(default_factory=threading.Event)
+    promoted_to_async: bool = False
+    route: str = "local"
+    result_text: str = ""
+    error: str = ""
+    progress_count: int = 0
+    last_progress_mono: float = 0.0
+    thread: Optional[threading.Thread] = None
+    state_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def elapsed_seconds(self, now_mono: Optional[float] = None) -> float:
+        end = self.finished_mono if self.finished_mono is not None else (
+            time.monotonic() if now_mono is None else float(now_mono)
+        )
+        return max(0.0, end - self.started_mono)
+
+    def to_dict(self) -> dict[str, Any]:
+        with self.state_lock:
+            return {
+                "job_id": self.job_id,
+                "chat_id": self.chat_id,
+                "label": redact_secrets(self.label),
+                "status": self.status,
+                "elapsed_seconds": round(self.elapsed_seconds(), 2),
+                "promoted_to_async": self.promoted_to_async,
+                "route": self.route,
+                "progress_count": self.progress_count,
+            }
+
+
+class AsyncTelegramJobManager:
+    """Bounded async job manager for non-blocking Telegram progress & completion pushes."""
+
+    def __init__(
+        self,
+        *,
+        max_concurrent: int = 4,
+        sync_wait_seconds: float = 12.0,
+        progress_throttle_seconds: float = 2.0,
+        max_recent: int = 20,
+        on_push: Optional[Callable[[str, str, str], None]] = None,
+    ) -> None:
+        self.max_concurrent = max(1, int(max_concurrent))
+        self.sync_wait_seconds = max(0.01, float(sync_wait_seconds))
+        self.progress_throttle_seconds = max(0.0, float(progress_throttle_seconds))
+        self.max_recent = max(4, int(max_recent))
+        self._on_push = on_push
+
+        self._lock = threading.Lock()
+        self._next_id: int = 1
+        self._jobs: dict[int, TelegramAsyncJob] = {}
+        self._stopped = threading.Event()
+
+    def active_count(self) -> int:
+        with self._lock:
+            return sum(1 for j in self._jobs.values() if j.status == "running")
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            jobs = list(self._jobs.values())
+        jobs.sort(key=lambda j: (0 if j.status == "running" else 1, -j.job_id))
+        return [j.to_dict() for j in jobs[: self.max_recent]]
+
+    def format_jobs_list(self) -> str:
+        items = self.list_jobs()
+        if not items:
+            return "Abhi koi background job nahi chal raha hai."
+        active = [j for j in items if j["status"] == "running"]
+        recent = [j for j in items if j["status"] != "running"][:6]
+        lines: list[str] = []
+        if active:
+            lines.append(f"Running jobs ({len(active)}/{self.max_concurrent}):")
+            for j in active:
+                lines.append(
+                    f"• Job #{j['job_id']} [running · {_format_job_elapsed(j['elapsed_seconds'])}] — {j['label']}"
+                )
+        else:
+            lines.append("Abhi koi running job nahi hai.")
+        if recent:
+            lines.append("Recent jobs:")
+            for j in recent:
+                lines.append(
+                    f"• Job #{j['job_id']} [{j['status']} · {_format_job_elapsed(j['elapsed_seconds'])}] — {j['label']}"
+                )
+        return redact_secrets("\n".join(lines))
+
+    def cancel_job(self, job_id: int) -> tuple[bool, str]:
+        with self._lock:
+            job = self._jobs.get(int(job_id))
+        if job is None:
+            return (False, f"Job #{job_id} nahi mila.")
+        with job.state_lock:
+            if job.status != "running":
+                return (False, f"Job #{job.job_id} already {job.status} hai.")
+            job.cancel_event.set()
+            job.status = "cancelled"
+            job.finished_mono = time.monotonic()
+            label = redact_secrets(job.label)
+        log_event("telegram_async_job_cancelled", job_id=job.job_id)
+        return (True, f"Job #{job.job_id} cancel signal bhej diya gaya hai ({label}).")
+
+    def _prune_locked(self) -> None:
+        if len(self._jobs) <= self.max_recent:
+            return
+        finished = sorted(
+            (j.job_id for j in self._jobs.values() if j.status != "running"),
+        )
+        excess = len(self._jobs) - self.max_recent
+        for jid in finished[:excess]:
+            self._jobs.pop(jid, None)
+
+    def _push(self, chat_id: str, text: str, route: str) -> None:
+        cb = self._on_push
+        if cb is None or self._stopped.is_set():
+            return
+        clean = redact_secrets((text or "").strip())[:4000]
+        if not clean:
+            return
+        try:
+            cb(chat_id, clean, route)
+        except Exception as exc:
+            log_event(
+                "telegram_async_job_push_callback_error",
+                level="WARNING",
+                error=redact_secrets(str(exc)),
+            )
+
+    def submit(
+        self,
+        *,
+        chat_id: str,
+        label: str,
+        work_fn: Callable[[threading.Event, Callable[[str], None]], tuple[str, str]],
+        sync_wait_seconds: Optional[float] = None,
+    ) -> tuple[bool, str, str, Optional[int]]:
+        """Execute `work_fn(cancel_event, on_progress)` with sync fast-path & async promotion.
+
+        Returns `(promoted_to_async, reply_text, route, job_id)`.
+        """
+        eff_wait = (
+            max(0.01, float(sync_wait_seconds))
+            if sync_wait_seconds is not None
+            else self.sync_wait_seconds
+        )
+        clean_label = re.sub(r"\s+", " ", redact_secrets((label or "").strip()))[:64] or "task"
+
+        with self._lock:
+            active_now = sum(1 for j in self._jobs.values() if j.status == "running")
+            if active_now >= self.max_concurrent:
+                return (
+                    False,
+                    (
+                        f"Abhi {active_now}/{self.max_concurrent} background jobs chal rahe hain "
+                        "(limit full). 'jobs' ya 'cancel job <id>' bolkar manage karo."
+                    ),
+                    "local",
+                    None,
+                )
+            job_id = self._next_id
+            self._next_id += 1
+            job = TelegramAsyncJob(
+                job_id=job_id,
+                chat_id=str(chat_id),
+                label=clean_label,
+            )
+            self._jobs[job_id] = job
+            self._prune_locked()
+
+        def _on_progress(progress_msg: str) -> None:
+            clean_p = redact_secrets((progress_msg or "").strip())[:1000]
+            if not clean_p:
+                return
+            now_m = time.monotonic()
+            with job.state_lock:
+                if (
+                    job.cancel_event.is_set()
+                    or job.status != "running"
+                    or not job.promoted_to_async
+                ):
+                    return
+                if (
+                    self.progress_throttle_seconds > 0.0
+                    and job.last_progress_mono > 0.0
+                    and (now_m - job.last_progress_mono) < self.progress_throttle_seconds
+                ):
+                    return
+                job.last_progress_mono = now_m
+                job.progress_count += 1
+            self._push(job.chat_id, f"[Job #{job.job_id} progress] {clean_p}", "job_progress")
+
+        def _worker() -> None:
+            reply_text = ""
+            route = "local"
+            failed = False
+            try:
+                res = work_fn(job.cancel_event, _on_progress)
+                if isinstance(res, tuple) and len(res) == 2:
+                    reply_text = str(res[0] or "")
+                    route = str(res[1] or "local")
+                else:
+                    reply_text = str(res or "")
+            except Exception as exc:
+                failed = True
+                reply_text = redact_secrets(f"Job error: {exc}")
+                route = "job_error"
+                log_event(
+                    "telegram_async_job_failed",
+                    level="WARNING",
+                    job_id=job.job_id,
+                    error=redact_secrets(str(exc)),
+                )
+
+            redacted_reply = redact_secrets(reply_text.strip())
+            with job.state_lock:
+                was_cancelled = job.cancel_event.is_set() or job.status == "cancelled"
+                job.result_text = redacted_reply
+                job.route = route
+                if job.finished_mono is None:
+                    job.finished_mono = time.monotonic()
+                if was_cancelled:
+                    job.status = "cancelled"
+                elif failed:
+                    job.status = "failed"
+                    job.error = redacted_reply
+                else:
+                    job.status = "completed"
+                should_push = job.promoted_to_async and not was_cancelled and not self._stopped.is_set()
+                job.done_event.set()
+
+            if should_push:
+                if failed:
+                    final_msg = f"[Job #{job.job_id} failed] {redacted_reply or 'Unknown error.'}"
+                else:
+                    final_msg = f"[Job #{job.job_id} done] {redacted_reply or 'Completed.'}"
+                self._push(job.chat_id, final_msg, route)
+                log_event(
+                    "telegram_async_job_pushed",
+                    job_id=job.job_id,
+                    status="failed" if failed else "completed",
+                    route=route,
+                )
+
+        worker = threading.Thread(
+            target=_worker,
+            name=f"perla-tg-job-{job.job_id}",
+            daemon=True,
+        )
+        job.thread = worker
+        worker.start()
+
+        job.done_event.wait(timeout=eff_wait)
+
+        with job.state_lock:
+            if job.done_event.is_set():
+                return (False, job.result_text, job.route, job.job_id)
+            job.promoted_to_async = True
+
+        ack = (
+            f"Job #{job.job_id} background mein chal raha hai — complete hote hi Telegram par "
+            f"update bhej dungi! ('jobs' ya 'cancel job {job.job_id}' bol sakte ho)"
+        )
+        log_event("telegram_async_job_promoted", job_id=job.job_id, label=clean_label)
+        return (True, ack, "job_ack", job.job_id)
+
+    def stop(self, timeout: float = 3.0) -> None:
+        """Cancel all running jobs and join worker threads cleanly (zero leaked threads)."""
+        self._stopped.set()
+        with self._lock:
+            jobs = list(self._jobs.values())
+        threads: list[threading.Thread] = []
+        for job in jobs:
+            with job.state_lock:
+                job.cancel_event.set()
+                if job.status == "running":
+                    job.status = "cancelled"
+                    job.finished_mono = time.monotonic()
+                t = job.thread
+            if t is not None and t.is_alive() and t is not threading.current_thread():
+                threads.append(t)
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        for t in threads:
+            rem = max(0.05, deadline - time.monotonic())
+            t.join(timeout=rem)
+
+
 class TelegramBridge:
     """Single-user zero-port Telegram phone bridge routing text, voice, photos, docs & files to Perla."""
 
@@ -1105,6 +1428,9 @@ class TelegramBridge:
         api_client: Optional[TelegramHTTPClient] = None,
         ogg_decoder: Optional[Callable[[Path], Optional[np.ndarray]]] = None,
         voice_synthesizer: Optional[Callable[[str], Optional[Path]]] = None,
+        max_concurrent_jobs: int = 4,
+        sync_wait_seconds: float = 12.0,
+        progress_throttle_seconds: float = 2.0,
         _owns_brain: bool = False,
     ) -> None:
         env_token, env_chat = resolve_telegram_credentials(
@@ -1162,6 +1488,18 @@ class TelegramBridge:
         self._lock = threading.Lock()
         self._offset: int = 0
         self._last_route: str = "local"
+        self.sync_wait_seconds: float = max(0.01, float(sync_wait_seconds))
+        self.job_manager: AsyncTelegramJobManager = AsyncTelegramJobManager(
+            max_concurrent=max_concurrent_jobs,
+            sync_wait_seconds=self.sync_wait_seconds,
+            progress_throttle_seconds=progress_throttle_seconds,
+            on_push=self._push_async_job_message,
+        )
+
+    @property
+    def client(self) -> Optional[TelegramHTTPClient]:
+        """Alias for `self.api` for Telegram client access."""
+        return self.api
 
     @property
     def chat_log_path(self) -> Path:
@@ -1175,19 +1513,80 @@ class TelegramBridge:
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
-    def _invoke_agy_responder(self, text: str) -> tuple[bool, str]:
+    def _invoke_agy_responder(
+        self,
+        text: str,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
+    ) -> tuple[bool, str]:
         fn = self.agy_responder
         if fn is None:
             return (False, "agy responder not configured")
+        kwargs: dict[str, Any] = {}
         try:
-            res = fn(text, self.agy_timeout_seconds)
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if cancel_event is not None and (has_var_kw or "cancel_event" in params):
+                kwargs["cancel_event"] = cancel_event
+            if on_progress is not None and (has_var_kw or "on_progress" in params):
+                kwargs["on_progress"] = on_progress
+        except (TypeError, ValueError):
+            pass
+        try:
+            res = fn(text, self.agy_timeout_seconds, **kwargs)
         except TypeError:
-            res = fn(text)
+            try:
+                res = fn(text, **kwargs)
+            except TypeError:
+                res = fn(text)
         if isinstance(res, tuple) and len(res) == 2:
             return (bool(res[0]), str(res[1] or ""))
         if isinstance(res, str):
             return (bool(res.strip()), res)
         return (False, "invalid agy responder result")
+
+    def _push_async_job_message(self, chat_id: str, text: str, route: str) -> None:
+        """Push a redacted async job progress or completion message to Telegram & chat history."""
+        clean = redact_secrets((text or "").strip())[:4000]
+        if not clean:
+            return
+        client = self.client
+        if client is not None:
+            try:
+                client.send_message(chat_id, clean)
+            except Exception as exc:
+                log_event(
+                    "telegram_async_job_send_error",
+                    level="WARNING",
+                    error=redact_secrets(str(exc)),
+                )
+        try:
+            append_telegram_chat_message(
+                self.chat_log_path,
+                direction="out",
+                text=clean,
+                is_voice=False,
+                route=route,
+            )
+        except Exception as exc:
+            logger.debug("Telegram async job chat log write failed: %s", redact_secrets(str(exc)))
+
+    def _handle_job_control_command(self, text: str) -> Optional[tuple[str, str]]:
+        """Handle instant `'jobs'` / `'cancel job <id>'` commands directly in the poll loop."""
+        clean = (text or "").strip().strip(" .,!?")
+        if not clean:
+            return None
+        if _JOBS_LIST_RE.match(clean):
+            return (self.job_manager.format_jobs_list(), "jobs")
+        m_cancel = _JOB_CANCEL_RE.match(clean)
+        if m_cancel:
+            raw_id = m_cancel.group("id1") or m_cancel.group("id2") or ""
+            if raw_id.isdigit():
+                _ok, msg = self.job_manager.cancel_job(int(raw_id))
+                return (msg, "jobs")
+        return None
 
     def _get_vision_client(self) -> VisionClient:
         if self.vision is None:
@@ -1227,13 +1626,24 @@ class TelegramBridge:
         prompt: str,
         *,
         allow_agy: bool = True,
+        cancel_event: Optional[threading.Event] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
     ) -> tuple[Optional[str], str]:
         """Answer a prompt via active agy (when allowed), then automatic fallback to isolated StandaloneBrain."""
+        if cancel_event is not None and cancel_event.is_set():
+            return ("Job cancelled.", "cancelled")
+
         if allow_agy and self.route_to_agy and self.agy_responder is not None:
             try:
-                ok, agy_reply = self._invoke_agy_responder(prompt)
+                ok, agy_reply = self._invoke_agy_responder(
+                    prompt,
+                    cancel_event=cancel_event,
+                    on_progress=on_progress,
+                )
             except Exception as exc:
                 ok, agy_reply = (False, redact_secrets(str(exc)))
+            if cancel_event is not None and cancel_event.is_set():
+                return ("Job cancelled.", "cancelled")
             clean_agy = (agy_reply or "").strip()
             if ok and clean_agy and not is_agy_failure_response(clean_agy):
                 return (clean_agy, "agy")
@@ -1242,6 +1652,9 @@ class TelegramBridge:
                 level="INFO",
                 reason=redact_secrets(clean_agy[:180] if clean_agy else "agy_unavailable"),
             )
+
+        if cancel_event is not None and cancel_event.is_set():
+            return ("Job cancelled.", "cancelled")
 
         if self.brain is not None:
             res = self.brain.respond(prompt, auto_persona=False)
@@ -1448,6 +1861,9 @@ class TelegramBridge:
         text: str,
         *,
         chat_id: Optional[str | int] = None,
+        cancel_event: Optional[threading.Event] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
+        auto_resume_sessions: bool = False,
     ) -> tuple[str, str]:
         """Process an authorized remote message through SafetyGate -> reflexes -> agy -> Brain."""
         clean = (text or "").strip()
@@ -1460,7 +1876,8 @@ class TelegramBridge:
                 "Namaste! Main Perla hoon (private single-user Telegram bridge). "
                 "Mujhse text, voice note, photo, ya document (PDF/XLSX/CSV/PPTX) bhejo; "
                 "laptop se safe file mangwao ('send file resume.pdf'), "
-                "agy/claude sessions watch ya prompt karo ('sessions batao', 'watch session 1', 'session 1 ko bolo ...'), "
+                "agy/claude sessions watch, relay, ya prompt karo ('sessions batao', 'watch session 1', 'watch add 2', 'relay session 1 to 2', 'session 1 ko bolo ...'), "
+                "background jobs manage karo ('jobs', 'cancel job 1'), "
                 "ya recurring automations set karo ('har roz subah 9 baje weather aur todos telegram par bhej dena').",
                 "local",
             )
@@ -1471,6 +1888,11 @@ class TelegramBridge:
             log_event("telegram_remote_safety_blocked", reason=block_reason)
             return (block_reason, "local")
 
+        # 2b. Instant Async Job Control commands ('jobs', 'cancel job <id>')
+        job_ctrl = self._handle_job_control_command(clean)
+        if job_ctrl is not None:
+            return job_ctrl
+
         # 3. Personal Recurring Automations (checked before notes_timers & outbound file send)
         auto_res = self.automations.handle(clean, source="telegram")
         if auto_res.matched:
@@ -1478,7 +1900,16 @@ class TelegramBridge:
 
         # 3b. Multi-Session Watcher & Prompt Router (`agy` & `claude` sessions)
         if self.session_watcher is not None:
-            sess_res = self.session_watcher.handle(clean, source="telegram")
+            try:
+                sess_res = self.session_watcher.handle(
+                    clean,
+                    source="telegram",
+                    auto_resume=auto_resume_sessions,
+                    cancel_event=cancel_event,
+                    on_progress=on_progress,
+                )
+            except TypeError:
+                sess_res = self.session_watcher.handle(clean, source="telegram")
             if sess_res.matched:
                 return (sess_res.message, "session")
 
@@ -1519,7 +1950,11 @@ class TelegramBridge:
             return (summary if ok else f"Weather lookup failed: {summary}", "local")
 
         # 6. Active agy session -> Automatic Free Fallback (Isolated StandaloneBrain)
-        llm_reply, llm_route = self._answer_prompt_with_llm(clean)
+        llm_reply, llm_route = self._answer_prompt_with_llm(
+            clean,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+        )
         if llm_reply is not None:
             return (llm_reply, llm_route)
 
@@ -1529,6 +1964,53 @@ class TelegramBridge:
             "active agy session chalao, ya local commands use karo.",
             "local",
         )
+
+    def _handle_text_with_async_support(
+        self,
+        incoming_text: str,
+        *,
+        chat_id: Any,
+    ) -> tuple[str, str]:
+        """Run text messages with strict pre-launch SafetyGate, instant job controls, and async promotion."""
+        clean = (incoming_text or "").strip()
+        if not clean:
+            return ("Koi message text nahi mila.", "local")
+
+        # 1. Instant /start, /help
+        if clean.lower() in ("/start", "/help"):
+            return self._process_text_routed(clean, chat_id=chat_id)
+
+        # 2. Enforce strict Remote SafetyGate BEFORE launching any async job!
+        safe, block_reason = check_remote_safety(clean)
+        if not safe:
+            log_event("telegram_remote_safety_blocked", reason=block_reason)
+            return (block_reason, "local")
+
+        # 3. Instant job management commands ('jobs', 'cancel job <id>') directly in poll loop
+        job_ctrl = self._handle_job_control_command(clean)
+        if job_ctrl is not None:
+            return job_ctrl
+
+        # 4. Run via bounded AsyncTelegramJobManager (sync fast-path <= sync_wait_seconds, auto-ack + push if slow)
+        def _work(
+            cancel_event: threading.Event,
+            on_progress: Callable[[str], None],
+        ) -> tuple[str, str]:
+            return self._process_text_routed(
+                clean,
+                chat_id=chat_id,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+                auto_resume_sessions=True,
+            )
+
+        _promoted, reply, route, _job_id = self.job_manager.submit(
+            chat_id=str(chat_id),
+            label=clean,
+            work_fn=_work,
+            sync_wait_seconds=self.sync_wait_seconds,
+        )
+        return (reply, route)
 
     def process_text(self, text: str) -> str:
         """Process an authorized remote user message through SafetyGate -> reflexes -> agy -> Brain."""
@@ -1597,7 +2079,10 @@ class TelegramBridge:
 
         if isinstance(msg.get("text"), str) and msg["text"].strip():
             incoming_text = msg["text"].strip()
-            reply_text, route = self._process_text_routed(incoming_text, chat_id=chat_id)
+            reply_text, route = self._handle_text_with_async_support(
+                incoming_text,
+                chat_id=chat_id,
+            )
         elif isinstance(msg.get("voice"), dict) and msg["voice"].get("file_id"):
             is_voice = True
             file_id = str(msg["voice"]["file_id"])
@@ -1989,7 +2474,7 @@ class TelegramBridge:
             return True
 
     def stop(self, timeout: float = 3.0) -> None:
-        """Stop the background long-polling daemon thread and close Brain/MCP resources cleanly."""
+        """Stop the background long-polling daemon thread, async jobs, and Brain/MCP resources cleanly."""
         self._stop_event.set()
         if self.api is not None and hasattr(self.api, "abort_active"):
             try:
@@ -2001,6 +2486,11 @@ class TelegramBridge:
             self._thread = None
         if t is not None and t.is_alive():
             t.join(timeout=timeout)
+        if hasattr(self, "job_manager") and self.job_manager is not None:
+            try:
+                self.job_manager.stop(timeout=timeout)
+            except Exception:
+                pass
         if (
             self._owns_session_watcher
             and self.session_watcher is not None

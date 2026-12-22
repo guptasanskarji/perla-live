@@ -188,6 +188,86 @@ _UNWATCH_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
+_UNWATCH_ALL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:please\s+|perla\s+)?"
+        r"(?:unwatch\s+all(?:\s+sessions?)?|"
+        r"stop\s+watching\s+all(?:\s+sessions?)?|"
+        r"(?:sabhi|saare|all)\s+sessions?\s+(?:ko\s+)?(?:unwatch|watch\s+(?:band|stop))(?:\s+karo)?)$",
+        re.IGNORECASE,
+    ),
+)
+
+_UNWATCH_TARGETED_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:please\s+|perla\s+)?(?:unwatch|stop\s+watching)\s+(?:the\s+)?session\s+(?P<ref>.+)$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:please\s+|perla\s+)?session\s+(?P<ref>.+?)\s+(?:ko\s+)?unwatch(?:\s+karo|\s+kar\s+do)?$",
+        re.IGNORECASE,
+    ),
+)
+
+_LIST_WATCHED_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:please\s+|perla\s+)?"
+        r"(?:(?:list|show|mere|my|all)\s+)?watched\s+sessions?"
+        r"(?:\s+(?:batao|bata\s+do|dikhao|list(?:\s+karo)?|show(?:\s+karo)?))?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:please\s+|perla\s+)?"
+        r"(?:kaun\s*se|kaunse|kaun\s*sa|kaunsa|konsa)\s+sessions?\s+watch\s+ho\s+rah[ae](?:\s+hai[n]?)?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:please\s+|perla\s+)?(?:which|what)\s+sessions?\s+(?:is|are)\s+(?:being\s+)?watched$",
+        re.IGNORECASE,
+    ),
+)
+
+_WATCH_ADD_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:please\s+|perla\s+)?watch\s+add\s+(?:session\s+)?(?P<ref>.+)$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:please\s+|perla\s+)?also\s+watch\s+(?:session\s+)?(?P<ref>.+)$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:please\s+|perla\s+)?session\s+(?P<ref>.+?)\s+(?:ko\s+)?bhi\s+watch\s+karo$",
+        re.IGNORECASE,
+    ),
+)
+
+_RELAY_EXPLICIT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:please\s+|perla\s+)?relay\s+(?:session\s+)?(?P<src>.+?)\s+to\s+"
+        r"(?:session\s+)?(?P<dst>[^:]+?)(?:\s*:\s*(?P<instr>.+))?$",
+        re.IGNORECASE | re.DOTALL,
+    ),
+)
+
+_RELAY_IMPLICIT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:please\s+|perla\s+)?(?:session\s+)?(?P<src>.+?)\s+ka\s+(?:prompt|output|reply)\s+"
+        r"(?:session\s+)?(?P<dst>.+?)\s+(?:me|mein)\s+bhejo(?:\s*[:,-]\s*(?P<instr>.+))?$",
+        re.IGNORECASE | re.DOTALL,
+    ),
+)
+
+_AUTO_RESUME_CUE_RE = re.compile(
+    r"\b(?:run\s+and\s+wait|auto[\s-]?resume)\b",
+    re.IGNORECASE,
+)
+
+_AUTO_RESUME_PROMPT = (
+    "The previous command hit print-timeout while a background task was still running. "
+    "Please check progress, finish any remaining steps, and report the final status."
+)
+
 _SEND_WATCHED_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"^(?:please\s+|perla\s+)?watched\s+session\s+(?:ko\s+)?(?:bolo|bol|bhejo|send\s+karo)\s*[:,-]?\s*(?P<prompt>.+)$",
@@ -298,6 +378,104 @@ class SessionInfo:
             "watched": bool(watched),
             "pinned": bool(self.pinned),
         }
+
+
+@dataclass
+class _WatchedSessionHandle:
+    """Internal handle tracking one simultaneously watched session thread."""
+
+    info: SessionInfo
+    stop_event: threading.Event
+    thread: threading.Thread
+    last_summary: str = ""
+
+
+def _is_agy_print_timeout(returncode: int, stdout: str, stderr: str) -> bool:
+    """Detect `agy --print` print-timeout exit code or stderr/stdout markers."""
+    if int(returncode) == 3:
+        return True
+    combined = f"{stdout}\n{stderr}".lower()
+    return (
+        "deadline_exceeded" in combined
+        or "print_timeout" in combined
+        or "print timeout" in combined
+    )
+
+
+def _run_subprocess_cancellable(
+    cmd: list[str],
+    *,
+    timeout: float,
+    cancel_event: Optional[threading.Event] = None,
+) -> tuple[bool, bool, int, str, str]:
+    """Run a CLI subprocess with optional cooperative cancellation.
+
+    Returns `(timed_out, cancelled, returncode, stdout, stderr)`.
+    """
+    if cancel_event is None:
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+                **win_no_window_kwargs(),
+            )
+            return (False, False, proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip())
+        except subprocess.TimeoutExpired:
+            return (True, False, -1, "", "")
+
+    if cancel_event.is_set():
+        return (False, True, -1, "", "")
+
+    proc_p = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        **win_no_window_kwargs(),
+    )
+    deadline = time.monotonic() + max(0.5, float(timeout))
+    try:
+        while True:
+            if cancel_event.is_set():
+                try:
+                    proc_p.terminate()
+                    proc_p.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc_p.kill()
+                        proc_p.wait(timeout=1.0)
+                    except Exception:
+                        pass
+                return (False, True, -1, "", "")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                try:
+                    proc_p.terminate()
+                    proc_p.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc_p.kill()
+                        proc_p.wait(timeout=1.0)
+                    except Exception:
+                        pass
+                return (True, False, -1, "", "")
+            try:
+                out, err = proc_p.communicate(timeout=min(0.15, remaining))
+                return (False, False, proc_p.returncode, (out or "").strip(), (err or "").strip())
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        for stream in (proc_p.stdout, proc_p.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
 
 @dataclass
@@ -529,6 +707,7 @@ class MultiSessionManager:
         agy_binary: str = "agy",
         claude_binary: str = "claude",
         pinned_sessions_path: Optional[str | Path] = None,
+        max_watched: int = 5,
     ) -> None:
         self.agy_brain_dir = (
             Path(agy_brain_dir).expanduser()
@@ -553,10 +732,12 @@ class MultiSessionManager:
         self.poll_interval = max(0.05, float(poll_interval))
         self._agy_binary = str(agy_binary or "agy")
         self._claude_binary = str(claude_binary or "claude")
+        self.max_watched: int = max(1, int(max_watched))
 
         self._lock = threading.RLock()
         self._watch_lifecycle_lock = threading.Lock()
         self._last_sessions: list[SessionInfo] = []
+        self._watched_handles: dict[Path, _WatchedSessionHandle] = {}
         self._watched_session: Optional[SessionInfo] = None
         self._last_summary: str = ""
         self._watch_stop_event: Optional[threading.Event] = None
@@ -564,6 +745,18 @@ class MultiSessionManager:
         self._pinned_cache: list[dict[str, str]] = []
         self._pinned_mtime_ns: Optional[int] = None
         self._pinned_loaded: bool = False
+
+    def _sync_primary_watch_fields_locked(self) -> None:
+        """Keep legacy single-watch attributes synced to the most-recently-added watched handle."""
+        if not self._watched_handles:
+            self._watched_session = None
+            self._watch_stop_event = None
+            self._watch_thread = None
+            return
+        latest = list(self._watched_handles.values())[-1]
+        self._watched_session = latest.info
+        self._watch_stop_event = latest.stop_event
+        self._watch_thread = latest.thread
 
     @property
     def live_agy_conversation_id(self) -> Optional[str]:
@@ -575,6 +768,11 @@ class MultiSessionManager:
             self._live_agy_conversation_id = (
                 str(conversation_id).strip() if conversation_id else None
             )
+
+    @property
+    def watched_sessions(self) -> list[SessionInfo]:
+        with self._lock:
+            return [h.info for h in self._watched_handles.values()]
 
     @property
     def watched_session(self) -> Optional[SessionInfo]:
@@ -1152,12 +1350,12 @@ class MultiSessionManager:
 
         info.pinned = True
         with self._lock:
-            if (
-                self._watched_session is not None
-                and self._watched_session.session_id == info.session_id
-                and self._watched_session.kind == info.kind
-            ):
-                self._watched_session.pinned = True
+            for handle in self._watched_handles.values():
+                if (
+                    handle.info.session_id == info.session_id
+                    and handle.info.kind == info.kind
+                ):
+                    handle.info.pinned = True
         log_event("session_pinned", kind=info.kind, session_id=info.session_id[:16])
         return (True, redact_secrets(f"★ Pinned [{info.kind}] {info.title}."))
 
@@ -1220,11 +1418,9 @@ class MultiSessionManager:
         if resolved is not None:
             resolved.pinned = False
         with self._lock:
-            if (
-                self._watched_session is not None
-                and self._watched_session.session_id == removed["session_id"]
-            ):
-                self._watched_session.pinned = False
+            for handle in self._watched_handles.values():
+                if handle.info.session_id == removed["session_id"]:
+                    handle.info.pinned = False
         log_event("session_unpinned", kind=removed["kind"], session_id=removed["session_id"][:16])
         label = removed.get("title") or removed["session_id"]
         return (True, redact_secrets(f"Unpinned [{removed['kind']}] {label}."))
@@ -1376,16 +1572,29 @@ class MultiSessionManager:
         ok, summary, _spoken = self._summarize_session_detailed(ref_or_info)
         return (ok, summary)
 
+    def _stop_handles(
+        self,
+        handles: list[_WatchedSessionHandle],
+        timeout: float = 2.0,
+    ) -> None:
+        """Signal all given watcher handles concurrently and join their threads cleanly."""
+        if not handles:
+            return
+        for handle in handles:
+            handle.stop_event.set()
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        cur = threading.current_thread()
+        for handle in handles:
+            if handle.thread.is_alive() and handle.thread is not cur:
+                rem = max(0.05, deadline - time.monotonic())
+                handle.thread.join(timeout=rem)
+
     def _stop_watcher_thread(self, timeout: float = 2.0) -> None:
         with self._lock:
-            stop_ev = self._watch_stop_event
-            thread = self._watch_thread
-            self._watch_stop_event = None
-            self._watch_thread = None
-        if stop_ev is not None:
-            stop_ev.set()
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=max(0.1, float(timeout)))
+            handles = list(self._watched_handles.values())
+            self._watched_handles.clear()
+            self._sync_primary_watch_fields_locked()
+        self._stop_handles(handles, timeout=timeout)
 
     def _tail_loop(
         self,
@@ -1447,10 +1656,16 @@ class MultiSessionManager:
                             )
                             now_ts = time.time()
                             with self._lock:
-                                if stop_event.is_set() or self._watched_session is not info:
+                                handle = self._watched_handles.get(info.transcript_path)
+                                if (
+                                    stop_event.is_set()
+                                    or handle is None
+                                    or handle.stop_event is not stop_event
+                                ):
                                     break
                                 info.updated_epoch = now_ts
                                 info.active_recently = True
+                                handle.last_summary = update_text
                                 self._last_summary = update_text
                             cb = self.on_update
                             if cb is not None:
@@ -1467,8 +1682,13 @@ class MultiSessionManager:
 
             stop_event.wait(timeout=self.poll_interval)
 
-    def _watch_session_detailed(self, ref: str) -> tuple[bool, str, str]:
-        """Resolve a session, start/switch a single background tailer from EOF, and return written + spoken status."""
+    def _watch_session_detailed(
+        self,
+        ref: str,
+        *,
+        add: bool = False,
+    ) -> tuple[bool, str, str]:
+        """Resolve a session, start/switch (or add when `add=True`) a background tailer from EOF."""
         with self._watch_lifecycle_lock:
             info = self.resolve_session(ref)
             if info is None:
@@ -1478,8 +1698,28 @@ class MultiSessionManager:
                 err = f"Session #{info.index} ka transcript file nahi mila."
                 return (False, err, err)
 
-            # Stop previous watcher cleanly before starting new one
-            self._stop_watcher_thread(timeout=2.0)
+            if add:
+                with self._lock:
+                    existing = self._watched_handles.get(info.transcript_path)
+                    if existing is not None:
+                        count = len(self._watched_handles)
+                        msg_dup = redact_secrets(
+                            f"Already watching [{existing.info.kind}] #{existing.info.index} "
+                            f"({existing.info.title}) ({count}/{self.max_watched} watched)."
+                        )
+                        spoken_dup = redact_secrets(
+                            f"{self._spoken_title(existing.info.title)} pehle se watch ho raha hai."
+                        )
+                        return (True, msg_dup, spoken_dup)
+                    if len(self._watched_handles) >= self.max_watched:
+                        err = (
+                            f"Maximum {self.max_watched} sessions already being watched. "
+                            "Pehle kisi session ko unwatch karo ('unwatch session <ref>' ya 'unwatch all')."
+                        )
+                        return (False, err, err)
+            else:
+                # Default single-watch switch: stop all previous watchers cleanly before starting new one
+                self._stop_watcher_thread(timeout=2.0)
 
             try:
                 initial_offset = info.transcript_path.stat().st_size
@@ -1493,14 +1733,20 @@ class MultiSessionManager:
             thread = threading.Thread(
                 target=self._tail_loop,
                 args=(info, initial_offset, stop_ev),
-                name=f"perla-session-watch-{info.kind}",
+                name=f"perla-session-watch-{info.kind}-{info.session_id[:8]}",
                 daemon=True,
             )
+            handle = _WatchedSessionHandle(
+                info=info,
+                stop_event=stop_ev,
+                thread=thread,
+                last_summary=last_summary,
+            )
             with self._lock:
-                self._watched_session = info
+                self._watched_handles[info.transcript_path] = handle
                 self._last_summary = last_summary
-                self._watch_stop_event = stop_ev
-                self._watch_thread = thread
+                self._sync_primary_watch_fields_locked()
+                watched_count = len(self._watched_handles)
             thread.start()
 
             log_event(
@@ -1508,8 +1754,16 @@ class MultiSessionManager:
                 kind=info.kind,
                 session_id=info.session_id[:16],
                 index=info.index,
+                add=bool(add),
+                watched_count=watched_count,
             )
-            msg = f"Watching [{info.kind}] #{info.index} ({redact_secrets(info.title)})."
+            if add and watched_count > 1:
+                msg = (
+                    f"Watching [{info.kind}] #{info.index} ({redact_secrets(info.title)}) "
+                    f"[{watched_count}/{self.max_watched} watched]."
+                )
+            else:
+                msg = f"Watching [{info.kind}] #{info.index} ({redact_secrets(info.title)})."
             if last_summary:
                 msg = f"{msg}\n{last_summary}"
 
@@ -1525,30 +1779,217 @@ class MultiSessionManager:
                 spoken_msg = f"Ab {spoken_title} watch kar rahi hoon."
             return (True, redact_secrets(msg), redact_secrets(spoken_msg))
 
-    def watch_session(self, ref: str) -> tuple[bool, str]:
-        """Resolve a session, start/switch a single background tailer from EOF, and return immediate status."""
-        ok, msg, _spoken = self._watch_session_detailed(ref)
+    def watch_session(self, ref: str, *, add: bool = False) -> tuple[bool, str]:
+        """Resolve a session, start/switch (or add when `add=True`) a background tailer from EOF."""
+        ok, msg, _spoken = self._watch_session_detailed(ref, add=add)
         return (ok, msg)
 
-    def unwatch_session(self) -> str:
-        """Stop watching the currently watched session cleanly."""
+    def _find_watched_handle_locked(self, clean_ref: str) -> Optional[_WatchedSessionHandle]:
+        """Match a reference against currently watched handles (index, id, prefix, or title)."""
+        if not self._watched_handles:
+            return None
+        trimmed = clean_ref.lstrip("#").strip()
+        handles = list(self._watched_handles.values())
+        if trimmed.isdigit():
+            target_idx = int(trimmed)
+            for h in handles:
+                if h.info.index == target_idx:
+                    return h
+        matched_info = self._match_session_in_pool([h.info for h in handles], trimmed)
+        if matched_info is not None:
+            return self._watched_handles.get(matched_info.transcript_path)
+        return None
+
+    def unwatch_session(self, ref: Optional[str] = None) -> str:
+        """Stop watching all sessions (`ref` is None or `'all'`) or a single watched session."""
         with self._watch_lifecycle_lock:
+            clean_ref = (ref or "").strip().strip("\"'.,!?")
+            if not clean_ref or clean_ref.lower() == "all":
+                with self._lock:
+                    handles = list(self._watched_handles.values())
+                    self._watched_handles.clear()
+                    self._last_summary = ""
+                    self._sync_primary_watch_fields_locked()
+                self._stop_handles(handles, timeout=2.0)
+                if not handles:
+                    return "Abhi koi session watch nahi ho raha hai."
+                for h in handles:
+                    log_event(
+                        "session_watcher_stopped",
+                        kind=h.info.kind,
+                        session_id=h.info.session_id[:16],
+                    )
+                if len(handles) == 1:
+                    prev = handles[0].info
+                    return redact_secrets(
+                        f"Stopped watching [{prev.kind}] #{prev.index} ({prev.title})."
+                    )
+                return redact_secrets(f"Stopped watching all {len(handles)} sessions.")
+
             with self._lock:
-                prev = self._watched_session
-                self._watched_session = None
-                self._last_summary = ""
-            self._stop_watcher_thread(timeout=2.0)
-            if prev is None:
-                return "Abhi koi session watch nahi ho raha hai."
-            log_event("session_watcher_stopped", kind=prev.kind, session_id=prev.session_id[:16])
-            return redact_secrets(f"Stopped watching [{prev.kind}] #{prev.index} ({prev.title}).")
+                target_handle = self._find_watched_handle_locked(clean_ref)
+            if target_handle is None:
+                resolved = self.resolve_session(clean_ref)
+                if resolved is not None:
+                    with self._lock:
+                        target_handle = self._watched_handles.get(resolved.transcript_path)
+                        if target_handle is None:
+                            for h in self._watched_handles.values():
+                                if (
+                                    h.info.session_id == resolved.session_id
+                                    and h.info.kind == resolved.kind
+                                ):
+                                    target_handle = h
+                                    break
+            if target_handle is None:
+                return redact_secrets(f"Session '{ref}' abhi watch nahi ho raha hai.")
+
+            with self._lock:
+                removed = self._watched_handles.pop(target_handle.info.transcript_path, None)
+                remaining_handles = list(self._watched_handles.values())
+                self._last_summary = (
+                    remaining_handles[-1].last_summary if remaining_handles else ""
+                )
+                self._sync_primary_watch_fields_locked()
+
+            if removed is not None:
+                self._stop_handles([removed], timeout=2.0)
+                prev = removed.info
+                log_event(
+                    "session_watcher_stopped",
+                    kind=prev.kind,
+                    session_id=prev.session_id[:16],
+                )
+                rem_count = len(remaining_handles)
+                if rem_count > 0:
+                    return redact_secrets(
+                        f"Stopped watching [{prev.kind}] #{prev.index} ({prev.title}). "
+                        f"({rem_count} still watched)"
+                    )
+                return redact_secrets(
+                    f"Stopped watching [{prev.kind}] #{prev.index} ({prev.title})."
+                )
+            return redact_secrets(f"Session '{ref}' abhi watch nahi ho raha hai.")
 
     def stop(self, timeout: float = 2.0) -> None:
-        """Stop any running watcher thread cleanly with zero leaks."""
+        """Stop all running watcher threads cleanly with zero leaks."""
         with self._watch_lifecycle_lock:
-            with self._lock:
-                self._watched_session = None
             self._stop_watcher_thread(timeout=timeout)
+
+    def _extract_latest_assistant_reply(self, info: SessionInfo, max_chars: int = 1800) -> str:
+        """Extract the latest bounded, redacted assistant reply from a session's transcript tail."""
+        if not info.transcript_path.is_file():
+            return ""
+        lines = _read_tail_lines(info.transcript_path, TAIL_READ_BYTES)
+        last_assistant = ""
+        for raw_line in lines:
+            clean = raw_line.strip()
+            if not clean:
+                continue
+            try:
+                entry = json.loads(clean)
+            except json.JSONDecodeError:
+                continue
+            if info.kind == "agy":
+                _did, a = _extract_agy_assistant_text(entry)
+            else:
+                _did, a = extract_claude_assistant_text(entry)
+            if a:
+                last_assistant = a
+        if not last_assistant:
+            return ""
+        return _format_structured_clip(last_assistant, max_len=max_chars)
+
+    def relay_prompt(
+        self,
+        source_ref: str,
+        target_ref: str,
+        *,
+        instruction: str = "",
+        remote: bool = False,
+        timeout: float = 90.0,
+        auto_resume: bool = False,
+        cancel_event: Optional[threading.Event] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
+    ) -> tuple[bool, str]:
+        """Relay the latest redacted assistant output from `source_ref` into `target_ref`."""
+        source = self.resolve_session(source_ref)
+        if source is None:
+            return (
+                False,
+                f"Source session '{source_ref}' nahi mila. 'sessions batao' bolkar list check karo.",
+            )
+        target = self.resolve_session(target_ref)
+        if target is None:
+            return (
+                False,
+                f"Target session '{target_ref}' nahi mila. 'sessions batao' bolkar list check karo.",
+            )
+        if source.transcript_path == target.transcript_path:
+            return (False, "Source aur target session same hain; alag target session choose karo.")
+
+        clean_instr = (instruction or "").strip()
+        if remote and clean_instr:
+            from perla.bridge.telegram import check_remote_safety
+
+            safe_instr, block_reason = check_remote_safety(clean_instr)
+            if not safe_instr:
+                log_event(
+                    "session_relay_remote_blocked",
+                    level="WARNING",
+                    reason=redact_secrets(block_reason),
+                )
+                return (False, block_reason)
+
+        latest_reply = self._extract_latest_assistant_reply(source, max_chars=1800)
+        if not latest_reply:
+            return (
+                False,
+                redact_secrets(
+                    f"Source session [{source.kind}] #{source.index} ({source.title}) "
+                    "mein koi recent assistant reply nahi mila."
+                ),
+            )
+
+        header = f"[Relayed from {source.kind} session '{redact_secrets(source.title)}']"
+        if clean_instr:
+            relayed = f"{header}\nInstruction: {redact_secrets(clean_instr)}\n\nContext:\n{latest_reply}"
+        else:
+            relayed = f"{header}\n{latest_reply}"
+        relayed = redact_secrets(relayed)[:2400]
+
+        if remote:
+            from perla.bridge.telegram import check_remote_safety
+
+            safe_relayed, block_reason = check_remote_safety(relayed)
+            if not safe_relayed:
+                log_event(
+                    "session_relay_remote_blocked",
+                    level="WARNING",
+                    reason=redact_secrets(block_reason),
+                )
+                return (False, block_reason)
+
+        if on_progress is not None:
+            try:
+                on_progress(
+                    redact_secrets(
+                        f"Relaying [{source.kind}] #{source.index} ({source.title}) -> "
+                        f"[{target.kind}] #{target.index} ({target.title})..."
+                    )
+                )
+            except Exception:
+                pass
+
+        return self.send_prompt(
+            relayed,
+            ref=target.session_id,
+            remote=remote,
+            timeout=timeout,
+            auto_resume=auto_resume,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+        )
 
     def send_prompt(
         self,
@@ -1557,14 +1998,23 @@ class MultiSessionManager:
         *,
         remote: bool = False,
         timeout: float = 90.0,
+        auto_resume: bool = False,
+        max_resumes: int = 2,
+        cancel_event: Optional[threading.Event] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
     ) -> tuple[bool, str]:
         """Send a prompt to a target session (or the currently watched session).
 
         Enforces `check_remote_safety(prompt)` first whenever `remote=True`.
+        Supports cooperative cancellation (`cancel_event`), progress callbacks (`on_progress`),
+        and automatic resume on `agy --print` timeout when `auto_resume=True`.
         """
         clean_prompt = (prompt or "").strip()
         if not clean_prompt:
             return (False, "Prompt empty hai.")
+
+        if cancel_event is not None and cancel_event.is_set():
+            return (False, "Session prompt cancelled.")
 
         if remote:
             from perla.bridge.telegram import check_remote_safety
@@ -1622,42 +2072,76 @@ class MultiSessionManager:
             agy_bin = _resolve_cli_binary(self._agy_binary)
             if not agy_bin:
                 return (False, "agy CLI not found.")
-            cmd = [
-                agy_bin,
-                "--conversation",
-                target.session_id,
-                "--output-format",
-                "text",
-                "--disable-slash-commands",
-                "--print-timeout",
-                f"{int(eff_timeout)}s",
-                f"--print={clean_prompt}",
-            ]
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=eff_timeout + 5.0,
-                    check=False,
-                    **win_no_window_kwargs(),
-                )
-            except subprocess.TimeoutExpired:
-                return (False, f"agy session #{target.index} timed out after {int(eff_timeout)}s.")
-            except Exception as exc:
-                return (False, redact_secrets(f"agy session prompt failed: {exc}"))
 
-            stdout = (proc.stdout or "").strip()
-            stderr = (proc.stderr or "").strip()
-            if proc.returncode != 0:
-                reason = redact_secrets(stderr or stdout or f"agy exited with code {proc.returncode}")
-                return (False, reason)
+            resumes_allowed = max(0, int(max_resumes)) if auto_resume else 0
+            current_prompt = clean_prompt
             from perla.bridge.telegram import is_agy_failure_response
 
-            if not stdout or is_agy_failure_response(stdout):
-                return (False, redact_secrets(stdout or stderr or "agy returned empty/error response."))
-            return (True, redact_secrets(stdout))
+            for attempt in range(resumes_allowed + 1):
+                if cancel_event is not None and cancel_event.is_set():
+                    return (False, "Session prompt cancelled.")
+
+                cmd = [
+                    agy_bin,
+                    "--conversation",
+                    target.session_id,
+                    "--output-format",
+                    "text",
+                    "--disable-slash-commands",
+                    "--print-timeout",
+                    f"{int(eff_timeout)}s",
+                    f"--print={current_prompt}",
+                ]
+                try:
+                    timed_out, cancelled, rc, stdout, stderr = _run_subprocess_cancellable(
+                        cmd,
+                        timeout=eff_timeout + 5.0,
+                        cancel_event=cancel_event,
+                    )
+                except Exception as exc:
+                    return (False, redact_secrets(f"agy session prompt failed: {exc}"))
+
+                if cancelled:
+                    return (False, "Session prompt cancelled.")
+
+                hit_print_timeout = timed_out or _is_agy_print_timeout(rc, stdout, stderr)
+                if hit_print_timeout:
+                    if auto_resume and attempt < resumes_allowed:
+                        if cancel_event is not None and cancel_event.is_set():
+                            return (False, "Session prompt cancelled.")
+                        resume_num = attempt + 1
+                        log_event(
+                            "session_prompt_auto_resume",
+                            kind="agy",
+                            session_id=target.session_id[:16],
+                            attempt=resume_num,
+                            max_resumes=resumes_allowed,
+                        )
+                        if on_progress is not None:
+                            try:
+                                on_progress(
+                                    redact_secrets(
+                                        f"Session [agy] #{target.index} ({target.title}) hit print-timeout — "
+                                        f"auto-resuming ({resume_num}/{resumes_allowed})..."
+                                    )
+                                )
+                            except Exception:
+                                pass
+                        current_prompt = _AUTO_RESUME_PROMPT
+                        continue
+                    if timed_out:
+                        return (False, f"agy session #{target.index} timed out after {int(eff_timeout)}s.")
+                    reason = redact_secrets(stderr or stdout or f"agy exited with code {rc}")
+                    return (False, reason)
+
+                if rc != 0:
+                    reason = redact_secrets(stderr or stdout or f"agy exited with code {rc}")
+                    return (False, reason)
+                if not stdout or is_agy_failure_response(stdout):
+                    return (False, redact_secrets(stdout or stderr or "agy returned empty/error response."))
+                return (True, redact_secrets(stdout))
+
+            return (False, f"agy session #{target.index} timed out after {resumes_allowed} auto-resumes.")
 
         # 3. `claude` session -> verified `claude --resume <id> --print --output-format text --disable-slash-commands`
         if not _is_valid_session_id(target.session_id):
@@ -1677,52 +2161,58 @@ class MultiSessionManager:
             clean_prompt,
         ]
         try:
-            proc = subprocess.run(
+            timed_out, cancelled, rc, stdout, stderr = _run_subprocess_cancellable(
                 cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
                 timeout=eff_timeout + 5.0,
-                check=False,
-                **win_no_window_kwargs(),
+                cancel_event=cancel_event,
             )
-        except subprocess.TimeoutExpired:
-            return (False, f"claude session #{target.index} timed out after {int(eff_timeout)}s.")
         except Exception as exc:
             return (False, redact_secrets(f"claude session prompt failed: {exc}"))
 
-        stdout = (proc.stdout or "").strip()
-        stderr = (proc.stderr or "").strip()
-        if proc.returncode != 0:
-            reason = redact_secrets(stderr or stdout or f"claude exited with code {proc.returncode}")
+        if cancelled:
+            return (False, "Session prompt cancelled.")
+        if timed_out:
+            return (False, f"claude session #{target.index} timed out after {int(eff_timeout)}s.")
+        if rc != 0:
+            reason = redact_secrets(stderr or stdout or f"claude exited with code {rc}")
             return (False, reason)
         if not stdout:
             return (False, redact_secrets(stderr or "claude returned an empty response."))
         return (True, redact_secrets(stdout))
 
     def get_state(self, limit: int = 10) -> dict[str, Any]:
-        """Return Dashboard-friendly redacted snapshot of sessions and active watcher."""
+        """Return Dashboard-friendly redacted snapshot of sessions and active watchers."""
         now = time.time()
         sessions = self.list_sessions(limit=limit)
-        watched = self.watched_session
-        watched_path = watched.transcript_path if watched is not None else None
-        watched_dict: Optional[dict[str, Any]] = None
+        watched_list = self.watched_sessions
+        watched_paths = {w.transcript_path for w in watched_list}
+        sessions_by_path: dict[Path, dict[str, Any]] = {}
         sessions_out: list[dict[str, Any]] = []
         for s in sessions:
-            is_w = watched_path is not None and s.transcript_path == watched_path
+            is_w = s.transcript_path in watched_paths
             item = s.to_dict(watched=is_w, now=now)
             sessions_out.append(item)
-            if is_w:
-                watched_dict = item
-        if watched is not None and watched_dict is None:
-            pinned_keys, pinned_ids, _ = self._pinned_lookup_sets()
-            watched.pinned = self._is_pinned(watched.kind, watched.session_id, pinned_keys, pinned_ids)
-            watched_dict = watched.to_dict(watched=True, now=now)
+            sessions_by_path[s.transcript_path] = item
+
+        pinned_keys, pinned_ids, _ = self._pinned_lookup_sets()
+        watched_dicts: list[dict[str, Any]] = []
+        for w in watched_list:
+            existing_item = sessions_by_path.get(w.transcript_path)
+            if existing_item is not None:
+                watched_dicts.append(existing_item)
+            else:
+                w.pinned = self._is_pinned(w.kind, w.session_id, pinned_keys, pinned_ids)
+                watched_dicts.append(w.to_dict(watched=True, now=now))
+
+        watched_dict: Optional[dict[str, Any]] = watched_dicts[-1] if watched_dicts else None
         return {
             "count": len(sessions_out),
             "pinned_count": sum(1 for item in sessions_out if item.get("pinned")),
             "sessions": sessions_out,
             "watched": watched_dict,
+            "watched_sessions": watched_dicts,
+            "watched_count": len(watched_dicts),
+            "max_watched": self.max_watched,
             "last_summary": redact_secrets(self.last_summary),
         }
 
@@ -1731,12 +2221,11 @@ class MultiSessionManager:
         now = time.time()
         if not sessions:
             return "Koi recent agy ya claude session nahi mila."
-        watched = self.watched_session
-        watched_path = watched.transcript_path if watched is not None else None
+        watched_paths = {w.transcript_path for w in self.watched_sessions}
         lines = [f"Recent sessions ({len(sessions)}):"]
         for s in sessions:
             star = "★ " if s.pinned else ""
-            mark = " [watching]" if (watched_path is not None and s.transcript_path == watched_path) else ""
+            mark = " [watching]" if s.transcript_path in watched_paths else ""
             active = " • active" if s.active_recently else ""
             age = format_age(s.updated_epoch, now=now)
             lines.append(
@@ -1756,11 +2245,10 @@ class MultiSessionManager:
                 "Abhi koi pinned/important session nahi hai. "
                 "'pin session <name>' bolkar kisi bhi session ko pin karo."
             )
-        watched = self.watched_session
-        watched_path = watched.transcript_path if watched is not None else None
+        watched_paths = {w.transcript_path for w in self.watched_sessions}
         lines = [f"Pinned / Important sessions ({len(pinned)}):"]
         for s in pinned:
-            mark = " [watching]" if (watched_path is not None and s.transcript_path == watched_path) else ""
+            mark = " [watching]" if s.transcript_path in watched_paths else ""
             active = " • active" if s.active_recently else ""
             age = format_age(s.updated_epoch, now=now)
             lines.append(
@@ -1772,7 +2260,30 @@ class MultiSessionManager:
         """Build a concise numbered list of pinned / important sessions."""
         return self._format_pinned_list_from(self.list_pinned_sessions())
 
-    def handle(self, text: str, *, source: str = "voice") -> SessionCommandResult:
+    def format_watched_sessions_list(self) -> str:
+        """Build a concise numbered list of all currently watched sessions."""
+        watched = self.watched_sessions
+        if not watched:
+            return "Abhi koi session watch nahi ho raha hai."
+        now = time.time()
+        lines = [f"Watched sessions ({len(watched)}/{self.max_watched}):"]
+        for idx, s in enumerate(watched, start=1):
+            star = "★ " if s.pinned else ""
+            age = format_age(s.updated_epoch, now=now)
+            lines.append(
+                f"{idx}. {star}[{s.kind}] #{s.index} {redact_secrets(s.title)} ({age})"
+            )
+        return redact_secrets("\n".join(lines))
+
+    def handle(
+        self,
+        text: str,
+        *,
+        source: str = "voice",
+        auto_resume: bool = False,
+        cancel_event: Optional[threading.Event] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
+    ) -> SessionCommandResult:
         """Parse & execute natural English and Hinglish session watcher/router commands."""
         raw = (text or "").strip()
         if not raw:
@@ -1780,7 +2291,28 @@ class MultiSessionManager:
         clean = raw.strip(" .,!?")
         is_remote = str(source or "").lower() == "telegram"
 
-        # 1a. List pinned / important sessions
+        # 1a. List watched sessions
+        for pat in _LIST_WATCHED_PATTERNS:
+            if pat.match(clean):
+                watched = self.watched_sessions
+                spoken = (
+                    "Abhi koi session watch nahi ho raha hai."
+                    if not watched
+                    else redact_secrets(
+                        f"{len(watched)} session(s) watch ho rahe hain: "
+                        + ", ".join(self._spoken_title(s.title) for s in watched[:3])
+                        + "."
+                    )
+                )
+                return SessionCommandResult(
+                    matched=True,
+                    message=self.format_watched_sessions_list(),
+                    speak=True,
+                    action="list_watched",
+                    spoken_summary=spoken,
+                )
+
+        # 1b. List pinned / important sessions
         for pat in _LIST_PINNED_PATTERNS:
             if pat.match(clean):
                 pinned = self.list_pinned_sessions()
@@ -1792,7 +2324,7 @@ class MultiSessionManager:
                     spoken_summary=self._format_sessions_spoken_summary(pinned, pinned_only=True),
                 )
 
-        # 1b. List sessions
+        # 1c. List sessions
         for pat in _LIST_PATTERNS:
             if pat.match(clean):
                 sessions = self.list_sessions(limit=10)
@@ -1804,7 +2336,7 @@ class MultiSessionManager:
                     spoken_summary=self._format_sessions_spoken_summary(sessions, pinned_only=False),
                 )
 
-        # 1c. Pin session
+        # 1d. Pin session
         for pat in _PIN_PATTERNS:
             m = pat.match(clean)
             if m:
@@ -1817,7 +2349,7 @@ class MultiSessionManager:
                     action="pin" if ok else "pin_error",
                 )
 
-        # 1d. Unpin session
+        # 1e. Unpin session
         for pat in _UNPIN_PATTERNS:
             m = pat.match(clean)
             if m:
@@ -1830,21 +2362,95 @@ class MultiSessionManager:
                     action="unpin" if ok else "unpin_error",
                 )
 
-        # 2. Unwatch session
+        # 2a. Unwatch all sessions
+        for pat in _UNWATCH_ALL_PATTERNS:
+            if pat.match(clean):
+                return SessionCommandResult(
+                    matched=True,
+                    message=self.unwatch_session("all"),
+                    speak=True,
+                    action="unwatch",
+                )
+
+        # 2b. Unwatch session (generic / all)
         for pat in _UNWATCH_PATTERNS:
             if pat.match(clean):
                 return SessionCommandResult(
                     matched=True,
-                    message=self.unwatch_session(),
+                    message=self.unwatch_session(None),
                     speak=True,
                     action="unwatch",
                 )
+
+        # 2c. Unwatch specific watched session
+        for pat in _UNWATCH_TARGETED_PATTERNS:
+            m = pat.match(clean)
+            if m:
+                ref = (m.group("ref") or "").strip()
+                return SessionCommandResult(
+                    matched=True,
+                    message=self.unwatch_session(ref),
+                    speak=True,
+                    action="unwatch",
+                )
+
+        # 2d. Direct session-to-session relay (explicit "relay ..." keyword)
+        for pat in _RELAY_EXPLICIT_PATTERNS:
+            m = pat.match(raw)
+            if m:
+                src = (m.group("src") or "").strip().strip(" .,!?")
+                dst = (m.group("dst") or "").strip().strip(" .,!?")
+                instr = (m.group("instr") or "").strip()
+                eff_resume = bool(auto_resume or _AUTO_RESUME_CUE_RE.search(instr))
+                ok, reply = self.relay_prompt(
+                    src,
+                    dst,
+                    instruction=instr,
+                    remote=is_remote,
+                    auto_resume=eff_resume,
+                    cancel_event=cancel_event,
+                    on_progress=on_progress,
+                )
+                return SessionCommandResult(
+                    matched=True,
+                    message=reply,
+                    speak=True,
+                    action="relay" if ok else "relay_error",
+                    spoken_summary=condense_for_speech(reply, mode="normal") if ok else "",
+                )
+
+        # 2e. Implicit Hinglish relay ("<src> ka prompt <dst> me bhejo"): only claims match if BOTH resolve!
+        for pat in _RELAY_IMPLICIT_PATTERNS:
+            m = pat.match(raw)
+            if m:
+                src = (m.group("src") or "").strip().strip(" .,!?")
+                dst = (m.group("dst") or "").strip().strip(" .,!?")
+                instr = (m.group("instr") or "").strip()
+                if self.resolve_session(src) is not None and self.resolve_session(dst) is not None:
+                    eff_resume = bool(auto_resume or _AUTO_RESUME_CUE_RE.search(instr))
+                    ok, reply = self.relay_prompt(
+                        src,
+                        dst,
+                        instruction=instr,
+                        remote=is_remote,
+                        auto_resume=eff_resume,
+                        cancel_event=cancel_event,
+                        on_progress=on_progress,
+                    )
+                    return SessionCommandResult(
+                        matched=True,
+                        message=reply,
+                        speak=True,
+                        action="relay" if ok else "relay_error",
+                        spoken_summary=condense_for_speech(reply, mode="normal") if ok else "",
+                    )
 
         # 3. Send prompt to watched session
         for pat in _SEND_WATCHED_PATTERNS:
             m = pat.match(raw)
             if m:
                 prompt = (m.group("prompt") or "").strip()
+                eff_resume = bool(auto_resume or _AUTO_RESUME_CUE_RE.search(prompt))
                 # Handle "send to session 2: <prompt>" or "send to session #2: <prompt>"
                 m_target = re.match(r"^(#?\d+)\s*:\s*(.+)$", prompt, re.DOTALL)
                 if m_target:
@@ -1852,9 +2458,19 @@ class MultiSessionManager:
                         m_target.group(2).strip(),
                         ref=m_target.group(1),
                         remote=is_remote,
+                        auto_resume=eff_resume,
+                        cancel_event=cancel_event,
+                        on_progress=on_progress,
                     )
                 else:
-                    ok, reply = self.send_prompt(prompt, ref=None, remote=is_remote)
+                    ok, reply = self.send_prompt(
+                        prompt,
+                        ref=None,
+                        remote=is_remote,
+                        auto_resume=eff_resume,
+                        cancel_event=cancel_event,
+                        on_progress=on_progress,
+                    )
                 return SessionCommandResult(
                     matched=True,
                     message=reply,
@@ -1869,7 +2485,15 @@ class MultiSessionManager:
             if m:
                 ref = (m.group("ref") or "").strip()
                 prompt = (m.group("prompt") or "").strip()
-                ok, reply = self.send_prompt(prompt, ref=ref, remote=is_remote)
+                eff_resume = bool(auto_resume or _AUTO_RESUME_CUE_RE.search(prompt))
+                ok, reply = self.send_prompt(
+                    prompt,
+                    ref=ref,
+                    remote=is_remote,
+                    auto_resume=eff_resume,
+                    cancel_event=cancel_event,
+                    on_progress=on_progress,
+                )
                 return SessionCommandResult(
                     matched=True,
                     message=reply,
@@ -1878,12 +2502,26 @@ class MultiSessionManager:
                     spoken_summary=condense_for_speech(reply, mode="normal") if ok else "",
                 )
 
-        # 5. Watch session
+        # 5a. Add session to multi-watch
+        for pat in _WATCH_ADD_PATTERNS:
+            m = pat.match(clean)
+            if m:
+                ref = (m.group("ref") or "").strip()
+                ok, msg, spoken = self._watch_session_detailed(ref, add=True)
+                return SessionCommandResult(
+                    matched=True,
+                    message=msg,
+                    speak=True,
+                    action="watch_add" if ok else "watch_error",
+                    spoken_summary=spoken,
+                )
+
+        # 5b. Watch session (single-watch switch)
         for pat in _WATCH_PATTERNS:
             m = pat.match(clean)
             if m:
                 ref = (m.group("ref") or "").strip()
-                ok, msg, spoken = self._watch_session_detailed(ref)
+                ok, msg, spoken = self._watch_session_detailed(ref, add=False)
                 return SessionCommandResult(
                     matched=True,
                     message=msg,

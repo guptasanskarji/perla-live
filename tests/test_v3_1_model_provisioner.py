@@ -206,7 +206,7 @@ class TestManifestAndURLSecurity:
         assert NEURAL_MODELS["kws"].archive is True
         assert NEURAL_MODELS["kws"].sha256 == "f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a"
         assert NEURAL_MODELS["voiceprint"].archive is False
-        assert NEURAL_MODELS["voiceprint"].sha256 == "357a834f702b80161e5b981182c038e18553c1f2ca752ed6cec2052365d4129b"
+        assert NEURAL_MODELS["voiceprint"].sha256 == "98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5"
         assert NEURAL_MODELS["smart_turn"].archive is False
         assert NEURAL_MODELS["smart_turn"].sha256 == "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f"
 

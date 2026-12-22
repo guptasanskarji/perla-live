@@ -869,17 +869,19 @@ class DashboardServer:
         cap = max(1, min(30, int(limit)))
         return self._session_watcher.get_state(limit=cap)
 
-    def _watch_session(self, ref: str) -> tuple[int, dict[str, Any]]:
+    def _watch_session(self, ref: str, *, add: bool = False) -> tuple[int, dict[str, Any]]:
         clean_ref = (ref or "").strip()
         if not clean_ref:
             return HTTPStatus.BAD_REQUEST, {"error": "Session reference ('ref') is required."}
-        ok, msg = self._session_watcher.watch_session(clean_ref)
+        ok, msg = self._session_watcher.watch_session(clean_ref, add=bool(add))
         if not ok:
-            return HTTPStatus.NOT_FOUND, {"error": msg}
+            status = HTTPStatus.CONFLICT if "maximum" in msg.lower() else HTTPStatus.NOT_FOUND
+            return status, {"error": msg}
         return HTTPStatus.OK, {"ok": True, "message": msg, **self._get_sessions(limit=10)}
 
-    def _unwatch_session(self) -> tuple[int, dict[str, Any]]:
-        msg = self._session_watcher.unwatch_session()
+    def _unwatch_session(self, ref: Optional[str] = None) -> tuple[int, dict[str, Any]]:
+        clean_ref = (ref or "").strip() or None
+        msg = self._session_watcher.unwatch_session(clean_ref)
         return HTTPStatus.OK, {"ok": True, "message": msg, **self._get_sessions(limit=10)}
 
     def _pin_session(self, ref: str) -> tuple[int, dict[str, Any]]:
@@ -1239,11 +1241,17 @@ class DashboardServer:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid automation ID."})
                     return
                 if route == "/api/sessions/watch":
-                    status, data = dash._watch_session(str(body.get("ref") or ""))
+                    status, data = dash._watch_session(
+                        str(body.get("ref") or ""),
+                        add=bool(body.get("add", False)),
+                    )
                     self._send_json(status, data)
                     return
                 if route == "/api/sessions/unwatch":
-                    status, data = dash._unwatch_session()
+                    raw_ref = body.get("ref")
+                    status, data = dash._unwatch_session(
+                        str(raw_ref).strip() if raw_ref is not None else None
+                    )
                     self._send_json(status, data)
                     return
                 if route == "/api/sessions/pin":

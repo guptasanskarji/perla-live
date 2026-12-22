@@ -715,6 +715,9 @@ async function loadSessions() {
     const data = await api('/api/sessions?limit=10');
     const sessions = Array.isArray(data.sessions) ? data.sessions : [];
     const watched = data.watched || null;
+    const watchedSessions = Array.isArray(data.watched_sessions) ? data.watched_sessions : (watched ? [watched] : []);
+    const watchedCount = Number(data.watched_count || watchedSessions.length || 0);
+    const maxWatched = Number(data.max_watched || 5);
     const sumEl = document.getElementById('sessions-summary');
     const unwatchBtn = document.getElementById('sessions-unwatch-btn');
     const lastSumEl = document.getElementById('sessions-last-summary');
@@ -722,8 +725,13 @@ async function loadSessions() {
     const pinnedCount = sessions.filter(s => Boolean(s.pinned)).length;
     const pinnedNote = pinnedCount > 0 ? ` · ${pinnedCount} pinned` : '';
 
-    if (watched) {
+    if (watchedCount > 1) {
+      sumEl.textContent = `Watching ${watchedCount}/${maxWatched} sessions · ${sessions.length} recent session(s)${pinnedNote}`;
+      unwatchBtn.textContent = 'Unwatch All';
+      unwatchBtn.style.display = '';
+    } else if (watched) {
       sumEl.textContent = `Watching [${watched.kind}] #${watched.index} ${watched.title || watched.session_id} · ${sessions.length} recent session(s)${pinnedNote}`;
+      unwatchBtn.textContent = 'Unwatch';
       unwatchBtn.style.display = '';
     } else {
       sumEl.textContent = `${sessions.length} recent agy/claude session(s)${pinnedNote} · Not watching any session`;
@@ -800,13 +808,29 @@ async function loadSessions() {
         wBadge.className = 'badge ok';
         wBadge.textContent = 'Watching';
         actions.appendChild(wBadge);
+
+        const unwOneBtn = document.createElement('button');
+        unwOneBtn.type = 'button';
+        unwOneBtn.dataset.ref = String(s.session_id || s.index);
+        unwOneBtn.textContent = 'Stop';
+        unwOneBtn.addEventListener('click', (ev) => unwatchSession(ev.currentTarget.dataset.ref));
+        actions.appendChild(unwOneBtn);
       } else {
         const watchBtn = document.createElement('button');
         watchBtn.type = 'button';
         watchBtn.dataset.ref = String(s.session_id || s.index);
         watchBtn.textContent = 'Watch';
-        watchBtn.addEventListener('click', (ev) => watchSession(ev.currentTarget.dataset.ref));
+        watchBtn.addEventListener('click', (ev) => watchSession(ev.currentTarget.dataset.ref, false));
         actions.appendChild(watchBtn);
+
+        if (watchedCount > 0 && watchedCount < maxWatched) {
+          const addBtn = document.createElement('button');
+          addBtn.type = 'button';
+          addBtn.dataset.ref = String(s.session_id || s.index);
+          addBtn.textContent = '+Watch';
+          addBtn.addEventListener('click', (ev) => watchSession(ev.currentTarget.dataset.ref, true));
+          actions.appendChild(addBtn);
+        }
       }
 
       row.appendChild(left);
@@ -816,21 +840,22 @@ async function loadSessions() {
   } catch (e) { toast(e.message, true); }
 }
 
-async function watchSession(ref) {
+async function watchSession(ref, add = false) {
   if (!ref) return;
   try {
-    const data = await api('/api/sessions/watch', { method: 'POST', body: JSON.stringify({ ref }) });
-    toast('Watching session');
+    const data = await api('/api/sessions/watch', { method: 'POST', body: JSON.stringify({ ref, add: Boolean(add) }) });
+    toast(add ? 'Added watched session' : 'Watching session');
     if (data && Array.isArray(data.sessions)) {
       loadSessions();
     }
   } catch (e) { toast(e.message, true); }
 }
 
-async function unwatchSession() {
+async function unwatchSession(ref = null) {
   try {
-    await api('/api/sessions/unwatch', { method: 'POST', body: '{}' });
-    toast('Stopped watching session');
+    const payload = ref ? { ref } : {};
+    await api('/api/sessions/unwatch', { method: 'POST', body: JSON.stringify(payload) });
+    toast(ref ? 'Stopped watching session' : 'Stopped watching all sessions');
     loadSessions();
   } catch (e) { toast(e.message, true); }
 }
