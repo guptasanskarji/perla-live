@@ -157,12 +157,12 @@ _REMOTE_BLOCKED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "shell_or_command_execution",
         re.compile(
             r"(?:"
-            r"\b(?:sudo|rm\s+-rf|rm\s+-r|chmod|chown|mkfs|dd\s+if=|"
-            r"rm\b(?:\\\r?\n|[^\n])*?--(?:force|recursive)|"
-            r"(?:bash|sh|zsh|dash|ksh|fish)\b(?:\\\r?\n|[^\n])*\s-[a-zA-Z]*c\b|"
-            r"(?:python3?|node|perl|ruby|osascript)\s+-[a-zA-Z]*[ce]\b|"
-            r"powershell|cmd\.exe|run\s+shell|execute\s+command|terminal\s+command|killall|pkill)\b|"
-            r"\b(?:curl|wget)\b[\s\S]*?\|\s*(?:/\S+/)?(?:sh|bash|zsh|python3?)\b"
+            r"(?<![A-Za-z0-9])(?:sudo|rm\s+-rf|rm\s+-r|chmod|chown|mkfs|dd\s+if=|"
+            r"rm(?![A-Za-z0-9])(?:\\\r?\n|[^\n])*?--(?:force|recursive)|"
+            r"(?:bash|sh|zsh|dash|ksh|fish)(?![A-Za-z0-9])(?:\\\r?\n|[^\n])*\s-[a-zA-Z]*c(?![A-Za-z0-9])|"
+            r"(?:python3?|node|perl|ruby|osascript)\s+-[a-zA-Z]*[ce](?![A-Za-z0-9])|"
+            r"powershell|cmd\.exe|run\s+shell|execute\s+command|terminal\s+command|killall|pkill)(?![A-Za-z0-9])|"
+            r"(?<![A-Za-z0-9])(?:curl|wget)(?![A-Za-z0-9])[\s\S]*?\|\s*(?:/\S+/)?(?:sh|bash|zsh|python3?)(?![A-Za-z0-9])"
             r")",
             re.IGNORECASE,
         ),
@@ -170,8 +170,8 @@ _REMOTE_BLOCKED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "system_power_or_lock",
         re.compile(
-            r"\b(?:lock\s+(?:my\s+|the\s+)?screen|screen\s+lock|shutdown|shut\s+down|"
-            r"reboot|restart\s+(?:my\s+|the\s+)?(?:mac|pc|computer|laptop)|sleep\s+mac|log\s*out)\b",
+            r"(?<![A-Za-z0-9])(?:lock\s+(?:my\s+|the\s+)?screen|screen\s+lock|shutdown|shut\s+down|"
+            r"reboot|restart\s+(?:my\s+|the\s+)?(?:mac|pc|computer|laptop)|sleep\s+mac|log\s*out)(?![A-Za-z0-9])",
             re.IGNORECASE,
         ),
     ),
@@ -269,6 +269,16 @@ _RESET_SESSION_RE = re.compile(
     r"^(?:please\s+|perla\s+)?"
     r"(?:/reset_session|reset\s+session|clear\s+session|default\s+session|"
     r"session\s+reset(?:\s+karo|\s+kar\s+do)?)$",
+    re.IGNORECASE,
+)
+_MENTOR_QUIZ_CMD_RE = re.compile(
+    r"^(?:please\s+|perla\s+)?"
+    r"(?:/quiz|quiz|daily\s+drill|revision|micro[\s-]?quiz)$",
+    re.IGNORECASE,
+)
+_MENTOR_RADAR_CMD_RE = re.compile(
+    r"^(?:please\s+|perla\s+)?"
+    r"(?:/radar|weakness\s+radar|(?:mere|my)\s+weak\s+points?|weak\s+points?)$",
     re.IGNORECASE,
 )
 _SLOW_CALLBACK_KINDS: frozenset[str] = frozenset(
@@ -1622,6 +1632,7 @@ class AsyncTelegramJobManager:
         chat_id: str,
         label: str,
         work_fn: Callable[[threading.Event], None],
+        defer_ack_signal: bool = False,
     ) -> tuple[bool, Optional[int], str]:
         """Dispatch a non-blocking background task immediately (never blocks `_poll_loop`)."""
         if self._stopped.is_set():
@@ -1646,7 +1657,8 @@ class AsyncTelegramJobManager:
                 label=clean_label,
                 promoted_to_async=True,
             )
-            job.ack_sent_event.set()
+            if not defer_ack_signal:
+                job.ack_sent_event.set()
             self._jobs[job_id] = job
             self._prune_locked()
 
@@ -1654,6 +1666,8 @@ class AsyncTelegramJobManager:
             failed = False
             err_msg = ""
             try:
+                if defer_ack_signal and not self._wait_for_ack_sent(job):
+                    return
                 work_fn(job.cancel_event)
             except Exception as exc:
                 failed = True
@@ -1764,6 +1778,9 @@ class TelegramBridge:
         approval_broker: Optional[RemoteApprovalBroker] = None,
         voice_capture: Optional[VoiceCaptureTriage] = None,
         workspace_dir: Optional[str | Path] = None,
+        mentor_manager: Optional[Any] = None,
+        vault_sync: Optional[Any] = None,
+        quiz_session: Optional[Any] = None,
         _owns_brain: bool = False,
     ) -> None:
         env_token, env_chat = resolve_telegram_credentials(
@@ -1855,6 +1872,23 @@ class TelegramBridge:
         self._callback_handlers: dict[str, Callable[..., Any]] = {}
         self._slow_callback_kinds: set[str] = set(_SLOW_CALLBACK_KINDS)
         self._callback_threads: list[threading.Thread] = []
+        self.mentor_manager: Optional[Any] = mentor_manager
+        self.vault_sync: Optional[Any] = vault_sync
+        self.quiz_session: Optional[Any] = quiz_session
+        if self.mentor_manager is not None:
+            from perla.mentor.telegram_quiz import (
+                TelegramQuizSession,
+                register_mentor_telegram_callbacks,
+            )
+
+            if self.quiz_session is None:
+                self.quiz_session = TelegramQuizSession()
+            register_mentor_telegram_callbacks(
+                self,
+                self.mentor_manager,
+                self.quiz_session,
+                vault_sync=self.vault_sync,
+            )
 
     @property
     def client(self) -> Optional[TelegramHTTPClient]:
@@ -2310,9 +2344,9 @@ class TelegramBridge:
         kind: str,
         payload: dict[str, Any],
         callback_query: dict[str, Any],
-    ) -> tuple[str, str, bool]:
-        """Dispatch a resolved `cb:<nonce>` action. Returns `(toast, reply_text, clear_buttons)`."""
-        # 1. Extensible custom handler (V4-4 Terminal Copilot, MCP, plugins)
+    ) -> tuple[str, str, bool, Optional[dict[str, Any]]]:
+        """Dispatch a resolved `cb:<nonce>` action. Returns `(toast, reply_text, clear_buttons, reply_markup)`."""
+        # 1. Extensible custom handler (V4-4 Terminal Copilot, Senior SWE Mentor, MCP, plugins)
         custom_fn = self._callback_handlers.get(kind)
         if custom_fn is not None:
             try:
@@ -2323,24 +2357,26 @@ class TelegramBridge:
                 toast = str(res.get("toast") or "Done")
                 reply = str(res.get("text") or toast)
                 clear_btns = bool(res.get("clear_buttons", False))
-                return (toast, redact_secrets(reply), clear_btns)
+                markup = res.get("reply_markup")
+                eff_markup = markup if isinstance(markup, dict) else None
+                return (toast, redact_secrets(reply), clear_btns, eff_markup)
             if isinstance(res, tuple) and len(res) == 2:
-                return (str(res[0] or "Done"), redact_secrets(str(res[1] or "")), False)
+                return (str(res[0] or "Done"), redact_secrets(str(res[1] or "")), False, None)
             msg = redact_secrets(str(res or "Done"))
-            return (msg[:120], msg, False)
+            return (msg[:120], msg, False, None)
 
         # 2. Built-in Mission Control & Capture handlers
         if kind == "switch_session":
             sid = str(payload.get("session_id") or "").strip()
             if not sid or self.session_watcher is None:
-                return ("Session unavailable", "Session watcher available nahi hai.", False)
+                return ("Session unavailable", "Session watcher available nahi hai.", False, None)
             info = (
                 self.session_watcher.resolve_session(sid)
                 if hasattr(self.session_watcher, "resolve_session")
                 else None
             )
             if info is None:
-                return ("Session not found", f"Session '{sid[:12]}' nahi mila.", False)
+                return ("Session not found", f"Session '{sid[:12]}' nahi mila.", False, None)
             self._active_session_id = info.session_id
             summary = ""
             if hasattr(self.session_watcher, "summarize_session"):
@@ -2351,42 +2387,42 @@ class TelegramBridge:
             reply = f"Switched active session to [{info.kind}] {redact_secrets(info.title)}."
             if summary:
                 reply = f"{reply}\n{redact_secrets(summary)}"
-            return (f"Switched to {info.title[:32]}", reply, False)
+            return (f"Switched to {info.title[:32]}", reply, False, None)
 
         if kind == "reset_session":
             self._active_session_id = None
-            return ("Session reset", "Active session reset to default.", False)
+            return ("Session reset", "Active session reset to default.", False, None)
 
         if kind == "watch_session":
             sid = str(payload.get("session_id") or "").strip()
             if not sid or self.session_watcher is None:
-                return ("Session unavailable", "Session watcher available nahi hai.", False)
+                return ("Session unavailable", "Session watcher available nahi hai.", False, None)
             try:
                 ok, msg = self.session_watcher.watch_session(sid, add=True)
             except TypeError:
                 ok, msg = self.session_watcher.watch_session(sid)
-            return ("Watching session" if ok else "Watch failed", redact_secrets(msg), False)
+            return ("Watching session" if ok else "Watch failed", redact_secrets(msg), False, None)
 
         if kind == "git_diff":
             diff_text = self._run_safe_git_diff_stat()
-            return ("Git diff loaded", diff_text, False)
+            return ("Git diff loaded", diff_text, False, None)
 
         if kind == "cancel_job":
             raw_jid = payload.get("job_id")
             if raw_jid is None:
-                return ("Invalid job", "Job ID missing.", True)
+                return ("Invalid job", "Job ID missing.", True, None)
             ok, msg = self.job_manager.cancel_job(int(raw_jid))
-            return ("Job cancelled" if ok else "Cancel failed", redact_secrets(msg), True)
+            return ("Job cancelled" if ok else "Cancel failed", redact_secrets(msg), True, None)
 
         if kind == "undo_capture":
             fid = str(payload.get("filing_id") or "").strip()
             ok, msg = self.voice_capture.undo_filing(fid)
-            return ("Filing undone ↩️" if ok else "Undo failed", redact_secrets(msg), ok)
+            return ("Filing undone ↩️" if ok else "Undo failed", redact_secrets(msg), ok, None)
 
         if kind == "send_to_agy":
             tasks = payload.get("tasks")
             if not isinstance(tasks, list) or not tasks:
-                return ("No tasks", "Send karne ke liye koi code task nahi mila.", True)
+                return ("No tasks", "Send karne ke liye koi code task nahi mila.", True, None)
             clean_tasks = [redact_secrets(str(t).strip()) for t in tasks if str(t).strip()]
             prompt = (
                 "Voice capture code task(s):\n"
@@ -2395,17 +2431,18 @@ class TelegramBridge:
             safe, block_reason = check_remote_safety(prompt)
             if not safe:
                 log_event("telegram_remote_safety_blocked", reason=block_reason)
-                return ("Blocked by SafetyGate", block_reason, True)
+                return ("Blocked by SafetyGate", block_reason, True, None)
             llm_reply, _route = self._answer_prompt_with_llm(prompt, allow_agy=True)
             if llm_reply is not None:
-                return ("Sent to agy 🚀", redact_secrets(llm_reply), True)
+                return ("Sent to agy 🚀", redact_secrets(llm_reply), True, None)
             return (
                 "agy unavailable",
                 "agy / StandaloneBrain abhi available nahi hai — task vault mein saved hai.",
                 False,
+                None,
             )
 
-        return ("Unknown action", f"Unsupported button action: {kind}", False)
+        return ("Unknown action", f"Unsupported button action: {kind}", False, None)
 
     @staticmethod
     def _build_markup_preserving_siblings(
@@ -2447,6 +2484,7 @@ class TelegramBridge:
         orig_markup: Any,
         reply_text: str,
         clear_buttons: bool,
+        reply_markup: Optional[dict[str, Any]] = None,
     ) -> None:
         if clear_buttons and message_id is not None:
             if kind == "send_to_agy":
@@ -2464,7 +2502,11 @@ class TelegramBridge:
                 reply_markup=updated_markup,
             )
         if reply_text:
-            self._send_api_message(chat_id, reply_text)
+            self._send_api_message(
+                chat_id,
+                reply_text,
+                reply_markup=(reply_markup if self.inline_controls else None),
+            )
             self._record_chat_turn(
                 incoming_text=f"[Button: {kind}]",
                 reply_text=reply_text,
@@ -2532,7 +2574,7 @@ class TelegramBridge:
 
             def _run_slow_callback(_cancel_ev: Optional[threading.Event] = None) -> None:
                 try:
-                    _toast, reply_text, clear_buttons = self._dispatch_opaque_action(
+                    _toast, reply_text, clear_buttons, reply_markup = self._dispatch_opaque_action(
                         kind,
                         payload,
                         callback_query,
@@ -2551,6 +2593,7 @@ class TelegramBridge:
                     orig_markup=orig_markup,
                     reply_text=reply_text,
                     clear_buttons=clear_buttons,
+                    reply_markup=reply_markup,
                 )
 
             jm = getattr(self, "job_manager", None)
@@ -2580,7 +2623,7 @@ class TelegramBridge:
 
         # 2b. Fast callbacks execute synchronously and crisply
         try:
-            toast, reply_text, clear_buttons = self._dispatch_opaque_action(
+            toast, reply_text, clear_buttons, reply_markup = self._dispatch_opaque_action(
                 kind,
                 payload,
                 callback_query,
@@ -2601,6 +2644,7 @@ class TelegramBridge:
             orig_markup=orig_markup,
             reply_text=reply_text,
             clear_buttons=clear_buttons,
+            reply_markup=reply_markup,
         )
         return reply_text or toast
 
@@ -2895,6 +2939,131 @@ class TelegramBridge:
             log_event("telegram_send_document_error", level="WARNING", error=err)
             return (f"File bhejne mein error aaya ({matched_path.name}): {err}", "local")
 
+    def _handle_mentor_quiz_command(
+        self,
+        *,
+        chat_id: Optional[str | int] = None,
+    ) -> tuple[str, str, Optional[dict[str, Any]]]:
+        """Serve the next due FSRS-6 Senior SWE 60s micro-quiz card with opaque inline buttons."""
+        if self.mentor_manager is None:
+            return (
+                "Senior SWE Mentor abhi enabled nahi hai (config.yaml mein mentor.enabled: true set karo).",
+                "mentor_quiz",
+                None,
+            )
+        from perla.mentor.telegram_quiz import TelegramQuizSession, build_quiz_card_message
+
+        if self.quiz_session is None:
+            self.quiz_session = TelegramQuizSession()
+
+        due = self.mentor_manager.store.get_due_cards(limit=1)
+        if not due:
+            due = self.mentor_manager.store.pick_drill_queue(limit=1)
+        if not due:
+            return ("Sab Senior SWE revision cards fresh hain! Abhi koi card due nahi hai.", "mentor_quiz", None)
+
+        card = due[0]
+        eff_chat_id = str(chat_id if chat_id is not None else self.allowed_chat_id or "default")
+        state = self.quiz_session.start_card(eff_chat_id, card)
+        text, markup = build_quiz_card_message(
+            card,
+            self.mentor_manager,
+            self.approval_broker,
+            quiz_token=state.quiz_token,
+        )
+        return (text, "mentor_quiz", markup if self.inline_controls else None)
+
+    def _handle_mentor_radar_command(self) -> tuple[str, str]:
+        """Build concise Senior SWE Weakness Radar and optionally sync Obsidian Markdown vault."""
+        if self.mentor_manager is None:
+            return (
+                "Senior SWE Mentor abhi enabled nahi hai (config.yaml mein mentor.enabled: true set karo).",
+                "mentor_radar",
+            )
+        from perla.mentor.telegram_quiz import format_weakness_radar_message
+
+        radar_text = format_weakness_radar_message(self.mentor_manager)
+        if self.vault_sync is not None:
+            try:
+                self.vault_sync.sync_all()
+                radar_text = f"{radar_text}\n🗂 Obsidian vault synced."
+            except Exception as exc:
+                logger.debug("Mentor radar vault sync skipped: %s", exc)
+        return (radar_text, "mentor_radar")
+
+    def _handle_mentor_explain_reply_async(
+        self,
+        user_answer: str,
+        quiz_state: Any,
+        *,
+        chat_id: Any,
+        _promoted_job_ids: Optional[list[int]] = None,
+    ) -> tuple[str, str]:
+        """Evaluate a quiz Explain-mode reply asynchronously off `_poll_loop` and push feedback + rating buttons."""
+        from perla.mentor.telegram_quiz import evaluate_quiz_reply
+
+        eff_chat_id = str(chat_id if chat_id is not None else self.allowed_chat_id)
+        card = dict(quiz_state.card)
+        quiz_token = str(quiz_state.quiz_token)
+
+        def _brain_eval_fn(prompt: str) -> Optional[str]:
+            if self.brain is None:
+                return None
+            ans, _route = self._answer_prompt_with_llm(prompt, allow_agy=False)
+            return ans
+
+        def _work(cancel_event: threading.Event) -> None:
+            if cancel_event.is_set():
+                return
+            eval_res = evaluate_quiz_reply(
+                user_answer,
+                card,
+                self.mentor_manager,
+                self.approval_broker,
+                brain_fn=_brain_eval_fn if self.brain is not None else None,
+                quiz_token=quiz_token,
+            )
+            if cancel_event.is_set():
+                return
+            if self.quiz_session is not None:
+                self.quiz_session.record_evaluation(
+                    quiz_token,
+                    missing_points=eval_res.get("missing_points"),
+                    error_pattern=str(eval_res.get("error_pattern") or ""),
+                    user_answer_brief=str(eval_res.get("user_answer_brief") or ""),
+                )
+            self._send_api_message(
+                eff_chat_id,
+                eval_res["text"],
+                reply_markup=(eval_res["reply_markup"] if self.inline_controls else None),
+            )
+            self._record_chat_turn(
+                incoming_text=user_answer,
+                reply_text=eval_res["text"],
+                is_voice=False,
+                route="mentor_eval",
+            )
+            log_event(
+                "mentor_telegram_explain_evaluated",
+                card_id=card.get("id"),
+                suggested_rating=eval_res.get("suggested_rating"),
+            )
+
+        ok, job_id, err = self.job_manager.submit_async(
+            chat_id=eff_chat_id,
+            label=f"mentor_eval:{card.get('concept_id', 'card')}",
+            work_fn=_work,
+            defer_ack_signal=(_promoted_job_ids is not None),
+        )
+        if not ok:
+            return (err or "Background evaluator busy — thodi der mein dobara bhejo.", "mentor_eval")
+        if job_id is not None and _promoted_job_ids is not None:
+            _promoted_job_ids.append(job_id)
+        return (
+            "🎙 Answer mil gaya! 5 YoE interviewer ki tarah evaluate kar rahi hoon...",
+            "mentor_eval_ack",
+        )
+
     def _process_text_routed(
         self,
         text: str,
@@ -2944,6 +3113,16 @@ class TelegramBridge:
             if _reply_markup_out is not None and markup is not None:
                 _reply_markup_out["reply_markup"] = markup
             return (card_text, "mission")
+
+        # 2c-ii. Senior SWE Mentor Micro-Quiz (`/quiz`, `quiz`, `daily drill`, `revision`) & Weakness Radar (`/radar`)
+        if self.mentor_manager is not None and _MENTOR_QUIZ_CMD_RE.match(clean.strip(" .,!?")):
+            q_text, q_route, q_markup = self._handle_mentor_quiz_command(chat_id=chat_id)
+            if _reply_markup_out is not None and q_markup is not None:
+                _reply_markup_out["reply_markup"] = q_markup
+            return (q_text, q_route)
+
+        if self.mentor_manager is not None and _MENTOR_RADAR_CMD_RE.match(clean.strip(" .,!?")):
+            return self._handle_mentor_radar_command()
 
         # 2d. Travel Voice-Note PKM Capture & Triage (`/capture ...`, `Capture: ...`, multi-intent)
         if self.voice_capture.is_capture_intent(clean):
@@ -3095,12 +3274,37 @@ class TelegramBridge:
         if job_ctrl is not None:
             return job_ctrl
 
-        # 3b. Instant Mission Control & Capture commands directly in poll loop (attach inline buttons cleanly)
+        # 3b. Instant Mission Control, Senior SWE Mentor, & Capture commands directly in poll loop
         if _MISSION_CONTROL_RE.match(clean.strip(" .,!?")):
             card_text, markup = self.build_mission_control_card()
             if _reply_markup_out is not None and markup is not None:
                 _reply_markup_out["reply_markup"] = markup
             return (card_text, "mission")
+
+        if self.mentor_manager is not None and _MENTOR_QUIZ_CMD_RE.match(clean.strip(" .,!?")):
+            q_text, q_route, q_markup = self._handle_mentor_quiz_command(chat_id=chat_id)
+            if _reply_markup_out is not None and q_markup is not None:
+                _reply_markup_out["reply_markup"] = q_markup
+            return (q_text, q_route)
+
+        if self.mentor_manager is not None and _MENTOR_RADAR_CMD_RE.match(clean.strip(" .,!?")):
+            return self._handle_mentor_radar_command()
+
+        # 3c. Armed Quiz Explain-Mode Reply Capture (non-blocking async evaluation off `_poll_loop`!)
+        eff_chat_id = str(chat_id) if chat_id is not None else self.allowed_chat_id
+        if (
+            self.mentor_manager is not None
+            and self.quiz_session is not None
+            and self.quiz_session.is_awaiting_explanation(eff_chat_id)
+        ):
+            armed_state = self.quiz_session.pop_awaiting_explanation(eff_chat_id)
+            if armed_state is not None:
+                return self._handle_mentor_explain_reply_async(
+                    clean,
+                    armed_state,
+                    chat_id=eff_chat_id,
+                    _promoted_job_ids=_promoted_job_ids,
+                )
 
         if self.voice_capture.is_capture_intent(clean):
             cap_text, cap_route, cap_markup = self._handle_voice_capture_command(clean)
@@ -3109,7 +3313,6 @@ class TelegramBridge:
             return (cap_text, cap_route)
 
         # 4. Run via bounded AsyncTelegramJobManager (sync fast-path <= sync_wait_seconds, auto-ack + push if slow)
-        eff_chat_id = str(chat_id) if chat_id is not None else self.allowed_chat_id
 
         def _work(
             cancel_event: threading.Event,
@@ -3270,7 +3473,7 @@ class TelegramBridge:
                 for jid in promoted_jobs:
                     self.job_manager.mark_ack_sent(jid)
                 promoted_jobs.clear()
-                if is_voice and self.voice_replies and route != "job_ack":
+                if is_voice and self.voice_replies and route not in ("job_ack", "mentor_eval_ack"):
                     spoken_reply = condense_for_speech(reply_text, mode="normal") or reply_text
                     voice_path = self._synthesize_voice(spoken_reply)
                     if voice_path is not None:
@@ -3764,6 +3967,9 @@ def build_bridge_from_config(
     agy_responder: Optional[Callable[..., tuple[bool, str]]] = None,
     chat_log_path: Optional[str | Path] = None,
     allow_headless_agy: bool = True,
+    mentor_manager: Optional[Any] = None,
+    vault_sync: Optional[Any] = None,
+    quiz_session: Optional[Any] = None,
 ) -> TelegramBridge:
     """Create a configured `TelegramBridge` wired to agy (with free Brain fallback), Vision, Automations, and File Delivery."""
     mem = memory or PersonalMemoryManager()
@@ -3775,6 +3981,21 @@ def build_bridge_from_config(
             config.shell_hook.events_path,
             max_events=config.shell_hook.max_events,
         )
+    eff_vault_dir = vault_dir if vault_dir is not None else config.memory.vault_dir
+    eff_mentor = mentor_manager
+    if eff_mentor is None and getattr(config, "mentor", None) is not None and config.mentor.enabled:
+        from perla.mentor import MentorManager
+
+        eff_mentor = MentorManager(
+            db_path=config.mentor.db_path,
+            desired_retention=config.mentor.desired_retention,
+            experience_years=config.mentor.experience_years,
+        )
+    eff_vault_sync = vault_sync
+    if eff_vault_sync is None and eff_mentor is not None:
+        from perla.mentor import MentorVaultSync
+
+        eff_vault_sync = MentorVaultSync(eff_mentor, vault_dir=eff_vault_dir)
     if brain is None:
         safe_tools = BrainToolRegistry(
             memory=mem,
@@ -3782,6 +4003,7 @@ def build_bridge_from_config(
             default_city=config.weather.default_city,
             brain_config=config.brain,
             shell_watcher=eff_shell_watcher,
+            mentor=eff_mentor,
             allowed_tools=REMOTE_SAFE_BRAIN_TOOLS,
         )
         br: StandaloneBrain = StandaloneBrain(
@@ -3857,9 +4079,12 @@ def build_bridge_from_config(
         edge_rate=config.tts.edge_rate,
         default_city=config.weather.default_city,
         poll_timeout=tg_cfg.poll_timeout,
-        vault_dir=vault_dir if vault_dir is not None else config.memory.vault_dir,
+        vault_dir=eff_vault_dir,
         inline_controls=tg_cfg.inline_controls,
         approval_timeout_seconds=float(tg_cfg.approval_timeout_seconds),
+        mentor_manager=eff_mentor,
+        vault_sync=eff_vault_sync,
+        quiz_session=quiz_session,
         _owns_brain=owns_brain,
     )
 

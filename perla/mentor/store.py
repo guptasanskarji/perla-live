@@ -247,7 +247,9 @@ class MentorStore:
                         summary           TEXT NOT NULL,
                         hit_count         INTEGER NOT NULL DEFAULT 1,
                         status            TEXT NOT NULL DEFAULT 'pending',
-                        last_hit_at       TEXT NOT NULL
+                        first_hit_at      TEXT NOT NULL DEFAULT '',
+                        last_hit_at       TEXT NOT NULL,
+                        prompted          INTEGER NOT NULL DEFAULT 0
                     );
 
                     CREATE INDEX IF NOT EXISTS idx_cards_due ON cards(suspended, due_at);
@@ -262,6 +264,19 @@ class MentorStore:
                 if "memory_trick" not in card_cols:
                     conn.execute(
                         "ALTER TABLE cards ADD COLUMN memory_trick TEXT NOT NULL DEFAULT ''"
+                    )
+
+                friction_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(friction_suggestions)").fetchall()
+                }
+                if "first_hit_at" not in friction_cols:
+                    conn.execute(
+                        "ALTER TABLE friction_suggestions ADD COLUMN first_hit_at TEXT NOT NULL DEFAULT ''"
+                    )
+                if "prompted" not in friction_cols:
+                    conn.execute(
+                        "ALTER TABLE friction_suggestions ADD COLUMN prompted INTEGER NOT NULL DEFAULT 0"
                     )
 
                 if self._fts5_available is not False:
@@ -1371,3 +1386,262 @@ class MentorStore:
                     "pass_rate_7d": round(passed_7d / reviews_7d, 3) if reviews_7d > 0 else None,
                     "avg_elo": round(float(avg_elo_row or ELO_DEFAULT), 1),
                 }
+
+    # ------------------------------------------------------------------
+    # Card Listing, Snoozing & Passive Work-Friction Suggestions
+    # ------------------------------------------------------------------
+
+    def list_cards(
+        self,
+        *,
+        concept_id: Optional[str] = None,
+        pillar: Optional[str] = None,
+        include_suspended: bool = False,
+        now: Optional[datetime] = None,
+    ) -> list[dict[str, Any]]:
+        """List active-recall cards filtered optionally by concept_id or pillar."""
+        now_utc = _utc_now(now)
+        susp_clause = "" if include_suspended else "AND c.suspended = 0"
+        with self._lock:
+            with closing(self._connect()) as conn:
+                if concept_id:
+                    rows = conn.execute(
+                        f"""
+                        SELECT c.*
+                        FROM cards c
+                        WHERE c.concept_id = ? {susp_clause}
+                        ORDER BY c.due_at ASC, c.id ASC
+                        """,
+                        (concept_id.strip(),),
+                    ).fetchall()
+                elif pillar:
+                    rows = conn.execute(
+                        f"""
+                        SELECT c.*
+                        FROM cards c
+                        JOIN concepts k ON k.id = c.concept_id
+                        WHERE LOWER(k.pillar) = LOWER(?) {susp_clause}
+                        ORDER BY c.concept_id ASC, c.id ASC
+                        """,
+                        (pillar.strip(),),
+                    ).fetchall()
+                else:
+                    where_susp = "" if include_suspended else "WHERE suspended = 0"
+                    rows = conn.execute(
+                        f"SELECT * FROM cards {where_susp} ORDER BY due_at ASC, id ASC"
+                    ).fetchall()
+                return [self._card_row_to_dict(r, now=now_utc) for r in rows]
+
+    def snooze_card(
+        self,
+        card_id: int,
+        hours: float = 4.0,
+        *,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """Shift a non-suspended card's ``due_at`` forward by ``hours`` from ``now``."""
+        eff_hours = max(0.05, float(hours))
+        now_utc = _utc_now(now)
+        new_due = now_utc + timedelta(hours=eff_hours)
+        with self._lock:
+            with closing(self._connect()) as conn:
+                cur = conn.execute(
+                    "UPDATE cards SET due_at = ? WHERE id = ? AND suspended = 0",
+                    (_to_iso(new_due), int(card_id)),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+
+    def record_friction_hit(
+        self,
+        fingerprint: str,
+        concept_id: str,
+        summary: str,
+        *,
+        threshold: int = 3,
+        window_days: int = 7,
+        now: Optional[datetime] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Record a scrubbed real-work friction hit; return suggestion once hit_count >= threshold within window."""
+        eff_threshold = max(1, int(threshold))
+        eff_window_days = max(1, int(window_days))
+        now_utc = _utc_now(now)
+        now_iso = _to_iso(now_utc)
+
+        raw_fp = redact_secrets(str(fingerprint or "").strip())
+        if not raw_fp or contains_sensitive_secret(raw_fp):
+            raw_fp = f"friction:{concept_id}"
+        clean_fp = re.sub(r"[^a-zA-Z0-9._:-]+", "_", raw_fp).strip("._:-")[:96].lower()
+        if not clean_fp:
+            clean_fp = "friction:generic"
+
+        raw_summary = str(summary or "").strip()
+        clean_summary = redact_secrets(raw_summary).strip()
+        if not clean_summary or contains_sensitive_secret(clean_summary):
+            clean_summary = f"Repeated terminal/build friction detected ({concept_id})"
+        clean_summary = clean_summary[:320]
+
+        with self._lock:
+            with closing(self._connect()) as conn:
+                cid = self._ensure_concept_exists(conn, concept_id)
+                conn.execute(
+                    "UPDATE concepts SET work_friction_cnt = work_friction_cnt + 1 WHERE id = ?",
+                    (cid,),
+                )
+                concept_row = conn.execute(
+                    "SELECT id, pillar, title FROM concepts WHERE id = ?",
+                    (cid,),
+                ).fetchone()
+                concept_title = str(concept_row["title"]) if concept_row is not None else cid
+                concept_pillar = str(concept_row["pillar"]) if concept_row is not None else ""
+
+                row = conn.execute(
+                    "SELECT * FROM friction_suggestions WHERE fingerprint = ?",
+                    (clean_fp,),
+                ).fetchone()
+
+                if row is None:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO friction_suggestions (
+                            fingerprint, concept_id, summary, hit_count, status,
+                            first_hit_at, last_hit_at, prompted
+                        ) VALUES (?, ?, ?, 1, 'pending', ?, ?, 0)
+                        """,
+                        (clean_fp, cid, clean_summary, now_iso, now_iso),
+                    )
+                    sug_id = int(cur.lastrowid)
+                    hit_count = 1
+                    status = "pending"
+                    prompted = 0
+                else:
+                    sug_id = int(row["id"])
+                    status = str(row["status"])
+                    prompted = int(row["prompted"] or 0)
+                    if status in ("accepted", "dismissed"):
+                        conn.commit()
+                        return None
+
+                    ref_dt = _parse_iso(row["first_hit_at"]) or _parse_iso(row["last_hit_at"])
+                    if ref_dt is not None and (now_utc - ref_dt) > timedelta(days=eff_window_days):
+                        hit_count = 1
+                        prompted = 0
+                        conn.execute(
+                            """
+                            UPDATE friction_suggestions
+                            SET concept_id = ?, summary = ?, hit_count = 1,
+                                first_hit_at = ?, last_hit_at = ?, prompted = 0
+                            WHERE id = ?
+                            """,
+                            (cid, clean_summary, now_iso, now_iso, sug_id),
+                        )
+                    else:
+                        hit_count = int(row["hit_count"]) + 1
+                        conn.execute(
+                            """
+                            UPDATE friction_suggestions
+                            SET concept_id = ?, summary = ?, hit_count = ?, last_hit_at = ?
+                            WHERE id = ?
+                            """,
+                            (cid, clean_summary, hit_count, now_iso, sug_id),
+                        )
+
+                if status == "pending" and prompted == 0 and hit_count >= eff_threshold:
+                    conn.execute(
+                        "UPDATE friction_suggestions SET prompted = 1 WHERE id = ?",
+                        (sug_id,),
+                    )
+                    conn.commit()
+                    return {
+                        "id": sug_id,
+                        "fingerprint": clean_fp,
+                        "concept_id": cid,
+                        "concept_title": concept_title,
+                        "pillar": concept_pillar,
+                        "summary": clean_summary,
+                        "hit_count": hit_count,
+                        "status": "pending",
+                        "last_hit_at": now_iso,
+                    }
+
+                conn.commit()
+                return None
+
+    def accept_friction_suggestion(
+        self,
+        suggestion_id: int,
+        *,
+        now: Optional[datetime] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Mark a pending work-friction suggestion as accepted and create a targeted FSRS-6 card due tomorrow."""
+        now_utc = _utc_now(now)
+        with self._lock:
+            with closing(self._connect()) as conn:
+                row = conn.execute(
+                    "SELECT * FROM friction_suggestions WHERE id = ?",
+                    (int(suggestion_id),),
+                ).fetchone()
+                if row is None or str(row["status"]) != "pending":
+                    return None
+                cid = str(row["concept_id"] or "ops.root_cause_5whys")
+                summary = redact_secrets(str(row["summary"] or "")).strip()
+                if contains_sensitive_secret(summary) or not summary:
+                    summary = f"Recurring build/runtime issue in {cid}"
+                cur = conn.execute(
+                    "UPDATE friction_suggestions SET status = 'accepted' WHERE id = ? AND status = 'pending'",
+                    (int(suggestion_id),),
+                )
+                if cur.rowcount == 0:
+                    return None
+                concept_row = conn.execute(
+                    "SELECT title, pillar, summary FROM concepts WHERE id = ?",
+                    (cid,),
+                ).fetchone()
+                conn.commit()
+
+        concept_title = str(concept_row["title"]) if concept_row is not None else cid
+        concept_summary = str(concept_row["summary"]) if concept_row is not None else ""
+        prompt = (
+            f"Real-Work Friction Drill ({concept_title}): Is hafte yeh error baar-baar aaya — "
+            f"'{summary}'. 5 YoE Senior SWE depth mein intern-simple Hinglish mein samjhao ki "
+            "iska root cause kya hota hai aur production-safe fix kaise lagate hain?"
+        )
+        card = self.create_card(
+            concept_id=cid,
+            prompt=prompt,
+            expected_points=[
+                f"Identify root cause behind: {summary}",
+                "Explain underlying mechanism clearly",
+                "Describe concrete production fix and regression safeguard",
+            ],
+            mental_model=concept_summary or f"Diagnose root cause before patching symptoms in {concept_title}.",
+            memory_trick=(
+                f"Friction Rule ({concept_title}): Teen baar same bug aaye toh symptom patch nahi, "
+                "root invariant fix karo!"
+            ),
+            hint_1=f"Socho ki '{summary[:90]}' kis invariant ke tootne se trigger hota hai?",
+            hint_2=concept_summary,
+            card_type="debug",
+            bloom_level=3,
+            source="friction",
+            due_in_days=1.0,
+            now=now_utc,
+        )
+        return {
+            "suggestion_id": int(suggestion_id),
+            "concept_id": cid,
+            "concept_title": concept_title,
+            "status": "accepted",
+            "card": card,
+        }
+
+    def dismiss_friction_suggestion(self, suggestion_id: int) -> bool:
+        """Mark a pending work-friction suggestion as dismissed (single-use idempotent)."""
+        with self._lock:
+            with closing(self._connect()) as conn:
+                cur = conn.execute(
+                    "UPDATE friction_suggestions SET status = 'dismissed' WHERE id = ? AND status = 'pending'",
+                    (int(suggestion_id),),
+                )
+                conn.commit()
+                return cur.rowcount > 0

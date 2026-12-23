@@ -39,6 +39,33 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     # engine
     "DrillSession": ("perla.mentor.engine", "DrillSession"),
     "MentorManager": ("perla.mentor.engine", "MentorManager"),
+    # telegram_quiz
+    "ActiveQuizState": ("perla.mentor.telegram_quiz", "ActiveQuizState"),
+    "TelegramQuizSession": ("perla.mentor.telegram_quiz", "TelegramQuizSession"),
+    "build_quiz_card_message": ("perla.mentor.telegram_quiz", "build_quiz_card_message"),
+    "build_reveal_and_grade_message": (
+        "perla.mentor.telegram_quiz",
+        "build_reveal_and_grade_message",
+    ),
+    "evaluate_quiz_reply": ("perla.mentor.telegram_quiz", "evaluate_quiz_reply"),
+    "format_weakness_radar_message": (
+        "perla.mentor.telegram_quiz",
+        "format_weakness_radar_message",
+    ),
+    "register_mentor_telegram_callbacks": (
+        "perla.mentor.telegram_quiz",
+        "register_mentor_telegram_callbacks",
+    ),
+    # vault_sync
+    "MentorVaultSync": ("perla.mentor.vault_sync", "MentorVaultSync"),
+    "pillar_slug": ("perla.mentor.vault_sync", "pillar_slug"),
+    # friction_watcher
+    "FrictionSuggestion": ("perla.mentor.friction_watcher", "FrictionSuggestion"),
+    "WorkFrictionWatcher": ("perla.mentor.friction_watcher", "WorkFrictionWatcher"),
+    "build_friction_suggestion_card": (
+        "perla.mentor.friction_watcher",
+        "build_friction_suggestion_card",
+    ),
 }
 
 __all__ = [
@@ -57,18 +84,30 @@ __all__ = [
     "RATING_HARD",
     "STARTER_CARDS",
     "STUDY_MODE_PREFIX",
+    "ActiveQuizState",
     "CardSeed",
     "ConceptSeed",
     "DrillSession",
+    "FrictionSuggestion",
     "MentorManager",
     "MentorStore",
+    "MentorVaultSync",
+    "TelegramQuizSession",
+    "WorkFrictionWatcher",
     "build_code_roast_prompt",
     "build_drill_system_prompt",
+    "build_friction_suggestion_card",
+    "build_quiz_card_message",
+    "build_reveal_and_grade_message",
     "build_study_system_prompt",
+    "evaluate_quiz_reply",
     "format_interval_label",
+    "format_weakness_radar_message",
     "next_interval_days",
     "parse_and_strip_mentor_eval",
+    "pillar_slug",
     "preview_intervals",
+    "register_mentor_telegram_callbacks",
     "retrievability",
     "schedule_review",
 ]

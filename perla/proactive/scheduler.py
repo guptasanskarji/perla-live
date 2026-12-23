@@ -349,6 +349,16 @@ class ProactiveScheduler:
         event_triggers: Optional[LocalEventTriggerBus] = None,
         watched_repos: Optional[list[Path | str]] = None,
         brain: Optional[Any] = None,
+        mentor_manager: Optional[Any] = None,
+        on_mentor_telegram_push: Optional[Callable[[str, Optional[dict[str, Any]]], bool]] = None,
+        mentor_vault_sync: Optional[Any] = None,
+        mentor_daily_quiz_time: str = "09:30",
+        mentor_weekly_report_day: str = "sun",
+        mentor_weekly_report_hour: int = 10,
+        mentor_passive_friction_enabled: bool = True,
+        mentor_broker: Optional[Any] = None,
+        mentor_quiz_session: Optional[Any] = None,
+        friction_watcher: Optional[Any] = None,
     ) -> None:
         self.enabled = bool(enabled)
         self.morning_briefing = bool(morning_briefing)
@@ -376,6 +386,23 @@ class ProactiveScheduler:
         self.shell_watcher = shell_watcher
         self.event_triggers = event_triggers
         self._watched_repos: list[Path | str] = list(watched_repos or [])
+        self.mentor_manager = mentor_manager
+        self._on_mentor_telegram_push = on_mentor_telegram_push
+        self.mentor_vault_sync = mentor_vault_sync
+        self.mentor_daily_quiz_time = str(mentor_daily_quiz_time or "09:30").strip() or "09:30"
+        self.mentor_weekly_report_day = str(mentor_weekly_report_day or "sun").strip().lower() or "sun"
+        self.mentor_weekly_report_hour = max(0, min(23, int(mentor_weekly_report_hour)))
+        self.mentor_passive_friction_enabled = bool(mentor_passive_friction_enabled)
+        self.mentor_broker = mentor_broker
+        self.mentor_quiz_session = mentor_quiz_session
+        if friction_watcher is not None:
+            self.friction_watcher = friction_watcher
+        elif self.mentor_manager is not None and self.mentor_passive_friction_enabled:
+            from perla.mentor.friction_watcher import WorkFrictionWatcher
+
+            self.friction_watcher = WorkFrictionWatcher(self.mentor_manager.store)
+        else:
+            self.friction_watcher = None
         if brain is not None:
             from perla.bridge.telegram import _isolate_remote_brain
 
@@ -405,6 +432,8 @@ class ProactiveScheduler:
     def _default_state(self) -> dict[str, Any]:
         return {
             "last_morning_briefing_date": "",
+            "last_mentor_daily_quiz_date": "",
+            "last_mentor_weekly_radar_week": "",
             "nudged_event_ids": [],
             "last_break_nudge_epoch": 0.0,
             "follow_ups": [],
@@ -585,6 +614,26 @@ class ProactiveScheduler:
                     sections.append(gh_sum)
             except Exception:
                 pass
+
+        # Senior SWE Mentor Revision Radar (defensive: errors never break Morning Briefing)
+        if self.mentor_manager is not None:
+            try:
+                stats = self.mentor_manager.store.get_stats(now=ref_now)
+                due_cnt = int(stats.get("due_cards", 0))
+                if due_cnt > 0:
+                    due_top = self.mentor_manager.store.get_due_cards(limit=1, now=ref_now)
+                    top_title = (
+                        str(due_top[0].get("concept_title") or due_top[0].get("concept_id") or "")
+                        if due_top
+                        else ""
+                    )
+                    focus = f" (top focus: {top_title})" if top_title else ""
+                    sections.append(
+                        f"Revision Radar: {due_cnt} Senior SWE card(s) due{focus} — "
+                        "Telegram pe /quiz ya '5 minute revision karao' bolo."
+                    )
+            except Exception as exc:
+                logger.debug("Morning briefing Mentor Revision Radar skipped: %s", exc)
 
         return " ".join(sections)
 
@@ -909,15 +958,25 @@ class ProactiveScheduler:
     # 6. Local Event Triggers (Shell Hook, Low Battery, EOD Git)
     # ------------------------------------------------------------------
 
-    def check_event_triggers(self, *, now: Optional[datetime] = None) -> list[ProactiveNotification]:
+    def check_event_triggers(
+        self,
+        *,
+        now: Optional[datetime] = None,
+        shell_events: Optional[list[Any]] = None,
+    ) -> list[ProactiveNotification]:
         """Evaluate local terminal/battery/git event triggers gated by proactive respect rules."""
         if self.event_triggers is None:
             return []
         ref_now = now or self._now()
         alerts: list[TriggerAlert] = []
-        if self.shell_watcher is not None:
+        if self.shell_watcher is not None or shell_events is not None:
             try:
-                alerts.extend(self.event_triggers.check_shell_events(self.shell_watcher))
+                alerts.extend(
+                    self.event_triggers.check_shell_events(
+                        self.shell_watcher,
+                        events=shell_events,
+                    )
+                )
             except Exception as exc:
                 logger.debug("Shell event trigger check skipped: %s", exc)
         try:
@@ -961,6 +1020,193 @@ class ProactiveScheduler:
         return emitted
 
     # ------------------------------------------------------------------
+    # 7. Senior SWE Mentor Schedules (Daily Quiz, Weekly Radar & Friction Bridge)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_hhmm(raw: str, default: tuple[int, int] = (9, 30)) -> tuple[int, int]:
+        m = re.match(r"^\s*(\d{1,2})\s*:\s*(\d{2})\s*$", str(raw or ""))
+        if not m:
+            return default
+        hr = int(m.group(1))
+        mn = int(m.group(2))
+        if 0 <= hr <= 23 and 0 <= mn <= 59:
+            return (hr, mn)
+        return default
+
+    def _deliver_mentor_telegram(
+        self,
+        text: str,
+        reply_markup: Optional[dict[str, Any]] = None,
+    ) -> bool:
+        if self._on_mentor_telegram_push is not None:
+            try:
+                return bool(self._on_mentor_telegram_push(text, reply_markup))
+            except TypeError:
+                return bool(self._on_mentor_telegram_push(text))  # type: ignore[call-arg]
+            except Exception as exc:
+                logger.debug("Mentor Telegram push failed: %s", exc)
+                return False
+        if self._on_telegram_push is not None:
+            try:
+                return bool(self._on_telegram_push(text))
+            except Exception as exc:
+                logger.debug("Mentor fallback Telegram push failed: %s", exc)
+                return False
+        return False
+
+    def check_mentor_schedules(
+        self,
+        *,
+        now: Optional[datetime] = None,
+        shell_events: Optional[list[Any]] = None,
+    ) -> list[ProactiveNotification]:
+        """Run Daily 60s Telegram Micro-Quiz, Weekly Weakness Radar (+Vault Sync), and Work-Friction Bridge."""
+        if self.mentor_manager is None:
+            return []
+        ref_now = now or self._now()
+        emitted: list[ProactiveNotification] = []
+
+        # 7a. Daily 60s Telegram Micro-Quiz (once per calendar day at/after daily_quiz_time when due > 0)
+        try:
+            quiz_h, quiz_m = self._parse_hhmm(self.mentor_daily_quiz_time, (9, 30))
+            today_str = ref_now.strftime("%Y-%m-%d")
+            past_quiz_time = (ref_now.hour, ref_now.minute) >= (quiz_h, quiz_m)
+            with self._lock:
+                already_sent_quiz = self._state.get("last_mentor_daily_quiz_date") == today_str
+            if past_quiz_time and not already_sent_quiz:
+                due_cards = self.mentor_manager.store.get_due_cards(limit=1, now=ref_now)
+                if due_cards:
+                    card = due_cards[0]
+                    quiz_markup: Optional[dict[str, Any]] = None
+                    if self.mentor_broker is not None:
+                        from perla.mentor.telegram_quiz import (
+                            TelegramQuizSession,
+                            build_quiz_card_message,
+                        )
+
+                        tok = (
+                            self.mentor_quiz_session.start_card("default", card).quiz_token
+                            if self.mentor_quiz_session is not None
+                            else TelegramQuizSession.new_quiz_token()
+                        )
+                        quiz_text, quiz_markup = build_quiz_card_message(
+                            card,
+                            self.mentor_manager,
+                            self.mentor_broker,
+                            quiz_token=tok,
+                        )
+                    else:
+                        title = card.get("concept_title") or card.get("concept_id")
+                        quiz_text = (
+                            f"🧠 Daily 60s Senior SWE Micro-Quiz — {title}\n"
+                            f"❓ {card['prompt']}\n"
+                            "Telegram pe `/quiz` bhej ke interactive buttons ke saath practice karo!"
+                        )
+                    pushed = self._deliver_mentor_telegram(quiz_text, quiz_markup)
+                    if pushed or (self._on_mentor_telegram_push is None and self._on_telegram_push is None):
+                        with self._lock:
+                            self._state["last_mentor_daily_quiz_date"] = today_str
+                            self._save_state_locked()
+                        emitted.append(
+                            ProactiveNotification(
+                                kind="mentor_daily_quiz",
+                                title="Perla · Daily Micro-Quiz",
+                                message=quiz_text,
+                                delivery=SILENT_PILL,
+                            )
+                        )
+        except Exception as exc:
+            logger.debug("Mentor daily quiz check skipped: %s", exc)
+
+        # 7b. Weekly Weakness Radar + Obsidian Vault Sync (once per ISO week on weekly_report_day >= 10:00)
+        try:
+            day_map = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+            target_wd = day_map.get(self.mentor_weekly_report_day, 6)
+            iso_yr, iso_wk, _ = ref_now.isocalendar()
+            week_key = f"{iso_yr}-W{iso_wk:02d}"
+            with self._lock:
+                already_sent_weekly = self._state.get("last_mentor_weekly_radar_week") == week_key
+            if (
+                ref_now.weekday() == target_wd
+                and ref_now.hour >= self.mentor_weekly_report_hour
+                and not already_sent_weekly
+            ):
+                from perla.mentor.telegram_quiz import format_weakness_radar_message
+
+                radar_text = format_weakness_radar_message(
+                    self.mentor_manager,
+                    now=ref_now,
+                    header="📊 Weekly Senior SWE Weakness Radar (5 YoE)",
+                )
+                vault_synced = False
+                if self.mentor_vault_sync is not None:
+                    try:
+                        self.mentor_vault_sync.sync_all(now=ref_now)
+                        vault_synced = True
+                        radar_text = f"{radar_text}\n🗂 Obsidian vault synced."
+                    except Exception as exc:
+                        logger.debug("Weekly radar vault sync skipped: %s", exc)
+                pushed = self._deliver_mentor_telegram(radar_text, None)
+                if pushed or vault_synced or (self._on_mentor_telegram_push is None and self._on_telegram_push is None):
+                    with self._lock:
+                        self._state["last_mentor_weekly_radar_week"] = week_key
+                        self._save_state_locked()
+                    emitted.append(
+                        ProactiveNotification(
+                            kind="mentor_weekly_radar",
+                            title="Perla · Weekly Weakness Radar",
+                            message=radar_text,
+                            delivery=SILENT_PILL,
+                        )
+                    )
+        except Exception as exc:
+            logger.debug("Mentor weekly radar check skipped: %s", exc)
+
+        # 7c. Passive Work-Friction Bridge (V4-4 Shell Hook -> >=3 hits consent card)
+        if self.mentor_passive_friction_enabled and self.friction_watcher is not None:
+            try:
+                events = (
+                    list(shell_events)
+                    if shell_events is not None
+                    else (
+                        self.shell_watcher.poll_new_events()
+                        if self.shell_watcher is not None
+                        else []
+                    )
+                )
+                failed_events = [ev for ev in events if int(getattr(ev, "exit_code", 0)) != 0]
+                if failed_events:
+                    suggestions = self.friction_watcher.observe_events(failed_events, now=ref_now)
+                    for sug in suggestions:
+                        sug_markup: Optional[dict[str, Any]] = None
+                        if self.mentor_broker is not None:
+                            from perla.mentor.friction_watcher import build_friction_suggestion_card
+
+                            sug_text, sug_markup = build_friction_suggestion_card(
+                                sug,
+                                self.mentor_broker,
+                            )
+                        else:
+                            sug_text = (
+                                f"🧩 Work-Friction Pattern: '{sug.concept_title}' hit {sug.hit_count}x "
+                                f"({sug.summary})."
+                            )
+                        self._deliver_mentor_telegram(sug_text, sug_markup)
+                        emitted.append(
+                            ProactiveNotification(
+                                kind="mentor_friction_suggestion",
+                                title="Perla · Work-Friction Suggestion",
+                                message=sug_text,
+                                delivery=SILENT_PILL,
+                            )
+                        )
+            except Exception as exc:
+                logger.debug("Mentor passive friction check skipped: %s", exc)
+
+        return emitted
+
+    # ------------------------------------------------------------------
     # Tick & Background Daemon Lifecycle
     # ------------------------------------------------------------------
 
@@ -973,7 +1219,21 @@ class ProactiveScheduler:
         emitted.extend(self.check_pre_meeting_nudges(now=ref_now))
         emitted.extend(self.check_follow_ups(now=ref_now))
         emitted.extend(self.check_personal_automations(now=ref_now))
-        emitted.extend(self.check_event_triggers(now=ref_now))
+
+        # Poll shell events ONCE so both LocalEventTriggerBus and WorkFrictionWatcher receive them
+        polled_shell_events: Optional[list[Any]] = None
+        if self.shell_watcher is not None and (
+            self.event_triggers is not None
+            or (self.mentor_manager is not None and self.mentor_passive_friction_enabled and self.friction_watcher is not None)
+        ):
+            try:
+                polled_shell_events = self.shell_watcher.poll_new_events()
+            except Exception as exc:
+                logger.debug("Shared shell watcher poll skipped: %s", exc)
+                polled_shell_events = []
+
+        emitted.extend(self.check_event_triggers(now=ref_now, shell_events=polled_shell_events))
+        emitted.extend(self.check_mentor_schedules(now=ref_now, shell_events=polled_shell_events))
         brk = self.check_break_coach(now=ref_now)
         if brk is not None:
             emitted.append(brk)

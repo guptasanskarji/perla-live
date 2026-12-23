@@ -264,9 +264,14 @@ class LocalEventTriggerBus:
         with self._lock:
             return list(self._recent_repos)
 
-    def check_shell_events(self, watcher: ShellEventWatcher) -> list[TriggerAlert]:
-        """Poll `watcher` for newly finished commands and emit `on_build_fail` / `on_long_cmd_done` alerts."""
-        new_events = watcher.poll_new_events()
+    def check_shell_events(
+        self,
+        watcher: ShellEventWatcher,
+        *,
+        events: Optional[list[ShellEvent]] = None,
+    ) -> list[TriggerAlert]:
+        """Poll `watcher` (or process pre-polled `events`) and emit `on_build_fail` / `on_long_cmd_done` alerts."""
+        new_events = list(events) if events is not None else watcher.poll_new_events()
         if not new_events:
             return []
 

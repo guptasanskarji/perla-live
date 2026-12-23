@@ -82,7 +82,14 @@ from perla.gateway.multi_cli import MultiCLIGateway
 from perla.gateway.session_watcher import MultiSessionManager
 from perla.meetings import MeetingCopilot
 from perla.memory import ClipboardMemoryManager, PersonalMemoryManager
-from perla.mentor import MentorManager, parse_and_strip_mentor_eval
+from perla.mentor import (
+    MentorManager,
+    MentorVaultSync,
+    TelegramQuizSession,
+    WorkFrictionWatcher,
+    parse_and_strip_mentor_eval,
+    register_mentor_telegram_callbacks,
+)
 from perla.plugins import PluginManager
 from perla.proactive import SPEAK as PROACTIVE_SPEAK
 from perla.proactive import (
@@ -1398,6 +1405,19 @@ class PerlaLivePTY:
             if config.mentor.enabled
             else None
         )
+        self.mentor_vault_sync: Optional[MentorVaultSync] = (
+            MentorVaultSync(self.mentor, vault_dir=config.memory.vault_dir)
+            if self.mentor is not None
+            else None
+        )
+        self.mentor_quiz_session: Optional[TelegramQuizSession] = (
+            TelegramQuizSession() if self.mentor is not None else None
+        )
+        self.mentor_friction_watcher: Optional[WorkFrictionWatcher] = (
+            WorkFrictionWatcher(self.mentor.store)
+            if (self.mentor is not None and config.mentor.passive_friction_enabled)
+            else None
+        )
         self.brain: Optional[StandaloneBrain] = (
             StandaloneBrain(
                 config=config.brain,
@@ -1457,6 +1477,9 @@ class PerlaLivePTY:
                     else None
                 ),
                 allow_headless_agy=False,
+                mentor_manager=self.mentor,
+                vault_sync=self.mentor_vault_sync,
+                quiz_session=self.mentor_quiz_session,
             )
             if config.bridge.telegram.enabled
             else None
@@ -1476,6 +1499,13 @@ class PerlaLivePTY:
                     else None
                 ),
             )
+            if self.mentor is not None and self.mentor_quiz_session is not None:
+                register_mentor_telegram_callbacks(
+                    self.telegram_bridge,
+                    self.mentor,
+                    self.mentor_quiz_session,
+                    vault_sync=self.mentor_vault_sync,
+                )
         self.proactive: ProactiveScheduler = ProactiveScheduler(
             enabled=config.proactive.enabled,
             morning_briefing=config.proactive.morning_briefing,
@@ -1497,6 +1527,19 @@ class PerlaLivePTY:
             event_triggers=self.event_triggers,
             watched_repos=[Path.cwd()],
             brain=proactive_brain,
+            mentor_manager=self.mentor,
+            on_mentor_telegram_push=self._push_mentor_telegram,
+            mentor_vault_sync=self.mentor_vault_sync,
+            mentor_daily_quiz_time=config.mentor.daily_quiz_time,
+            mentor_weekly_report_day=config.mentor.weekly_report_day,
+            mentor_passive_friction_enabled=config.mentor.passive_friction_enabled,
+            mentor_broker=(
+                self.telegram_bridge.approval_broker
+                if self.telegram_bridge is not None
+                else None
+            ),
+            mentor_quiz_session=self.mentor_quiz_session,
+            friction_watcher=self.mentor_friction_watcher,
         )
         self.dashboard: Optional[DashboardServer] = (
             DashboardServer(
@@ -4411,6 +4454,17 @@ class PerlaLivePTY:
         if bridge is None:
             return False
         return bridge.send_proactive_message(text)
+
+    def _push_mentor_telegram(
+        self,
+        text: str,
+        reply_markup: Optional[dict[str, Any]] = None,
+    ) -> bool:
+        """Push a Senior SWE Mentor quiz, radar, or friction card to Telegram if configured."""
+        bridge = getattr(self, "telegram_bridge", None)
+        if bridge is None or not bridge.is_configured:
+            return False
+        return bridge.send_proactive_message(text, reply_markup=reply_markup)
 
     def _push_terminal_telegram_alert(self, alert: TriggerAlert) -> bool:
         """Push a local event trigger alert to Telegram (with inline Explain/agy buttons on build fail)."""
