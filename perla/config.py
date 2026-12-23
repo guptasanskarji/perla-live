@@ -117,7 +117,7 @@ class ConversationConfig:
 
     def __post_init__(self) -> None:
         raw = str(self.default_mode or "normal").strip().lower()
-        self.default_mode = raw if raw in ("normal", "brief", "study", "focus") else "normal"
+        self.default_mode = raw if raw in ("normal", "brief", "study", "drill", "focus") else "normal"
 
 
 @dataclass

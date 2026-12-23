@@ -17,20 +17,25 @@ from __future__ import annotations
 import logging
 import os
 import re
+import secrets
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from perla.memory.store import contains_sensitive_secret
 from perla.memory.voice_capture import DEFAULT_VAULT_DIR
 from perla.mentor.curriculum import PILLARS
-from perla.utils.logging_manager import redact_secrets
+from perla.mentor.store import contains_mentor_secret, redact_mentor_text
 
 logger = logging.getLogger(__name__)
 
 _SLUG_UNSAFE_RE = re.compile(r"[^a-z0-9_-]+")
 _VALID_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
 
 
 def _utc_now(now: Optional[datetime] = None) -> datetime:
@@ -57,14 +62,23 @@ def _chmod_file_private(path: Path) -> None:
             pass
 
 
+def _reject_symlink(path: Path, label: str) -> None:
+    """Fail-closed symlink guard rejecting any symlink before directory creation, chmod, or write."""
+    if path.is_symlink():
+        raise ValueError(f"Symlink blocked for security ({label}): {path}")
+
+
 def _atomic_write_private(path: Path, content: str) -> None:
     """Atomically write private UTF-8 text with 0700 parent dir and 0600 file permissions."""
+    _reject_symlink(path.parent, "parent_dir")
+    _reject_symlink(path, "target_file")
     path.parent.mkdir(parents=True, exist_ok=True)
     _chmod_dir_private(path.parent)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
     try:
         if os.name == "posix":
-            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(tmp), flags, 0o600)
             try:
                 os.fchmod(fd, 0o600)
             except OSError:
@@ -73,6 +87,7 @@ def _atomic_write_private(path: Path, content: str) -> None:
                 fh.write(content)
         else:
             tmp.write_text(content, encoding="utf-8")
+        _reject_symlink(path, "target_file")
         os.replace(tmp, path)
         _chmod_file_private(path)
     except Exception:
@@ -84,13 +99,14 @@ def _atomic_write_private(path: Path, content: str) -> None:
 
 
 def _scrub_markdown_text(text: str) -> str:
-    """Scrub secrets line-by-line so sensitive strings never reach Obsidian vault files."""
+    """Scrub multi-line PEM blocks first, then scrub secrets line-by-line for Obsidian vault files."""
     if not text:
         return ""
+    pre_redacted = redact_mentor_text(str(text))
     safe_lines: list[str] = []
-    for line in str(text).splitlines():
-        redacted = redact_secrets(line)
-        if contains_sensitive_secret(redacted):
+    for line in pre_redacted.splitlines():
+        redacted = redact_mentor_text(line)
+        if contains_mentor_secret(redacted):
             safe_lines.append("[REDACTED]")
         else:
             safe_lines.append(redacted)
@@ -98,7 +114,7 @@ def _scrub_markdown_text(text: str) -> str:
 
 
 def pillar_slug(pillar_name: str) -> str:
-    """Convert a pillar name into a strict path-safe ``[a-z0-9_-]`` slug (zero traversal)."""
+    """Convert a pillar name into a strict path-safe ``[a-z0-9_-]`` slug (zero traversal/reserved names)."""
     raw = str(pillar_name or "").strip()
     if not raw:
         raise ValueError("Pillar name cannot be empty.")
@@ -108,6 +124,8 @@ def pillar_slug(pillar_name: str) -> str:
     slug = re.sub(r"_+", "_", slug)[:64].strip("_-")
     if not slug or not _VALID_SLUG_RE.match(slug):
         raise ValueError(f"Could not derive safe slug from pillar name: {pillar_name!r}")
+    if slug in _WINDOWS_RESERVED_NAMES:
+        raise ValueError(f"Reserved Windows device name rejected: {pillar_name!r}")
     return slug
 
 
@@ -148,6 +166,9 @@ class MentorVaultSync:
         return self.mentor_dir / "pillars"
 
     def _ensure_dirs(self) -> None:
+        _reject_symlink(self.vault_dir, "vault_dir")
+        _reject_symlink(self.mentor_dir, "mentor_dir")
+        _reject_symlink(self.pillars_dir, "pillars_dir")
         self.vault_dir.mkdir(parents=True, exist_ok=True)
         _chmod_dir_private(self.vault_dir)
         self.mentor_dir.mkdir(parents=True, exist_ok=True)
@@ -249,7 +270,10 @@ class MentorVaultSync:
         content = _scrub_markdown_text("\n".join(lines)) + "\n"
         with self._lock:
             self._ensure_dirs()
-            target = _ensure_confined_path(self.mentor_dir, self.mentor_dir / "weakness_radar.md")
+            raw_target = self.mentor_dir / "weakness_radar.md"
+            _reject_symlink(raw_target, "weakness_radar.md")
+            target = _ensure_confined_path(self.vault_dir, raw_target)
+            _reject_symlink(target, "weakness_radar.md")
             _atomic_write_private(target, content)
             return target
 
@@ -313,7 +337,10 @@ class MentorVaultSync:
         content = _scrub_markdown_text("\n".join(lines)) + "\n"
         with self._lock:
             self._ensure_dirs()
-            target = _ensure_confined_path(self.pillars_dir, self.pillars_dir / f"{slug}.md")
+            raw_target = self.pillars_dir / f"{slug}.md"
+            _reject_symlink(raw_target, f"{slug}.md")
+            target = _ensure_confined_path(self.vault_dir, raw_target)
+            _reject_symlink(target, f"{slug}.md")
             _atomic_write_private(target, content)
             return target
 

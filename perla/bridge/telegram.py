@@ -281,6 +281,10 @@ _MENTOR_RADAR_CMD_RE = re.compile(
     r"(?:/radar|weakness\s+radar|(?:mere|my)\s+weak\s+points?|weak\s+points?)$",
     re.IGNORECASE,
 )
+_MENTOR_EXPLAIN_ESCAPE_RE = re.compile(
+    r"^(?:/cancel|cancel|skip|exit)$",
+    re.IGNORECASE,
+)
 _SLOW_CALLBACK_KINDS: frozenset[str] = frozenset(
     {"send_to_agy", "explain_terminal_error", "send_terminal_to_agy"}
 )
@@ -1227,6 +1231,7 @@ class _RemoteSafeBrainProxy:
                 max_memory_chars=inner_brain.max_memory_chars,
                 environ=inner_brain._environ,
                 ollama_probe=inner_brain._ollama_probe,
+                mentor=getattr(inner_brain, "mentor", None),
             )
         else:
             self._isolated = None
@@ -2973,8 +2978,42 @@ class TelegramBridge:
         )
         return (text, "mentor_quiz", markup if self.inline_controls else None)
 
-    def _handle_mentor_radar_command(self) -> tuple[str, str]:
-        """Build concise Senior SWE Weakness Radar and optionally sync Obsidian Markdown vault."""
+    def _offload_vault_sync(
+        self,
+        sync_fn: Callable[[], Any],
+        *,
+        chat_id: Optional[str | int] = None,
+        label: str = "mentor_vault_sync",
+    ) -> None:
+        """Offload Obsidian vault disk sync off `_poll_loop` onto job_manager or daemon thread."""
+
+        def _bg(_cancel_event: Optional[threading.Event] = None) -> None:
+            try:
+                sync_fn()
+            except Exception as exc:
+                logger.debug("Background vault sync skipped: %s", exc)
+
+        eff_chat_id = str(chat_id if chat_id is not None else self.allowed_chat_id or "default")
+        jm = getattr(self, "job_manager", None)
+        if jm is not None and hasattr(jm, "submit_async"):
+            try:
+                ok, _jid, _err = jm.submit_async(
+                    chat_id=eff_chat_id,
+                    label=label,
+                    work_fn=_bg,
+                )
+                if ok:
+                    return
+            except Exception:
+                pass
+        threading.Thread(target=_bg, name=f"perla-{label}", daemon=True).start()
+
+    def _handle_mentor_radar_command(
+        self,
+        *,
+        chat_id: Optional[str | int] = None,
+    ) -> tuple[str, str]:
+        """Build concise Senior SWE Weakness Radar and asynchronously sync Obsidian Markdown vault."""
         if self.mentor_manager is None:
             return (
                 "Senior SWE Mentor abhi enabled nahi hai (config.yaml mein mentor.enabled: true set karo).",
@@ -2984,11 +3023,12 @@ class TelegramBridge:
 
         radar_text = format_weakness_radar_message(self.mentor_manager)
         if self.vault_sync is not None:
-            try:
-                self.vault_sync.sync_all()
-                radar_text = f"{radar_text}\n🗂 Obsidian vault synced."
-            except Exception as exc:
-                logger.debug("Mentor radar vault sync skipped: %s", exc)
+            self._offload_vault_sync(
+                self.vault_sync.sync_all,
+                chat_id=chat_id,
+                label="mentor_vault_sync_all",
+            )
+            radar_text = f"{radar_text}\n🗂 Obsidian vault synced."
         return (radar_text, "mentor_radar")
 
     def _handle_mentor_explain_reply_async(
@@ -3009,8 +3049,20 @@ class TelegramBridge:
         def _brain_eval_fn(prompt: str) -> Optional[str]:
             if self.brain is None:
                 return None
-            ans, _route = self._answer_prompt_with_llm(prompt, allow_agy=False)
-            return ans
+            try:
+                res = self.brain.respond(
+                    prompt,
+                    auto_persona=False,
+                    save_to_session=False,
+                    strip_mentor_eval=False,
+                    allow_tools=False,
+                )
+            except TypeError:
+                res = self.brain.respond(prompt, auto_persona=False)
+            if getattr(res, "cancelled", False):
+                return None
+            ans = str(getattr(res, "text", res) or "").strip()
+            return ans or None
 
         def _work(cancel_event: threading.Event) -> None:
             if cancel_event.is_set():
@@ -3122,7 +3174,7 @@ class TelegramBridge:
             return (q_text, q_route)
 
         if self.mentor_manager is not None and _MENTOR_RADAR_CMD_RE.match(clean.strip(" .,!?")):
-            return self._handle_mentor_radar_command()
+            return self._handle_mentor_radar_command(chat_id=chat_id)
 
         # 2d. Travel Voice-Note PKM Capture & Triage (`/capture ...`, `Capture: ...`, multi-intent)
         if self.voice_capture.is_capture_intent(clean):
@@ -3259,6 +3311,30 @@ class TelegramBridge:
         if not clean:
             return ("Koi message text nahi mila.", "local")
 
+        eff_chat_id = str(chat_id) if chat_id is not None else self.allowed_chat_id
+
+        # 0. Explain-Mode Escape Hatch: /cancel, cancel, skip, exit, or ANY '/' slash command disarms cleanly!
+        if (
+            self.mentor_manager is not None
+            and self.quiz_session is not None
+            and self.quiz_session.is_awaiting_explanation(eff_chat_id)
+        ):
+            if _MENTOR_EXPLAIN_ESCAPE_RE.match(clean.strip(" .,!?")):
+                self.quiz_session.cancel_explanation(eff_chat_id)
+                return (
+                    "Quiz explanation mode cancel kar diya. Jab ready ho, `/quiz` ya Reveal tap karo.",
+                    "mentor_quiz",
+                )
+            if (
+                clean.startswith("/")
+                or _RESET_SESSION_RE.match(clean.strip(" .,!?"))
+                or _MISSION_CONTROL_RE.match(clean.strip(" .,!?"))
+                or _MENTOR_QUIZ_CMD_RE.match(clean.strip(" .,!?"))
+                or _MENTOR_RADAR_CMD_RE.match(clean.strip(" .,!?"))
+                or self.voice_capture.is_capture_intent(clean)
+            ):
+                self.quiz_session.cancel_explanation(eff_chat_id)
+
         # 1. Instant /start, /help
         if clean.lower() in ("/start", "/help"):
             return self._process_text_routed(clean, chat_id=chat_id)
@@ -3275,6 +3351,10 @@ class TelegramBridge:
             return job_ctrl
 
         # 3b. Instant Mission Control, Senior SWE Mentor, & Capture commands directly in poll loop
+        if _RESET_SESSION_RE.match(clean.strip(" .,!?")):
+            self._active_session_id = None
+            return ("Active session reset to default.", "session")
+
         if _MISSION_CONTROL_RE.match(clean.strip(" .,!?")):
             card_text, markup = self.build_mission_control_card()
             if _reply_markup_out is not None and markup is not None:
@@ -3288,10 +3368,9 @@ class TelegramBridge:
             return (q_text, q_route)
 
         if self.mentor_manager is not None and _MENTOR_RADAR_CMD_RE.match(clean.strip(" .,!?")):
-            return self._handle_mentor_radar_command()
+            return self._handle_mentor_radar_command(chat_id=chat_id)
 
         # 3c. Armed Quiz Explain-Mode Reply Capture (non-blocking async evaluation off `_poll_loop`!)
-        eff_chat_id = str(chat_id) if chat_id is not None else self.allowed_chat_id
         if (
             self.mentor_manager is not None
             and self.quiz_session is not None
@@ -4015,6 +4094,7 @@ def build_bridge_from_config(
             memory_enabled=config.memory.enabled and config.memory.auto_inject,
             max_memory_items=config.memory.max_context_items,
             max_memory_chars=config.memory.max_context_chars,
+            mentor=eff_mentor,
         )
     else:
         br = brain

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any, Optional
 
 from perla.actions.browser_agent import BrowserActionGuard, is_browser_tool
@@ -31,6 +32,45 @@ def _clip(text: str, limit: int = _MAX_TOOL_OUTPUT_CHARS) -> str:
     if len(clean) <= limit:
         return clean
     return clean[: limit - 3].rstrip() + "..."
+
+
+_EXPLICIT_CONCEPT_SLUG_RE = re.compile(r"^[a-z]{2,12}\.[a-z0-9_]{2,48}$")
+
+
+def _resolve_mentor_concept_id(
+    store: Any,
+    raw_concept_id: str,
+    *,
+    fallback_query: str = "",
+) -> str:
+    """Resolve an LLM-provided concept_id to an existing DAG node or a strictly valid slug."""
+    from perla.mentor.store import _guard_secret_and_redact
+
+    clean_raw = _guard_secret_and_redact(raw_concept_id, field_name="concept_id").strip()
+    if not clean_raw:
+        raise ValueError("concept_id cannot be empty.")
+
+    norm = re.sub(r"[^a-z0-9._-]+", "_", clean_raw.lower()).strip("._-")
+    if norm and store.get_concept(norm) is not None:
+        return norm
+
+    # Fuzzy FTS5 resolution on raw_concept_id first, then fallback_query
+    hits = store.search_concepts(clean_raw, limit=1)
+    if hits:
+        return str(hits[0]["id"])
+    if fallback_query and fallback_query.strip():
+        hits_fb = store.search_concepts(fallback_query, limit=1)
+        if hits_fb:
+            return str(hits_fb[0]["id"])
+
+    # Only permit creating a brand-new concept if explicitly dot-namespaced (e.g. 'db.my_topic')
+    if _EXPLICIT_CONCEPT_SLUG_RE.match(clean_raw.lower()):
+        return clean_raw.lower()
+
+    raise ValueError(
+        f"Unknown or invalid concept_id {raw_concept_id!r}. "
+        "Use an existing concept ID like 'db.mvcc_isolation' or 'async.cancellation'."
+    )
 
 
 class BrainToolRegistry:
@@ -739,14 +779,23 @@ class BrainToolRegistry:
                 if not concept_id or not pattern:
                     return "Both concept_id and pattern are required."
                 try:
-                    severity = max(1, min(3, int(args.get("severity") or 2)))
+                    raw_sev = args.get("severity")
+                    if isinstance(raw_sev, bool):
+                        severity = 2
+                    else:
+                        severity = max(1, min(3, int(raw_sev or 2)))
                 except (TypeError, ValueError):
                     severity = 2
                 raw_create = args.get("create_card")
                 create_card = True if raw_create is None else bool(raw_create)
                 try:
+                    resolved_cid = _resolve_mentor_concept_id(
+                        store,
+                        concept_id,
+                        fallback_query=pattern,
+                    )
                     logged = store.log_weak_point(
-                        concept_id=concept_id,
+                        concept_id=resolved_cid,
                         pattern=pattern,
                         severity=severity,
                         create_card=create_card,
@@ -777,18 +826,29 @@ class BrainToolRegistry:
                 return "\n".join(lines)
 
             if name == "mentor_record_review":
+                raw_card_id = args.get("card_id")
+                raw_rating = args.get("rating")
+                if isinstance(raw_card_id, bool) or isinstance(raw_rating, bool):
+                    return "Valid integer card_id and rating (1..4) are required (booleans not allowed)."
                 try:
-                    card_id = int(args.get("card_id"))
-                    rating = int(args.get("rating"))
+                    card_id = int(raw_card_id)
+                    rating = int(raw_rating)
                 except (TypeError, ValueError):
                     return "Valid integer card_id and rating (1..4) are required."
                 try:
-                    hints_used = max(0, min(3, int(args.get("hints_used") or 0)))
+                    raw_hints = args.get("hints_used")
+                    hints_used = (
+                        0
+                        if isinstance(raw_hints, bool)
+                        else max(0, min(3, int(raw_hints or 0)))
+                    )
                 except (TypeError, ValueError):
                     hints_used = 0
                 raw_conf = args.get("self_confidence")
                 self_conf = None
                 if raw_conf is not None:
+                    if isinstance(raw_conf, bool):
+                        return "self_confidence must be an integer 1..4 (booleans not allowed)."
                     try:
                         self_conf = int(raw_conf)
                     except (TypeError, ValueError):
@@ -802,6 +862,39 @@ class BrainToolRegistry:
                     missing_list = []
                 error_pattern = str(args.get("error_pattern") or "").strip()
                 channel = str(args.get("channel") or "voice_study").strip()
+
+                # P0-1: When a Voice Drill is active and this card matches the active drill card,
+                # delegate directly to mgr.evaluate_drill_turn() so DrillSession.index advances cleanly!
+                active_card = (
+                    mgr.current_drill_card()
+                    if (hasattr(mgr, "is_drill_active") and mgr.is_drill_active and hasattr(mgr, "current_drill_card"))
+                    else None
+                )
+                if active_card is not None and int(active_card["id"]) == card_id:
+                    try:
+                        turn_res = mgr.evaluate_drill_turn(
+                            rating,
+                            self_confidence=self_conf,
+                            missing_points=missing_list,
+                            error_pattern=error_pattern,
+                            channel="voice_drill",
+                        )
+                    except ValueError as exc:
+                        return str(exc)
+                    res = turn_res.get("review") or {}
+                    root_gap = (
+                        f", root_gap={res['root_gap_concept_id']}"
+                        if res.get("root_gap_concept_id")
+                        else ""
+                    )
+                    status_tag = "drill_completed=true" if turn_res.get("completed") else "drill_advanced=true"
+                    return (
+                        f"Recorded drill review for card#{res.get('card_id', card_id)} ({res.get('concept_id', '')}): "
+                        f"rating={res.get('rating', rating)}, next_review={res.get('next_review_label', '')}, "
+                        f"elo={res.get('elo_before')}->{res.get('elo_after')} ({float(res.get('elo_delta', 0.0)):+.1f})"
+                        f"{root_gap}, {status_tag}. Next step: {turn_res.get('message', '')}"
+                    )
+
                 try:
                     res = store.record_review(
                         card_id=card_id,
@@ -839,12 +932,22 @@ class BrainToolRegistry:
                 if not concept_id or not prompt or not mental_model:
                     return "concept_id, prompt, and mental_model are required."
                 try:
-                    bloom_level = max(1, min(5, int(args.get("bloom_level") or 3)))
+                    raw_bloom = args.get("bloom_level")
+                    bloom_level = (
+                        3
+                        if isinstance(raw_bloom, bool)
+                        else max(1, min(5, int(raw_bloom or 3)))
+                    )
                 except (TypeError, ValueError):
                     bloom_level = 3
                 try:
+                    resolved_cid = _resolve_mentor_concept_id(
+                        store,
+                        concept_id,
+                        fallback_query=f"{prompt} {mental_model}",
+                    )
                     card = store.create_card(
-                        concept_id=concept_id,
+                        concept_id=resolved_cid,
                         prompt=prompt,
                         expected_points=expected_list,
                         mental_model=mental_model,

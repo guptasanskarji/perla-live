@@ -38,6 +38,61 @@ DRILL_MODE_PREFIX = (
 )
 
 _EVAL_TAG_START_RE = re.compile(r"\[\s*MENTOR_EVAL\s*:", re.IGNORECASE)
+_EVAL_TAG_PREFIX_RE = re.compile(r"\[\s*MENTOR_EVAL\b", re.IGNORECASE)
+
+
+class MentorEvalStreamFilter:
+    """Streaming token filter that suppresses ``[MENTOR_EVAL...`` tails before stdout or TTS.
+
+    Holds any trailing partial ``[`` prefix (up to ``len("[MENTOR_EVAL:") + 4`` chars) in a
+    tiny lookback buffer; once ``[MENTOR_EVAL`` starts, suppresses ALL subsequent tokens for
+    the remainder of the response so raw JSON trailers NEVER leak to stdout or TTS.
+    """
+
+    _MAX_HOLD_CHARS = 18
+
+    def __init__(self) -> None:
+        self._pending: str = ""
+        self._suppressed: bool = False
+
+    @property
+    def suppressed(self) -> bool:
+        return self._suppressed
+
+    def feed(self, token: str) -> str:
+        if self._suppressed or not token:
+            return ""
+        buf = self._pending + token
+
+        m = _EVAL_TAG_START_RE.search(buf) or _EVAL_TAG_PREFIX_RE.search(buf)
+        if m is not None:
+            self._suppressed = True
+            self._pending = ""
+            return buf[: m.start()].rstrip(" \t")
+
+        # Hold any trailing '[' prefix that could still complete "[MENTOR_EVAL"
+        tail_start = buf.rfind("[")
+        if tail_start != -1 and (len(buf) - tail_start) <= self._MAX_HOLD_CHARS:
+            compact = re.sub(r"\s+", "", buf[tail_start:]).upper()
+            if "[MENTOR_EVAL:".startswith(compact):
+                self._pending = buf[tail_start:]
+                return buf[:tail_start]
+
+        self._pending = ""
+        return buf
+
+    def flush(self) -> str:
+        if self._suppressed:
+            self._pending = ""
+            return ""
+        rem = self._pending
+        self._pending = ""
+        if not rem:
+            return ""
+        if _EVAL_TAG_START_RE.search(rem) or _EVAL_TAG_PREFIX_RE.search(rem):
+            self._suppressed = True
+            return ""
+        return rem
 
 
 def _core_teaching_contract(experience_years: int = 5) -> str:
@@ -263,15 +318,32 @@ def parse_and_strip_mentor_eval(text: str) -> tuple[str, Optional[dict[str, Any]
             try:
                 obj = json.loads(json_str)
                 if isinstance(obj, dict):
+                    # Reject Python bool ratings / self_confidence (isinstance(True, int) pitfall!)
+                    if isinstance(obj.get("rating"), bool):
+                        obj.pop("rating", None)
+                    if isinstance(obj.get("self_confidence"), bool):
+                        obj.pop("self_confidence", None)
                     parsed_eval = obj
             except json.JSONDecodeError:
                 pass
 
+        # Tidy whitespace strictly at the removed tag boundary without touching code indentation
+        if out_parts and out_parts[-1].endswith((" ", "\t")):
+            if end_idx >= n or text[end_idx] in ("\r", "\n"):
+                out_parts[-1] = out_parts[-1].rstrip(" \t")
+            elif text[end_idx] in (" ", "\t"):
+                while end_idx < n and text[end_idx] in (" ", "\t"):
+                    end_idx += 1
+        elif (not out_parts or not "".join(out_parts).strip()) and end_idx < n:
+            while end_idx < n and text[end_idx] in (" ", "\t"):
+                end_idx += 1
+
         pos = end_idx
 
     cleaned = "".join(out_parts)
-    # Collapse stray spaces around removed blocks without destroying markdown line structure
+    # Also strip any stray bare [MENTOR_EVAL... fragment without a colon
+    cleaned = re.sub(r"\[\s*MENTOR_EVAL\b[^\]]*\]?", "", cleaned, flags=re.IGNORECASE)
+    # Collapse stray trailing spaces before newlines & excessive blank lines WITHOUT collapsing code indentation
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
-    return cleaned.strip(), parsed_eval
+    return cleaned.strip("\r\n").rstrip(" \t"), parsed_eval

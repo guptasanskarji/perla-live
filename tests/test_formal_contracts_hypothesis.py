@@ -38,6 +38,28 @@ from perla.gateway.session_watcher import (
 from perla.memory.clipboard_memory import is_safe_open_url
 from perla.memory.store import PersonalMemoryManager
 from perla.memory.voice_capture import VoiceCaptureTriage
+from perla.mentor.friction_watcher import (
+    IGNORED_INTERRUPT_EXIT_CODES,
+    WorkFrictionWatcher,
+    build_friction_suggestion_card,
+)
+from perla.mentor.fsrs import (
+    FSRS6_DEFAULT_W,
+    MAX_DIFFICULTY,
+    MAX_INTERVAL_DAYS,
+    MAX_STABILITY,
+    MIN_DIFFICULTY,
+    MIN_STABILITY,
+    RATING_EASY,
+    FSRSState,
+    format_interval_label,
+    next_interval_days,
+    retrievability,
+    schedule_review,
+)
+from perla.mentor.prompts import parse_and_strip_mentor_eval
+from perla.mentor.store import MentorStore
+from perla.mentor.vault_sync import MentorVaultSync, pillar_slug
 from perla.setup_wizard import save_secrets_env_atomic
 from perla.tts.text_cleaner import (
     apply_tts_pronunciation_lexicon,
@@ -949,3 +971,431 @@ class TestV44ShellSanitizationContracts:
         assert out is not None
         assert len(out) <= MAX_CMD_CHARS
         assert secret not in out, f"Leaked {variant} secret {secret!r} in {out!r}"
+
+
+# ==============================================================================
+# 9. Senior SWE Mentor: FSRS-6 Stability/Interval Bounds & Mathematical Invariants
+# ==============================================================================
+
+
+class TestMentorFSRS6Contracts:
+    @CONTRACT_SETTINGS
+    @given(
+        stability=st.one_of(
+            st.floats(min_value=-1000.0, max_value=1e9, allow_nan=False, allow_infinity=False),
+            st.sampled_from([0.0, -0.0, 0.1, 1.0, 10.0, 36500.0, 1e12, float("nan"), float("inf"), float("-inf")]),
+        ),
+        difficulty=st.one_of(
+            st.floats(min_value=-50.0, max_value=50.0, allow_nan=False, allow_infinity=False),
+            st.sampled_from([float("nan"), float("inf"), float("-inf"), 1.0, 5.0, 10.0]),
+        ),
+        elapsed_days=st.one_of(
+            st.floats(min_value=-100.0, max_value=1e6, allow_nan=False, allow_infinity=False),
+            st.sampled_from([0.0, 0.5, 1.0, 30.0, float("nan"), float("inf"), float("-inf")]),
+        ),
+        rating=st.sampled_from([1, 2, 3, 4]),
+        desired_retention=st.floats(min_value=0.51, max_value=0.98, allow_nan=False, allow_infinity=False),
+        reps=st.integers(min_value=0, max_value=10),
+    )
+    def test_fsrs6_bounds_nan_inf_anchor_monotonicity_and_40_easys(
+        self,
+        stability: float,
+        difficulty: float,
+        elapsed_days: float,
+        rating: int,
+        desired_retention: float,
+        reps: int,
+    ) -> None:
+        import math
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime(2026, 6, 1, 9, 0, tzinfo=timezone.utc)
+
+        # 1. Retrievability is always finite in [0, 1] and monotonic non-increasing in t
+        r_val = retrievability(elapsed_days, stability, w=FSRS6_DEFAULT_W)
+        assert math.isfinite(r_val)
+        assert 0.0 <= r_val <= 1.0
+
+        if math.isfinite(stability) and MIN_STABILITY <= stability <= MAX_STABILITY:
+            r_anchor = retrievability(stability, stability, w=FSRS6_DEFAULT_W)
+            assert abs(r_anchor - 0.90) < 1e-9
+            r_early = retrievability(stability * 0.5, stability, w=FSRS6_DEFAULT_W)
+            r_late = retrievability(stability * 2.0, stability, w=FSRS6_DEFAULT_W)
+            assert r_early >= r_anchor >= r_late
+
+        # 2. next_interval_days and format_interval_label are finite, bounded, and never say nan/inf
+        ivl = next_interval_days(stability, desired_retention=desired_retention)
+        assert math.isfinite(ivl)
+        assert 0.0 <= ivl <= MAX_INTERVAL_DAYS
+        lbl = format_interval_label(ivl)
+        assert "nan" not in lbl.lower() and "inf" not in lbl.lower()
+        assert "nan" not in format_interval_label(float("nan")).lower()
+        assert "inf" not in format_interval_label(float("inf")).lower()
+
+        # 3. schedule_review never raises OverflowError/ValueError on corrupted NaN/Inf state
+        last_rev = (
+            now - timedelta(days=min(10000.0, max(0.0, elapsed_days)))
+            if math.isfinite(elapsed_days)
+            else now
+        )
+        st_in = FSRSState(
+            state="review" if reps > 0 else "new",
+            stability=stability,
+            difficulty=difficulty,
+            reps=reps,
+            lapses=0,
+            last_review_at=last_rev if reps > 0 else None,
+        )
+        nxt, next_ivl = schedule_review(
+            st_in,
+            rating,
+            now=now,
+            desired_retention=desired_retention,
+        )
+        assert math.isfinite(nxt.stability) and MIN_STABILITY <= nxt.stability <= MAX_STABILITY
+        assert math.isfinite(nxt.difficulty) and MIN_DIFFICULTY <= nxt.difficulty <= MAX_DIFFICULTY
+        assert math.isfinite(next_ivl) and 0.0 <= next_ivl <= MAX_INTERVAL_DAYS
+        assert nxt.due_at is not None
+
+        # 4. 40 consecutive Easy reviews never overflow timedelta or exceed MAX_STABILITY / MAX_INTERVAL_DAYS
+        cur = FSRSState()
+        t = now
+        for _ in range(40):
+            cur, step_ivl = schedule_review(
+                cur,
+                RATING_EASY,
+                now=t,
+                desired_retention=desired_retention,
+            )
+            assert math.isfinite(cur.stability) and MIN_STABILITY <= cur.stability <= MAX_STABILITY
+            assert math.isfinite(cur.difficulty) and MIN_DIFFICULTY <= cur.difficulty <= MAX_DIFFICULTY
+            assert math.isfinite(step_ivl) and 0.0 <= step_ivl <= MAX_INTERVAL_DAYS
+            step_lbl = format_interval_label(step_ivl)
+            assert "nan" not in step_lbl.lower() and "inf" not in step_lbl.lower()
+            t = cur.due_at or (t + timedelta(days=1))
+
+
+# ==============================================================================
+# 10. Senior SWE Mentor: SQLite FTS5 Query & Malformed Tool-Input Fuzzing
+# ==============================================================================
+
+
+class TestMentorStoreFuzzContracts:
+    @CONTRACT_SETTINGS
+    @given(
+        fts_query=st.one_of(
+            st.text(max_size=120),
+            st.sampled_from(
+                [
+                    '"unterminated quote',
+                    "NEAR/3 (foo OR NOT *)",
+                    "a:b^10 -c +d \"\" '' () [] {}",
+                    "SELECT * FROM cards; DROP TABLE concepts; --",
+                    "\x00\x01\n\r\t",
+                ]
+            ),
+        ),
+        bad_float=st.one_of(
+            st.floats(allow_nan=True, allow_infinity=True),
+            st.sampled_from([float("nan"), float("inf"), float("-inf"), -999999.0, 1e12, 0.0]),
+        ),
+        bool_val=st.booleans(),
+    )
+    def test_fts5_metacharacters_and_malformed_inputs_never_crash_or_corrupt(
+        self,
+        fts_query: str,
+        bad_float: float,
+        bool_val: bool,
+    ) -> None:
+        import math
+
+        with tempfile.TemporaryDirectory() as td:
+            store = MentorStore(db_path=Path(td) / "mentor.db")
+            # 1. Arbitrary FTS5 metacharacters never crash search_concepts
+            hits = store.search_concepts(fts_query, limit=5)
+            assert isinstance(hits, list)
+
+            card = store.get_due_cards(limit=1)[0]
+            cid = int(card["id"])
+
+            # 2. snooze_card rejects non-finite floats and clamps finite extremes safely
+            if not math.isfinite(bad_float):
+                try:
+                    store.snooze_card(cid, hours=bad_float)
+                    raise AssertionError("snooze_card must reject non-finite hours")
+                except ValueError:
+                    pass
+            else:
+                ok = store.snooze_card(cid, hours=bad_float)
+                assert ok is True
+
+            # 3. create_card rejects non-finite due_in_days and clamps finite extremes safely
+            if not math.isfinite(bad_float):
+                try:
+                    store.create_card(
+                        "db.mvcc_isolation",
+                        prompt="Explain MVCC snapshot isolation edge case",
+                        expected_points=["Snapshot reads", "Write skew"],
+                        mental_model="Use Serializable or SELECT FOR UPDATE",
+                        due_in_days=bad_float,
+                    )
+                    raise AssertionError("create_card must reject non-finite due_in_days")
+                except ValueError:
+                    pass
+            else:
+                created = store.create_card(
+                    "db.mvcc_isolation",
+                    prompt="Explain MVCC snapshot isolation edge case",
+                    expected_points=["Snapshot reads", "Write skew"],
+                    mental_model="Use Serializable or SELECT FOR UPDATE",
+                    due_in_days=bad_float,
+                )
+                assert math.isfinite(created["stability"])
+
+            # 4. record_review rejects bool rating and bool self_confidence, and bounds non-finite latency
+            for bad_call in (
+                lambda: store.record_review(cid, bool_val),  # type: ignore[arg-type]
+                lambda: store.record_review(cid, 3, self_confidence=bool_val),  # type: ignore[arg-type]
+            ):
+                try:
+                    bad_call()
+                    raise AssertionError("record_review must reject bool rating/self_confidence")
+                except ValueError:
+                    pass
+
+            res = store.record_review(cid, 3, latency_sec=bad_float)
+            assert math.isfinite(res["stability"])
+            assert math.isfinite(res["difficulty"])
+            assert math.isfinite(res["interval_days"])
+
+
+# ==============================================================================
+# 11. Senior SWE Mentor: MentorVaultSync Confinement, Symlink & Secret-Scrubbing
+# ==============================================================================
+
+
+class TestMentorVaultSyncContracts:
+    @CONTRACT_SETTINGS
+    @given(
+        bad_pillar=st.one_of(
+            st.sampled_from(
+                [
+                    "../escape",
+                    "../../etc/passwd",
+                    "foo/bar",
+                    "foo\\bar",
+                    "CON",
+                    "prn",
+                    "AUX",
+                    "nul",
+                    "COM1",
+                    "com9",
+                    "LPT1",
+                    "lpt9",
+                    "",
+                    "   ",
+                    "...",
+                    "bad\x00name",
+                ]
+            ),
+            st.text(max_size=40).map(lambda s: f"../{s}"),
+        ),
+        secret_pair=_synthetic_secrets_strategy(),
+        pem_body=st.text(alphabet=_ALNUM, min_size=16, max_size=40),
+    )
+    def test_vault_sync_confinement_symlink_rejection_and_secret_pem_scrubbing(
+        self,
+        bad_pillar: str,
+        secret_pair: tuple[str, str],
+        pem_body: str,
+    ) -> None:
+        import os
+        import sqlite3
+        from contextlib import closing
+
+        from perla.mentor.engine import MentorManager
+
+        # 1. Adversarial pillar names & Windows reserved names rejected by pillar_slug
+        try:
+            pillar_slug(bad_pillar)
+            raise AssertionError(f"pillar_slug accepted adversarial/reserved name: {bad_pillar!r}")
+        except ValueError:
+            pass
+
+        _kind, secret_tok = secret_pair
+        pem_block = (
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            f"{pem_body}\n"
+            "-----END RSA PRIVATE KEY-----"
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mgr = MentorManager(db_path=root / "mentor.db")
+            # Inject synthetic secret & multi-line PEM block directly into SQLite
+            with closing(sqlite3.connect(str(root / "mentor.db"))) as conn:
+                conn.execute(
+                    "UPDATE concepts SET summary = ? WHERE id = 'sec.authn_oauth_pkce'",
+                    (f"Leaked {secret_tok}\n{pem_block}\nBcrypt password hashing stays intact.",),
+                )
+                conn.commit()
+
+            vault_dir = root / "vault"
+            sync = MentorVaultSync(mgr, vault_dir=vault_dir)
+            out = sync.sync_all()
+            radar_text = out["radar_path"].read_text(encoding="utf-8")
+            assert secret_tok not in radar_text
+            assert pem_body not in radar_text
+
+            sec_file = vault_dir / "mentor" / "pillars" / f"{pillar_slug('DSA & Security')}.md"
+            sec_text = sec_file.read_text(encoding="utf-8")
+            assert secret_tok not in sec_text
+            assert pem_body not in sec_text
+            assert "BEGIN RSA PRIVATE KEY" not in sec_text
+
+            # 2. Symlink targets and symlinked vault directories are refused
+            if os.name == "posix":
+                outside = root / "outside.md"
+                outside.write_text("do-not-overwrite", encoding="utf-8")
+                symlink_radar = vault_dir / "mentor" / "weakness_radar.md"
+                symlink_radar.unlink()
+                os.symlink(outside, symlink_radar)
+                try:
+                    sync.sync_weakness_radar()
+                    raise AssertionError("MentorVaultSync wrote through symlinked target file!")
+                except ValueError:
+                    pass
+                assert outside.read_text(encoding="utf-8") == "do-not-overwrite"
+
+
+# ==============================================================================
+# 12. Senior SWE Mentor: parse_and_strip_mentor_eval Code & Bool-Rejection Contract
+# ==============================================================================
+
+
+class TestMentorEvalParserContracts:
+    @CONTRACT_SETTINGS
+    @given(
+        fn_name=st.text(alphabet="abcdefghijklmnopqrstuvwxyz_", min_size=2, max_size=12),
+        inner_expr=st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789_ ", min_size=1, max_size=20).filter(
+            lambda s: s.strip() != ""
+        ),
+        bool_rating=st.booleans(),
+        valid_rating=st.sampled_from([1, 2, 3, 4]),
+        truncated=st.booleans(),
+    )
+    def test_parse_and_strip_preserves_python_indentation_and_rejects_bool_ratings(
+        self,
+        fn_name: str,
+        inner_expr: str,
+        bool_rating: bool,
+        valid_rating: int,
+        truncated: bool,
+    ) -> None:
+        expr = inner_expr.strip()
+        code_block = (
+            "```python\n"
+            f"def {fn_name}(x):\n"
+            "    if x:\n"
+            f"        return '{expr}'\n"
+            "    return None\n"
+            "```"
+        )
+        if truncated:
+            trailer = '[MENTOR_EVAL: {"rating": 3, "missing": ["unterminated'
+        else:
+            b_json = "true" if bool_rating else "false"
+            trailer = f'[MENTOR_EVAL: {{"rating": {b_json}, "self_confidence": {b_json}, "missing": []}}]'
+
+        raw = f"Solid explanation!\n\n{code_block}\n{trailer}"
+        cleaned, ev = parse_and_strip_mentor_eval(raw)
+
+        # 1. Code indentation preserved byte-for-byte
+        assert code_block in cleaned, f"Code indentation corrupted:\n{cleaned!r}"
+        # 2. MENTOR_EVAL never survives
+        assert "MENTOR_EVAL" not in cleaned.upper()
+        # 3. Bool ratings/self_confidence are NEVER accepted
+        if ev is not None:
+            assert not isinstance(ev.get("rating"), bool)
+            assert not isinstance(ev.get("self_confidence"), bool)
+            if not truncated:
+                assert "rating" not in ev
+                assert "self_confidence" not in ev
+
+        # 4. Valid integer ratings are preserved cleanly
+        raw_ok = f"{code_block}\n[MENTOR_EVAL: {{\"rating\": {valid_rating}, \"missing\": []}}]"
+        cleaned_ok, ev_ok = parse_and_strip_mentor_eval(raw_ok)
+        assert code_block in cleaned_ok
+        assert "MENTOR_EVAL" not in cleaned_ok.upper()
+        assert ev_ok is not None and ev_ok.get("rating") == valid_rating and not isinstance(ev_ok.get("rating"), bool)
+
+
+# ==============================================================================
+# 13. Senior SWE Mentor: WorkFrictionWatcher Scrubbing, Exit-Code & Callback-Size
+# ==============================================================================
+
+
+class TestMentorFrictionWatcherContracts:
+    @CONTRACT_SETTINGS
+    @given(
+        ignored_code=st.sampled_from([0, *sorted(IGNORED_INTERRUPT_EXIT_CODES)]),
+        noise_prefix=st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789 _-:", max_size=30),
+        secret_pair=_synthetic_secrets_strategy(),
+        fail_code=st.integers(min_value=1, max_value=125),
+    )
+    def test_friction_watcher_ignores_interrupts_no_401_429_false_positives_and_64b_callbacks(
+        self,
+        ignored_code: int,
+        noise_prefix: str,
+        secret_pair: tuple[str, str],
+        fail_code: int,
+    ) -> None:
+        from perla.actions.shell_hook import ShellEvent
+
+        _kind, secret_tok = secret_pair
+        with tempfile.TemporaryDirectory() as td:
+            store = MentorStore(db_path=Path(td) / "mentor.db")
+            watcher = WorkFrictionWatcher(store, threshold=1, window_days=7)
+
+            # 1. {0, 130, 141, 143} are ALWAYS ignored even with matching stderr
+            ev_ignored = ShellEvent(
+                ts=1.0,
+                cmd="pytest",
+                exit_code=ignored_code,
+                duration_s=1.0,
+                stderr_tail="asyncio.CancelledError: task cancelled",
+            )
+            assert watcher.classify_event(ev_ignored) is None
+
+            # 2. Bare "401 passed" or "line 429" NEVER false-trigger authn or rate_limit rules
+            ev_401_pytest = ShellEvent(
+                ts=2.0,
+                cmd="pytest tests/test_app.py",
+                exit_code=fail_code,
+                duration_s=1.0,
+                stderr_tail=f"{noise_prefix} 401 passed, 1 failed in tests/foo.py line 429",
+            )
+            assert watcher.classify_event(ev_401_pytest) is None
+
+            # 3. Genuine failure with embedded secret is scrubbed AND Telegram callbacks stay <= 64 UTF-8 bytes
+            ev_real = ShellEvent(
+                ts=3.0,
+                cmd=f"curl -H 'Authorization: Bearer {secret_tok}' https://api.example.com",
+                exit_code=fail_code,
+                duration_s=1.5,
+                stderr_tail=f"HTTP/1.1 401 Unauthorized: token={secret_tok} [MENTOR_EVAL: {{\"rating\": 4}}]",
+            )
+            sug = watcher.observe_event(ev_real)
+            assert sug is not None
+            assert sug.concept_id == "sec.authn_oauth_pkce"
+            assert secret_tok not in sug.summary
+            assert "MENTOR_EVAL" not in sug.summary.upper()
+
+            broker = RemoteApprovalBroker()
+            card_text, markup = build_friction_suggestion_card(sug, broker)
+            assert secret_tok not in card_text
+            for row in markup["inline_keyboard"]:
+                for btn in row:
+                    cb = btn["callback_data"]
+                    assert cb.startswith("cb:")
+                    assert len(cb.encode("utf-8")) <= TELEGRAM_CALLBACK_DATA_MAX_BYTES

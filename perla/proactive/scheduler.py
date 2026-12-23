@@ -359,6 +359,7 @@ class ProactiveScheduler:
         mentor_broker: Optional[Any] = None,
         mentor_quiz_session: Optional[Any] = None,
         friction_watcher: Optional[Any] = None,
+        mentor_telegram_chat_id: str = "",
     ) -> None:
         self.enabled = bool(enabled)
         self.morning_briefing = bool(morning_briefing)
@@ -395,6 +396,7 @@ class ProactiveScheduler:
         self.mentor_passive_friction_enabled = bool(mentor_passive_friction_enabled)
         self.mentor_broker = mentor_broker
         self.mentor_quiz_session = mentor_quiz_session
+        self.mentor_telegram_chat_id = str(mentor_telegram_chat_id or "").strip()
         if friction_watcher is not None:
             self.friction_watcher = friction_watcher
         elif self.mentor_manager is not None and self.mentor_passive_friction_enabled:
@@ -434,6 +436,7 @@ class ProactiveScheduler:
             "last_morning_briefing_date": "",
             "last_mentor_daily_quiz_date": "",
             "last_mentor_weekly_radar_week": "",
+            "last_mentor_weekly_vault_sync_week": "",
             "nudged_event_ids": [],
             "last_break_nudge_epoch": 0.0,
             "follow_ups": [],
@@ -1085,8 +1088,9 @@ class ProactiveScheduler:
                             build_quiz_card_message,
                         )
 
+                        eff_chat_id = self.mentor_telegram_chat_id or "default"
                         tok = (
-                            self.mentor_quiz_session.start_card("default", card).quiz_token
+                            self.mentor_quiz_session.start_card(eff_chat_id, card).quiz_token
                             if self.mentor_quiz_session is not None
                             else TelegramQuizSession.new_quiz_token()
                         )
@@ -1119,7 +1123,7 @@ class ProactiveScheduler:
         except Exception as exc:
             logger.debug("Mentor daily quiz check skipped: %s", exc)
 
-        # 7b. Weekly Weakness Radar + Obsidian Vault Sync (once per ISO week on weekly_report_day >= 10:00)
+        # 7b. Weekly Weakness Radar + Obsidian Vault Sync (tracked independently so vault sync never burns Telegram push!)
         try:
             day_map = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
             target_wd = day_map.get(self.mentor_weekly_report_day, 6)
@@ -1127,43 +1131,50 @@ class ProactiveScheduler:
             week_key = f"{iso_yr}-W{iso_wk:02d}"
             with self._lock:
                 already_sent_weekly = self._state.get("last_mentor_weekly_radar_week") == week_key
+                already_synced_vault = self._state.get("last_mentor_weekly_vault_sync_week") == week_key
             if (
                 ref_now.weekday() == target_wd
                 and ref_now.hour >= self.mentor_weekly_report_hour
-                and not already_sent_weekly
             ):
-                from perla.mentor.telegram_quiz import format_weakness_radar_message
-
-                radar_text = format_weakness_radar_message(
-                    self.mentor_manager,
-                    now=ref_now,
-                    header="📊 Weekly Senior SWE Weakness Radar (5 YoE)",
-                )
-                vault_synced = False
-                if self.mentor_vault_sync is not None:
+                vault_synced_this_tick = False
+                if self.mentor_vault_sync is not None and not already_synced_vault:
                     try:
                         self.mentor_vault_sync.sync_all(now=ref_now)
-                        vault_synced = True
-                        radar_text = f"{radar_text}\n🗂 Obsidian vault synced."
+                        vault_synced_this_tick = True
+                        with self._lock:
+                            self._state["last_mentor_weekly_vault_sync_week"] = week_key
+                            self._save_state_locked()
                     except Exception as exc:
                         logger.debug("Weekly radar vault sync skipped: %s", exc)
-                pushed = self._deliver_mentor_telegram(radar_text, None)
-                if pushed or vault_synced or (self._on_mentor_telegram_push is None and self._on_telegram_push is None):
-                    with self._lock:
-                        self._state["last_mentor_weekly_radar_week"] = week_key
-                        self._save_state_locked()
-                    emitted.append(
-                        ProactiveNotification(
-                            kind="mentor_weekly_radar",
-                            title="Perla · Weekly Weakness Radar",
-                            message=radar_text,
-                            delivery=SILENT_PILL,
-                        )
+
+                if not already_sent_weekly:
+                    from perla.mentor.telegram_quiz import format_weakness_radar_message
+
+                    radar_text = format_weakness_radar_message(
+                        self.mentor_manager,
+                        now=ref_now,
+                        header="📊 Weekly Senior SWE Weakness Radar (5 YoE)",
                     )
+                    if vault_synced_this_tick or already_synced_vault:
+                        radar_text = f"{radar_text}\n🗂 Obsidian vault synced."
+                    has_tg = self._on_mentor_telegram_push is not None or self._on_telegram_push is not None
+                    pushed = self._deliver_mentor_telegram(radar_text, None) if has_tg else False
+                    if pushed or not has_tg:
+                        with self._lock:
+                            self._state["last_mentor_weekly_radar_week"] = week_key
+                            self._save_state_locked()
+                        emitted.append(
+                            ProactiveNotification(
+                                kind="mentor_weekly_radar",
+                                title="Perla · Weekly Weakness Radar",
+                                message=radar_text,
+                                delivery=SILENT_PILL,
+                            )
+                        )
         except Exception as exc:
             logger.debug("Mentor weekly radar check skipped: %s", exc)
 
-        # 7c. Passive Work-Friction Bridge (V4-4 Shell Hook -> >=3 hits consent card)
+        # 7c. Passive Work-Friction Bridge (V4-4 Shell Hook -> >=3 hits consent card; mark prompted ONLY on delivery ack!)
         if self.mentor_passive_friction_enabled and self.friction_watcher is not None:
             try:
                 events = (
@@ -1175,7 +1186,16 @@ class ProactiveScheduler:
                         else []
                     )
                 )
-                failed_events = [ev for ev in events if int(getattr(ev, "exit_code", 0)) != 0]
+                failed_events: list[Any] = []
+                for ev in events:
+                    raw_ec = getattr(ev, "exit_code", None)
+                    if raw_ec is None or isinstance(raw_ec, bool):
+                        continue
+                    try:
+                        if int(raw_ec) != 0:
+                            failed_events.append(ev)
+                    except (TypeError, ValueError):
+                        continue
                 if failed_events:
                     suggestions = self.friction_watcher.observe_events(failed_events, now=ref_now)
                     for sug in suggestions:
@@ -1192,7 +1212,9 @@ class ProactiveScheduler:
                                 f"🧩 Work-Friction Pattern: '{sug.concept_title}' hit {sug.hit_count}x "
                                 f"({sug.summary})."
                             )
-                        self._deliver_mentor_telegram(sug_text, sug_markup)
+                        delivered = self._deliver_mentor_telegram(sug_text, sug_markup)
+                        if delivered and hasattr(self.mentor_manager.store, "mark_friction_prompted"):
+                            self.mentor_manager.store.mark_friction_prompted(sug.suggestion_id)
                         emitted.append(
                             ProactiveNotification(
                                 kind="mentor_friction_suggestion",

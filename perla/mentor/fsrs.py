@@ -49,6 +49,8 @@ FSRS6_DEFAULT_W: tuple[float, ...] = (
 )
 
 MIN_STABILITY = 0.1
+MAX_STABILITY = 36500.0
+MAX_INTERVAL_DAYS = 36500.0
 MIN_DIFFICULTY = 1.0
 MAX_DIFFICULTY = 10.0
 RELEARN_INTERVAL_DAYS = 10.0 / 1440.0  # 10 minutes
@@ -78,7 +80,11 @@ def _ensure_utc(dt: Optional[datetime]) -> datetime:
 def _validate_weights(w: tuple[float, ...]) -> None:
     if len(w) != 21:
         raise ValueError(f"FSRS-6 requires exactly 21 weights, got {len(w)}")
-    if w[20] <= 0.0:
+    for idx, val in enumerate(w):
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"FSRS-6 weight w[{idx}] must be finite, got {val!r}")
+    if float(w[20]) <= 0.0:
         raise ValueError(f"FSRS-6 decay exponent w[20] must be > 0, got {w[20]}")
 
 
@@ -90,15 +96,45 @@ def _validate_rating(rating: int) -> int:
 
 def _validate_desired_retention(desired_retention: float) -> float:
     r = float(desired_retention)
-    if not (0.5 < r < 0.99):
+    if not math.isfinite(r) or not (0.5 < r < 0.99):
         raise ValueError(
-            f"desired_retention must be strictly inside (0.5, 0.99), got {desired_retention!r}"
+            f"desired_retention must be finite and strictly inside (0.5, 0.99), got {desired_retention!r}"
         )
     return r
 
 
+def _clamp_stability(value: float, *, default: float = MIN_STABILITY) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    if math.isnan(v):
+        return default
+    if math.isinf(v):
+        return MAX_STABILITY if v > 0 else MIN_STABILITY
+    return min(MAX_STABILITY, max(MIN_STABILITY, v))
+
+
 def _clamp_difficulty(value: float) -> float:
-    return min(MAX_DIFFICULTY, max(MIN_DIFFICULTY, float(value)))
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 5.0
+    if not math.isfinite(v):
+        return 5.0
+    return min(MAX_DIFFICULTY, max(MIN_DIFFICULTY, v))
+
+
+def _clamp_interval(value: float) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if math.isnan(v) or v <= 0.0:
+        return 0.0
+    if math.isinf(v):
+        return MAX_INTERVAL_DAYS
+    return min(MAX_INTERVAL_DAYS, max(0.0, v))
 
 
 def _decay_factor(w: tuple[float, ...]) -> float:
@@ -106,7 +142,7 @@ def _decay_factor(w: tuple[float, ...]) -> float:
 
 
 def _initial_stability(rating: int, w: tuple[float, ...]) -> float:
-    return max(MIN_STABILITY, float(w[rating - 1]))
+    return _clamp_stability(float(w[rating - 1]))
 
 
 def _initial_difficulty(rating: int, w: tuple[float, ...]) -> float:
@@ -128,12 +164,35 @@ def retrievability(
 ) -> float:
     """Compute FSRS-6 recall probability R(t, S) in [0, 1], anchored so R(S, S) == 0.90."""
     _validate_weights(w)
-    s = float(stability)
-    if s <= 0.0:
+    try:
+        s_raw = float(stability)
+    except (TypeError, ValueError):
         return 0.0
-    t = max(0.0, float(elapsed_days))
+    if not math.isfinite(s_raw) or s_raw <= 0.0:
+        return 0.0
+    s = min(MAX_STABILITY, s_raw)
+
+    try:
+        t_raw = float(elapsed_days)
+    except (TypeError, ValueError):
+        t_raw = 0.0
+    if math.isnan(t_raw) or t_raw <= 0.0:
+        t = 0.0
+    elif math.isinf(t_raw):
+        return 0.0
+    else:
+        t = t_raw
+
     factor = _decay_factor(w)
-    r = (1.0 + factor * (t / s)) ** (-w[20])
+    try:
+        base = 1.0 + factor * (t / s)
+        if not math.isfinite(base) or base <= 0.0:
+            return 0.0
+        r = base ** (-w[20])
+    except OverflowError:
+        return 0.0
+    if not math.isfinite(r):
+        return 0.0
     return min(1.0, max(0.0, r))
 
 
@@ -145,10 +204,15 @@ def next_interval_days(
     """Invert the FSRS-6 forgetting curve to find interval (in days) for target retention."""
     _validate_weights(w)
     r_d = _validate_desired_retention(desired_retention)
-    s = max(MIN_STABILITY, float(stability))
+    s = _clamp_stability(stability)
     factor = _decay_factor(w)
-    interval = (s / factor) * ((r_d ** (-1.0 / w[20])) - 1.0)
-    return max(0.0, interval)
+    if not math.isfinite(factor) or factor <= 0.0:
+        return MAX_INTERVAL_DAYS
+    try:
+        interval = (s / factor) * ((r_d ** (-1.0 / w[20])) - 1.0)
+    except OverflowError:
+        return MAX_INTERVAL_DAYS
+    return _clamp_interval(interval)
 
 
 def schedule_review(
@@ -165,20 +229,22 @@ def schedule_review(
     r_d = _validate_desired_retention(desired_retention)
     now_utc = _ensure_utc(now)
 
+    raw_s = float(card_state.stability)
     is_first_review = (
         card_state.state == "new"
         or card_state.reps <= 0
-        or card_state.stability <= 0.0
+        or (not math.isfinite(raw_s))
+        or raw_s <= 0.0
     )
 
     if is_first_review:
         s_next = _initial_stability(g, w)
         d_next = _initial_difficulty(g, w)
-        next_reps = card_state.reps + 1
-        next_lapses = card_state.lapses + (1 if g == RATING_AGAIN else 0)
+        next_reps = max(0, int(card_state.reps)) + 1
+        next_lapses = max(0, int(card_state.lapses)) + (1 if g == RATING_AGAIN else 0)
         if g == RATING_AGAIN:
             next_state_name = "learning"
-            interval = RELEARN_INTERVAL_DAYS
+            interval = _clamp_interval(RELEARN_INTERVAL_DAYS)
         else:
             next_state_name = "review"
             interval = next_interval_days(s_next, desired_retention=r_d, w=w)
@@ -196,11 +262,12 @@ def schedule_review(
             interval,
         )
 
-    s = max(MIN_STABILITY, float(card_state.stability))
+    s = _clamp_stability(raw_s)
     d = _clamp_difficulty(card_state.difficulty)
     if card_state.last_review_at is not None:
         last_utc = _ensure_utc(card_state.last_review_at)
-        elapsed_days = max(0.0, (now_utc - last_utc).total_seconds() / 86400.0)
+        elapsed_raw = (now_utc - last_utc).total_seconds() / 86400.0
+        elapsed_days = max(0.0, elapsed_raw) if math.isfinite(elapsed_raw) else 0.0
     else:
         elapsed_days = 0.0
 
@@ -209,39 +276,48 @@ def schedule_review(
 
     if elapsed_days < 1.0:
         # FSRS-6 same-day short-term stability update (w17..w19)
-        s_inc = math.exp(w[17] * (g - 3 + w[18])) * (s ** (-w[19]))
-        if g >= RATING_GOOD:
-            s_inc = max(1.0, s_inc)
-        s_next = max(MIN_STABILITY, s * s_inc)
+        try:
+            s_inc = math.exp(w[17] * (g - 3 + w[18])) * (s ** (-w[19]))
+            if g >= RATING_GOOD:
+                s_inc = max(1.0, s_inc)
+            s_next = _clamp_stability(s * s_inc)
+        except OverflowError:
+            s_next = MAX_STABILITY
     elif g == RATING_AGAIN:
         # Long-term lapse with upper cap S / exp(w17 * w18) and floor >= 0.1
-        lapse_cap = s / math.exp(w[17] * w[18])
-        s_fail = (
-            w[11]
-            * (d ** (-w[12]))
-            * (((s + 1.0) ** w[13]) - 1.0)
-            * math.exp((1.0 - r_now) * w[14])
-        )
-        s_next = max(MIN_STABILITY, min(lapse_cap, s_fail))
+        try:
+            lapse_cap = s / math.exp(w[17] * w[18])
+            s_fail = (
+                w[11]
+                * (d ** (-w[12]))
+                * (((s + 1.0) ** w[13]) - 1.0)
+                * math.exp((1.0 - r_now) * w[14])
+            )
+            s_next = _clamp_stability(min(lapse_cap, s_fail))
+        except OverflowError:
+            s_next = _clamp_stability(s)
     else:
         # Long-term recall (Hard / Good / Easy) with w15 Hard penalty & w16 Easy bonus
         hard_penalty = w[15] if g == RATING_HARD else 1.0
         easy_bonus = w[16] if g == RATING_EASY else 1.0
-        growth = (
-            math.exp(w[8])
-            * (11.0 - d)
-            * (s ** (-w[9]))
-            * (math.exp((1.0 - r_now) * w[10]) - 1.0)
-            * hard_penalty
-            * easy_bonus
-        )
-        s_next = max(MIN_STABILITY, s * (1.0 + max(0.0, growth)))
+        try:
+            growth = (
+                math.exp(w[8])
+                * (11.0 - d)
+                * (s ** (-w[9]))
+                * (math.exp((1.0 - r_now) * w[10]) - 1.0)
+                * hard_penalty
+                * easy_bonus
+            )
+            s_next = _clamp_stability(s * (1.0 + max(0.0, growth)))
+        except OverflowError:
+            s_next = MAX_STABILITY
 
-    next_reps = card_state.reps + 1
-    next_lapses = card_state.lapses + (1 if g == RATING_AGAIN else 0)
+    next_reps = max(0, int(card_state.reps)) + 1
+    next_lapses = max(0, int(card_state.lapses)) + (1 if g == RATING_AGAIN else 0)
     if g == RATING_AGAIN:
         next_state_name = "relearning"
-        interval = RELEARN_INTERVAL_DAYS
+        interval = _clamp_interval(RELEARN_INTERVAL_DAYS)
     else:
         next_state_name = "review"
         interval = next_interval_days(s_next, desired_retention=r_d, w=w)
@@ -263,7 +339,7 @@ def schedule_review(
 
 def format_interval_label(interval_days: float) -> str:
     """Format an interval in days into a crisp human label (e.g. '10m', '6h', '1d', '4d', '2mo')."""
-    days = max(0.0, float(interval_days))
+    days = _clamp_interval(interval_days)
     if days < (1.0 / 24.0):
         minutes = max(1, round(days * 1440.0))
         return f"{minutes}m"

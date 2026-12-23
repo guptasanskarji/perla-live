@@ -27,7 +27,7 @@ from perla.brain.tools import BrainToolRegistry
 from perla.config import BrainConfig
 from perla.mcp.client import MCPManager
 from perla.memory.store import PersonalMemoryManager
-from perla.mentor.prompts import parse_and_strip_mentor_eval
+from perla.mentor.prompts import MentorEvalStreamFilter, parse_and_strip_mentor_eval
 from perla.utils.logging_manager import log_event, redact_secrets
 from perla.utils.notes_timers import NotesAndTimersManager
 
@@ -50,6 +50,8 @@ class BrainTurnResult:
     total_ms: float = 0.0
     cancelled: bool = False
     error: str = ""
+    drill_followup: str = ""
+    drill_completed: bool = False
 
 
 class StandaloneBrain:
@@ -185,6 +187,8 @@ class StandaloneBrain:
         auto_persona: bool = True,
         provider_override: Optional[str] = None,
         save_to_session: bool = True,
+        strip_mentor_eval: bool = True,
+        allow_tools: bool = True,
     ) -> BrainTurnResult:
         """Stream a complete turn (with optional local tool calls and auto-failover)."""
         t0 = time.monotonic()
@@ -212,7 +216,7 @@ class StandaloneBrain:
             )
 
         eff_mentor_context = (mentor_context or "").strip()
-        if not eff_mentor_context and self.mentor is not None:
+        if not eff_mentor_context and self.mentor is not None and strip_mentor_eval:
             inferred_mode = (mode or "").strip().lower()
             if not inferred_mode:
                 if mode_prefix.startswith("[Drill Mode:"):
@@ -220,7 +224,13 @@ class StandaloneBrain:
                 elif mode_prefix.startswith("[Study Mode:"):
                     inferred_mode = "study"
             try:
-                if self.mentor.should_inject_context(mode=inferred_mode, query=clean_user):
+                if inferred_mode == "drill" and getattr(self.mentor, "is_drill_active", False):
+                    eff_mentor_context = self.mentor.build_drill_prompt(
+                        include_eval_trailer=True,
+                    )
+                elif inferred_mode == "study" and hasattr(self.mentor, "build_study_prompt"):
+                    eff_mentor_context = self.mentor.build_study_prompt(query=clean_user)
+                elif self.mentor.should_inject_context(mode=inferred_mode, query=clean_user):
                     eff_mentor_context = self.mentor.build_mentor_context_snippet(
                         query=clean_user,
                         limit=2,
@@ -239,8 +249,8 @@ class StandaloneBrain:
             max_memory_items=self.max_memory_items,
             max_memory_chars=self.max_memory_chars,
         )
-        tool_schemas = self.tools.schemas()
-        max_rounds = max(1, int(self.config.max_tool_rounds))
+        tool_schemas = self.tools.schemas() if allow_tools else None
+        max_rounds = max(1, int(self.config.max_tool_rounds)) if allow_tools else 1
 
         errors: list[str] = []
         for idx, provider in enumerate(chain):
@@ -275,13 +285,21 @@ class StandaloneBrain:
                         break
 
                     splitter = ClauseSplitter()
+                    eval_filter = MentorEvalStreamFilter() if strip_mentor_eval else None
 
-                    def _handle_token(tok: str, _splitter: ClauseSplitter = splitter) -> None:
+                    def _handle_token(
+                        tok: str,
+                        _splitter: ClauseSplitter = splitter,
+                        _ef: Optional[MentorEvalStreamFilter] = eval_filter,
+                    ) -> None:
                         if cancel_event is not None and cancel_event.is_set():
                             return
+                        safe_tok = _ef.feed(tok) if _ef is not None else tok
+                        if not safe_tok:
+                            return
                         if on_token is not None:
-                            on_token(tok)
-                        for clause in _splitter.feed(tok):
+                            on_token(safe_tok)
+                        for clause in _splitter.feed(safe_tok):
                             emitted_clauses.append(clause)
                             if on_clause is not None:
                                 on_clause(clause)
@@ -326,13 +344,22 @@ class StandaloneBrain:
                     if stream_res.content:
                         final_text_parts.append(stream_res.content)
 
-                    # Flush any remaining text from this round before tool execution or completion
+                    # Flush any remaining buffered text before tool execution or completion
+                    if eval_filter is not None:
+                        rem_tok = eval_filter.flush()
+                        if rem_tok:
+                            if on_token is not None:
+                                on_token(rem_tok)
+                            for clause in splitter.feed(rem_tok):
+                                emitted_clauses.append(clause)
+                                if on_clause is not None:
+                                    on_clause(clause)
                     for clause in splitter.flush():
                         emitted_clauses.append(clause)
                         if on_clause is not None:
                             on_clause(clause)
 
-                    if stream_res.tool_calls:
+                    if allow_tools and stream_res.tool_calls:
                         last_round_had_tools = True
                         assistant_msg: dict[str, Any] = {
                             "role": "assistant",
@@ -365,18 +392,26 @@ class StandaloneBrain:
                 # If max_tool_rounds exhausted while still requesting tools and no spoken reply was
                 # produced yet, run one final synthesis pass with tools=None so Perla always answers.
                 if (
-                    last_round_had_tools
+                    allow_tools
+                    and last_round_had_tools
                     and not "".join(final_text_parts).strip()
                     and not (cancel_event is not None and cancel_event.is_set())
                 ):
                     synth_splitter = ClauseSplitter()
+                    synth_eval_filter = MentorEvalStreamFilter() if strip_mentor_eval else None
 
-                    def _handle_synth_token(tok: str) -> None:
+                    def _handle_synth_token(
+                        tok: str,
+                        _ef: Optional[MentorEvalStreamFilter] = synth_eval_filter,
+                    ) -> None:
                         if cancel_event is not None and cancel_event.is_set():
                             return
+                        safe_tok = _ef.feed(tok) if _ef is not None else tok
+                        if not safe_tok:
+                            return
                         if on_token is not None:
-                            on_token(tok)
-                        for clause in synth_splitter.feed(tok):
+                            on_token(safe_tok)
+                        for clause in synth_splitter.feed(safe_tok):
                             emitted_clauses.append(clause)
                             if on_clause is not None:
                                 on_clause(clause)
@@ -395,17 +430,33 @@ class StandaloneBrain:
                         first_ttft = synth_res.ttft_ms
                     if synth_res.content:
                         final_text_parts.append(synth_res.content)
+                    if synth_eval_filter is not None:
+                        rem_synth = synth_eval_filter.flush()
+                        if rem_synth:
+                            if on_token is not None:
+                                on_token(rem_synth)
+                            for clause in synth_splitter.feed(rem_synth):
+                                emitted_clauses.append(clause)
+                                if on_clause is not None:
+                                    on_clause(clause)
                     for clause in synth_splitter.flush():
                         emitted_clauses.append(clause)
                         if on_clause is not None:
                             on_clause(clause)
 
                 full_text = "".join(final_text_parts).strip()
-                if full_text and "MENTOR_EVAL" in full_text.upper():
-                    if self.mentor is not None and hasattr(self.mentor, "apply_eval_trailer_if_active"):
-                        full_text, _eval_obj = self.mentor.apply_eval_trailer_if_active(full_text)
-                    else:
-                        full_text, _eval_obj = parse_and_strip_mentor_eval(full_text)
+                drill_followup = ""
+                drill_completed = False
+                if strip_mentor_eval:
+                    if full_text and "MENTOR_EVAL" in full_text.upper():
+                        if self.mentor is not None and hasattr(self.mentor, "apply_eval_trailer_if_active"):
+                            full_text, _eval_obj = self.mentor.apply_eval_trailer_if_active(full_text)
+                        else:
+                            full_text, _eval_obj = parse_and_strip_mentor_eval(full_text)
+                    if self.mentor is not None and hasattr(self.mentor, "consume_pending_drill_turn"):
+                        drill_followup, drill_completed = self.mentor.consume_pending_drill_turn()
+                        if drill_followup and drill_followup not in full_text:
+                            full_text = f"{full_text}\n\n{drill_followup}".strip() if full_text else drill_followup
                 cancelled_now = bool(cancel_event is not None and cancel_event.is_set())
                 if save_to_session and full_text and not cancelled_now:
                     self.session.append_turn(clean_user, full_text)
@@ -419,6 +470,8 @@ class StandaloneBrain:
                     ttft_ms=first_ttft,
                     total_ms=round((time.monotonic() - t0) * 1000.0, 1),
                     cancelled=cancelled_now,
+                    drill_followup=drill_followup,
+                    drill_completed=drill_completed,
                 )
                 log_event(
                     "brain_turn",

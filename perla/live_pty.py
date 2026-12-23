@@ -83,12 +83,12 @@ from perla.gateway.session_watcher import MultiSessionManager
 from perla.meetings import MeetingCopilot
 from perla.memory import ClipboardMemoryManager, PersonalMemoryManager
 from perla.mentor import (
+    MentorEvalStreamFilter,
     MentorManager,
     MentorVaultSync,
     TelegramQuizSession,
     WorkFrictionWatcher,
     parse_and_strip_mentor_eval,
-    register_mentor_telegram_callbacks,
 )
 from perla.plugins import PluginManager
 from perla.proactive import SPEAK as PROACTIVE_SPEAK
@@ -1499,13 +1499,6 @@ class PerlaLivePTY:
                     else None
                 ),
             )
-            if self.mentor is not None and self.mentor_quiz_session is not None:
-                register_mentor_telegram_callbacks(
-                    self.telegram_bridge,
-                    self.mentor,
-                    self.mentor_quiz_session,
-                    vault_sync=self.mentor_vault_sync,
-                )
         self.proactive: ProactiveScheduler = ProactiveScheduler(
             enabled=config.proactive.enabled,
             morning_briefing=config.proactive.morning_briefing,
@@ -1528,7 +1521,11 @@ class PerlaLivePTY:
             watched_repos=[Path.cwd()],
             brain=proactive_brain,
             mentor_manager=self.mentor,
-            on_mentor_telegram_push=self._push_mentor_telegram,
+            on_mentor_telegram_push=(
+                self._push_mentor_telegram
+                if self.telegram_bridge is not None
+                else None
+            ),
             mentor_vault_sync=self.mentor_vault_sync,
             mentor_daily_quiz_time=config.mentor.daily_quiz_time,
             mentor_weekly_report_day=config.mentor.weekly_report_day,
@@ -1540,6 +1537,11 @@ class PerlaLivePTY:
             ),
             mentor_quiz_session=self.mentor_quiz_session,
             friction_watcher=self.mentor_friction_watcher,
+            mentor_telegram_chat_id=(
+                self.telegram_bridge.allowed_chat_id
+                if self.telegram_bridge is not None
+                else ""
+            ),
         )
         self.dashboard: Optional[DashboardServer] = (
             DashboardServer(
@@ -2744,18 +2746,29 @@ class PerlaLivePTY:
             self._enqueue_speech(message, record_latency=False, follow_up=False)
 
     def set_voice_mode(self, mode_name: str, announce: bool = True) -> None:
-        """Switch Perla voice mode (normal / brief / study / focus) live via voice or menu bar."""
+        """Switch Perla voice mode (normal / brief / study / drill / focus) live via voice or menu bar."""
+        prev_mode = self.modes.name
         spec = self.modes.set_mode(mode_name)
+        spoken_msg = spec.spoken_confirmation
+
+        if self.mentor is not None:
+            if spec.name == "drill" and not self.mentor.is_drill_active:
+                drill_res = self.mentor.start_drill(limit=3)
+                if drill_res.get("started") and drill_res.get("message"):
+                    spoken_msg = str(drill_res["message"])
+            elif prev_mode == "drill" and spec.name != "drill" and self.mentor.is_drill_active:
+                self.mentor.stop_drill()
+
         if not spec.allow_follow_up:
             self._follow_up_event.clear()
         self._hud(
             "action" if not self._muted_event.is_set() else "muted",
             f"Perla · {spec.label}",
-            spec.spoken_confirmation,
+            spoken_msg[:220],
             mode=spec.name,
         )
         if announce and not self._muted_event.is_set():
-            self._enqueue_speech(spec.spoken_confirmation, record_latency=False)
+            self._enqueue_speech(spoken_msg, record_latency=False)
 
     def _handle_context_request(self, user_text: str, kind: str) -> None:
         """Read active app / browser tab / YouTube / webpage / selection or clipboard and inject."""
@@ -3249,25 +3262,35 @@ class PerlaLivePTY:
             turn_end_emitted = False
             speech_cap = _StreamingSpeechCap(self.modes.name)
             written_tokens: list[str] = []
+            stdout_eval_filter = MentorEvalStreamFilter()
+            clause_eval_filter = MentorEvalStreamFilter()
 
-            def _on_token(tok: str) -> None:
+            def _emit_stdout(chunk: str) -> None:
                 nonlocal printed_header
-                with self._inflight_lock:
-                    if my_gen != self._inflight_gen:
-                        return
-                if cancel_event.is_set() or self._stop_event.is_set():
+                if not chunk:
                     return
-                speech_cap.observe_token(tok)
-                written_tokens.append(tok)
                 with self._stdout_lock:
                     try:
                         if not printed_header:
                             sys.stdout.write("\nPerla: ")
                             printed_header = True
-                        sys.stdout.write(tok)
+                        sys.stdout.write(chunk)
                         sys.stdout.flush()
                     except Exception:
                         pass
+
+            def _on_token(tok: str) -> None:
+                with self._inflight_lock:
+                    if my_gen != self._inflight_gen:
+                        return
+                if cancel_event.is_set() or self._stop_event.is_set():
+                    return
+                safe_tok = stdout_eval_filter.feed(tok)
+                if not safe_tok:
+                    return
+                speech_cap.observe_token(safe_tok)
+                written_tokens.append(safe_tok)
+                _emit_stdout(safe_tok)
 
             def _on_clause(clause: str) -> None:
                 nonlocal first_clause_seen, turn_end_emitted
@@ -3285,7 +3308,10 @@ class PerlaLivePTY:
                         or self._muted_event.is_set()
                     ):
                         return
-                    clause_no_eval, _eval = parse_and_strip_mentor_eval(clause)
+                    filtered_clause = clause_eval_filter.feed(clause)
+                    if not filtered_clause:
+                        return
+                    clause_no_eval, _eval = parse_and_strip_mentor_eval(filtered_clause)
                     if not clause_no_eval:
                         return
                     spoken_clause = speech_cap.accept_clause(clause_no_eval)
@@ -3317,6 +3343,25 @@ class PerlaLivePTY:
                     auto_persona=self.config.conversation.auto_persona,
                     provider_override=self.backend,
                 )
+                rem_stdout = stdout_eval_filter.flush()
+                if rem_stdout:
+                    written_tokens.append(rem_stdout)
+                    _emit_stdout(rem_stdout)
+                rem_clause = clause_eval_filter.flush()
+                if rem_clause:
+                    _on_clause(rem_clause)
+
+                if res.drill_followup and not cancel_event.is_set() and not self._stop_event.is_set():
+                    _emit_stdout(f"\n{res.drill_followup}")
+                    if not self._muted_event.is_set():
+                        with self._backchannel_lock:
+                            bc_cancel_event.set()
+                            if not first_clause_seen:
+                                first_clause_seen = True
+                            self._put_speak_queue(("__clause__", res.drill_followup))
+                if res.drill_completed and self.modes.name == "drill":
+                    self.set_voice_mode("normal", announce=False)
+
                 if res.text or written_tokens:
                     raw_written = (res.text or "".join(written_tokens)).strip()
                     clean_written, _eval = parse_and_strip_mentor_eval(raw_written)
@@ -4288,6 +4333,26 @@ class PerlaLivePTY:
             _close_turn_stream(aborted=True)
             prefetch_pool.shutdown(wait=True, cancel_futures=True)
 
+    def _process_pty_assistant_reply(self, content: str) -> None:
+        """Apply active Voice Drill [MENTOR_EVAL] progression and queue PTY assistant speech."""
+        self._clear_inflight_query()
+        final_content = content
+        drill_completed = False
+        if self.mentor is not None and self.mentor.is_drill_active:
+            cleaned, _eval_obj = self.mentor.apply_eval_trailer_if_active(content)
+            followup, drill_completed = self.mentor.consume_pending_drill_turn()
+            final_content = f"{cleaned} {followup}".strip() if followup else cleaned
+        elif "MENTOR_EVAL" in content.upper():
+            final_content, _eval_obj = parse_and_strip_mentor_eval(content)
+
+        self._last_written_reply = final_content
+        if not self._muted_event.is_set():
+            spoken = self._select_spoken_text(final_content)
+            if spoken:
+                self._enqueue_speech(spoken, record_latency=True)
+        if drill_completed and self.modes.name == "drill":
+            self.set_voice_mode("normal", announce=False)
+
     def _transcript_watcher(self) -> None:
         """Tail `agy` transcript.jsonl or `claude` session JSONL from EOF and queue new replies for TTS."""
         if self.is_standalone:
@@ -4303,12 +4368,7 @@ class PerlaLivePTY:
                         in_cancel_grace = time.monotonic() < self._pty_cancel_grace_until
                     if in_cancel_grace:
                         continue
-                    self._clear_inflight_query()
-                    self._last_written_reply = content
-                    if not self._muted_event.is_set():
-                        spoken = self._select_spoken_text(content)
-                        if spoken:
-                            self._enqueue_speech(spoken, record_latency=True)
+                    self._process_pty_assistant_reply(content)
                 time.sleep(0.25)
             return
 
@@ -4383,12 +4443,7 @@ class PerlaLivePTY:
                                             "Ignoring stale aborted PTY response during supersede grace"
                                         )
                                         continue
-                                    self._clear_inflight_query()
-                                    self._last_written_reply = content
-                                    if not self._muted_event.is_set():
-                                        spoken = self._select_spoken_text(content)
-                                        if spoken:
-                                            self._enqueue_speech(spoken, record_latency=True)
+                                    self._process_pty_assistant_reply(content)
                 except OSError:
                     pass
             time.sleep(0.25)

@@ -82,6 +82,16 @@ _HINT_REQUEST_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SKIP_DRILL_CARD_RE = re.compile(
+    r"^(?:hey\s+perla\s*,?\s*|perla\s*,?\s*|please\s+)?"
+    r"(?:"
+    r"skip(?:\s+(?:this\s+)?(?:card|question|sawal))?"
+    r"|(?:next|agla)\s+(?:card|question|sawal)"
+    r"|(?:card|sawal)\s+skip(?:\s+karo|\s+kar\s+do)?"
+    r")$",
+    re.IGNORECASE,
+)
+
 _MENTOR_QUERY_CUES_RE = re.compile(
     r"\b(?:weak\s+point|weakness|revise|revision|drill|fsrs|interview|5\s*yoe|senior\s+swe|"
     r"system\s+design|mvcc|idempotency|deadlock|outbox|backpressure|raft|fencing|btree|wal|"
@@ -130,6 +140,7 @@ class MentorManager:
         self.experience_years = max(1, int(experience_years))
         self._lock = threading.RLock()
         self._drill: Optional[DrillSession] = None
+        self._pending_drill_followup: Optional[tuple[str, bool]] = None
 
     @property
     def is_drill_active(self) -> bool:
@@ -283,6 +294,7 @@ class MentorManager:
             }
         with self._lock:
             self._drill = DrillSession(cards=cards, index=0, hints_used=0)
+            self._pending_drill_followup = None
             first = self._drill.current_card
             assert first is not None
             msg = (
@@ -344,6 +356,57 @@ class MentorManager:
                 "message": msg,
             }
 
+    def skip_drill_card(self) -> dict[str, Any]:
+        """Skip the active drill card without grading and advance to the next card or summary."""
+        with self._lock:
+            if self._drill is None or not self._drill.active or self._drill.current_card is None:
+                return {
+                    "ok": False,
+                    "completed": False,
+                    "message": "Abhi koi active drill card nahi hai.",
+                }
+            self._drill.index += 1
+            self._drill.hints_used = 0
+            self._drill.card_started_mono = time.monotonic()
+            self._pending_drill_followup = None
+            if self._drill.index < self._drill.total_cards:
+                next_card = self._drill.current_card
+                assert next_card is not None
+                msg = "Card skip kar diya. " + self._format_drill_card_prompt(
+                    next_card, self._drill.index, self._drill.total_cards
+                )
+                return {
+                    "ok": True,
+                    "completed": False,
+                    "next_card": dict(next_card),
+                    "message": msg,
+                }
+            results = list(self._drill.results)
+            self._drill.active = False
+            self._drill = None
+            summary_msg = (
+                "Last card skip kar diya. "
+                + self._build_drill_summary(results)
+                if results
+                else "Sab cards skip ho gaye — drill band kar di hai, wapas Normal mode pe aa gaye."
+            )
+            return {
+                "ok": True,
+                "completed": True,
+                "next_card": None,
+                "results": results,
+                "message": summary_msg,
+            }
+
+    def consume_pending_drill_turn(self) -> tuple[str, bool]:
+        """Atomically consume and clear any pending drill follow-up (Card 2 prompt or summary)."""
+        with self._lock:
+            pending = self._pending_drill_followup
+            self._pending_drill_followup = None
+        if pending is None:
+            return "", False
+        return pending
+
     def evaluate_drill_turn(
         self,
         rating: int,
@@ -356,6 +419,10 @@ class MentorManager:
         now: Optional[datetime] = None,
     ) -> dict[str, Any]:
         """Grade the active drill card, persist FSRS-6 + Elo update, and advance or finish."""
+        if isinstance(rating, bool) or not isinstance(rating, int) or rating not in (1, 2, 3, 4):
+            raise ValueError(f"rating must be an integer 1..4, got {rating!r}")
+        if isinstance(self_confidence, bool):
+            raise ValueError(f"self_confidence must be an integer 1..4, got {self_confidence!r}")
         with self._lock:
             if self._drill is None or not self._drill.active or self._drill.current_card is None:
                 return {
@@ -407,6 +474,7 @@ class MentorManager:
                         next_card, self._drill.index, self._drill.total_cards
                     )
                 )
+                self._pending_drill_followup = (msg, False)
                 return {
                     "ok": True,
                     "completed": False,
@@ -420,6 +488,7 @@ class MentorManager:
             self._drill.active = False
             self._drill = None
             summary_msg = self._build_drill_summary(results, last_trick=trick, root_gap_note=root_gap_note)
+            self._pending_drill_followup = (summary_msg, True)
             return {
                 "ok": True,
                 "completed": True,
@@ -472,6 +541,7 @@ class MentorManager:
             done = list(self._drill.results)
             self._drill.active = False
             self._drill = None
+            self._pending_drill_followup = None
             if done:
                 msg = f"Drill band kar di hai. {len(done)} card(s) ka FSRS progress save ho gaya hai."
             else:
@@ -490,22 +560,39 @@ class MentorManager:
             return cleaned, None
 
         rating_raw = eval_obj.get("rating")
-        try:
-            rating = int(rating_raw)
-        except (TypeError, ValueError):
+        if isinstance(rating_raw, bool):
             rating = 0
+        else:
+            try:
+                rating = int(rating_raw)
+            except (TypeError, ValueError):
+                rating = 0
+
+        conf_raw = eval_obj.get("self_confidence")
+        self_conf: Optional[int] = None
+        if conf_raw is not None and not isinstance(conf_raw, bool):
+            try:
+                c_int = int(conf_raw)
+                if 1 <= c_int <= 4:
+                    self_conf = c_int
+            except (TypeError, ValueError):
+                self_conf = None
 
         if self.is_drill_active and rating in (1, 2, 3, 4):
             missing = eval_obj.get("missing") or eval_obj.get("missing_points") or []
             if isinstance(missing, str):
                 missing = [missing]
             weak_pat = str(eval_obj.get("weak_pattern") or eval_obj.get("error_pattern") or "").strip()
-            self.evaluate_drill_turn(
+            turn_res = self.evaluate_drill_turn(
                 rating,
+                self_confidence=self_conf,
                 missing_points=[str(x) for x in missing if str(x).strip()],
                 error_pattern=weak_pat,
                 channel="voice_drill",
             )
+            if turn_res.get("ok"):
+                eval_obj["drill_followup"] = str(turn_res.get("message") or "")
+                eval_obj["drill_completed"] = bool(turn_res.get("completed", False))
         return cleaned, eval_obj
 
     # ------------------------------------------------------------------
@@ -589,6 +676,11 @@ class MentorManager:
         if self.is_drill_active and _HINT_REQUEST_RE.match(cleaned):
             res = self.request_hint()
             return True, res["message"], None
+
+        # 2b. Active-drill skip card reflex ("skip", "agla card", "next card")
+        if self.is_drill_active and _SKIP_DRILL_CARD_RE.match(cleaned):
+            res = self.skip_drill_card()
+            return True, res["message"], ("normal" if res.get("completed") else None)
 
         # 3. Start 5-minute voice drill
         if _START_DRILL_RE.match(cleaned):

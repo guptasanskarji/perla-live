@@ -16,9 +16,12 @@ from typing import Any, Optional
 
 from perla.actions.shell_hook import ShellEvent
 from perla.bridge.hitl_bridge import RemoteApprovalBroker
-from perla.memory.store import contains_sensitive_secret
-from perla.mentor.store import MentorStore
-from perla.utils.logging_manager import redact_secrets
+from perla.mentor.store import (
+    MentorStore,
+    contains_mentor_secret,
+    redact_mentor_text,
+    sanitize_untrusted_snippet,
+)
 
 IGNORED_INTERRUPT_EXIT_CODES: frozenset[int] = frozenset({130, 141, 143})
 
@@ -68,8 +71,9 @@ FRICTION_RULES: tuple[FrictionRule, ...] = (
         concept_id="sec.authn_oauth_pkce",
         label="AuthN / JWT / CORS / OAuth failure",
         pattern=re.compile(
-            r"\b(?:401\b|Unauthorized|JWT|InvalidSignatureError|ExpiredSignatureError|"
-            r"CORS|OAuth|PKCE|invalid_grant)\b",
+            r"(?:(?:HTTP(?:/[12.]+)?\s+|status(?:_code)?[=:\s]+)401\b|\b401\s+Unauthorized\b|"
+            r"\b(?:Unauthorized|JWT|InvalidSignatureError|ExpiredSignatureError|"
+            r"CORS|OAuth|PKCE|invalid_grant)\b)",
             re.IGNORECASE,
         ),
     ),
@@ -107,7 +111,8 @@ FRICTION_RULES: tuple[FrictionRule, ...] = (
         concept_id="sys.rate_limiting",
         label="HTTP 429 / rate limiting",
         pattern=re.compile(
-            r"\b(?:429\b|Too\s+Many\s+Requests|rate\s*limit(?:ed|ing)?|throttl(?:ed|ing))\b",
+            r"(?:(?:HTTP(?:/[12.]+)?\s+|status(?:_code)?[=:\s]+)429\b|\b429\s+Too\s+Many\s+Requests\b|"
+            r"\b(?:Too\s+Many\s+Requests|rate\s*limit(?:ed|ing)?|throttl(?:ed|ing))\b)",
             re.IGNORECASE,
         ),
     ),
@@ -144,8 +149,8 @@ FRICTION_RULES: tuple[FrictionRule, ...] = (
         concept_id="arch.migrations",
         label="Schema migration / missing column or relation",
         pattern=re.compile(
-            r"\b(?:alembic|migration\s+failed|column\s+.+\s+does\s+not\s+exist|"
-            r"relation\s+.+\s+does\s+not\s+exist)\b",
+            r"\b(?:alembic|migration\s+failed|column\s+[^\n]{1,120}\s+does\s+not\s+exist|"
+            r"relation\s+[^\n]{1,120}\s+does\s+not\s+exist)\b",
             re.IGNORECASE,
         ),
     ),
@@ -175,15 +180,16 @@ class FrictionSuggestion:
 
 
 def _scrub_line_text(text: str) -> str:
-    """Redact secrets and strip any line still tripping ``contains_sensitive_secret``."""
+    """Redact PEM/secrets, strip [MENTOR_EVAL] & control chars, and drop lines still containing secrets."""
     if not text:
         return ""
+    pre_redacted = redact_mentor_text(str(text))
     safe_parts: list[str] = []
-    for line in str(text).splitlines():
-        redacted = redact_secrets(line).strip()
+    for line in pre_redacted.splitlines():
+        redacted = sanitize_untrusted_snippet(line, max_chars=200)
         if not redacted:
             continue
-        if contains_sensitive_secret(redacted):
+        if contains_mentor_secret(redacted):
             safe_parts.append("[REDACTED]")
         else:
             safe_parts.append(redacted)
@@ -191,9 +197,9 @@ def _scrub_line_text(text: str) -> str:
 
 
 def _extract_safe_snippet(event: ShellEvent, rule: FrictionRule) -> str:
-    """Build a short, secret-scrubbed failure summary for ``event``."""
+    """Build a short, secret-scrubbed, prompt-injection-safe failure summary for ``event``."""
     safe_cmd = _scrub_line_text(event.cmd)[:90]
-    stderr_lines = [ln.strip() for ln in str(event.stderr_tail or "").splitlines() if ln.strip()]
+    stderr_lines = [ln.strip() for ln in redact_mentor_text(str(event.stderr_tail or "")).splitlines() if ln.strip()]
     matched_line = ""
     for ln in reversed(stderr_lines):
         if rule.pattern.search(ln):
@@ -207,9 +213,8 @@ def _extract_safe_snippet(event: ShellEvent, rule: FrictionRule) -> str:
         parts.append(f"cmd='{safe_cmd}'")
     if matched_line and matched_line != "[REDACTED]":
         parts.append(f"err='{matched_line}'")
-    summary = " · ".join(parts)
-    summary = redact_secrets(summary)
-    if contains_sensitive_secret(summary):
+    summary = sanitize_untrusted_snippet(" · ".join(parts), max_chars=260)
+    if contains_mentor_secret(summary) or not summary:
         return f"{rule.label} ({rule.concept_id})"
     return summary[:260]
 
@@ -230,9 +235,16 @@ class WorkFrictionWatcher:
 
     def classify_event(self, event: ShellEvent) -> Optional[tuple[str, str, str]]:
         """Return ``(concept_id, rule_tag, scrubbed_summary)`` or ``None`` if ignored/unmatched."""
-        if event is None or int(event.exit_code) == 0:
+        if event is None:
             return None
-        if int(event.exit_code) in IGNORED_INTERRUPT_EXIT_CODES:
+        raw_code = getattr(event, "exit_code", None)
+        if raw_code is None or isinstance(raw_code, bool):
+            return None
+        try:
+            code = int(raw_code)
+        except (TypeError, ValueError):
+            return None
+        if code == 0 or code in IGNORED_INTERRUPT_EXIT_CODES:
             return None
 
         combined = f"{event.cmd or ''}\n{event.stderr_tail or ''}"
@@ -299,8 +311,8 @@ def build_friction_suggestion_card(
     ttl_seconds: float = 86400.0,
 ) -> tuple[str, dict[str, Any]]:
     """Build a consent-first Telegram card + opaque buttons for a ``FrictionSuggestion``."""
-    safe_summary = redact_secrets(suggestion.summary)
-    if contains_sensitive_secret(safe_summary):
+    safe_summary = sanitize_untrusted_snippet(suggestion.summary, max_chars=260)
+    if contains_mentor_secret(safe_summary) or not safe_summary:
         safe_summary = f"Repeated error in {suggestion.concept_title}"
 
     text = "\n".join(
@@ -336,4 +348,4 @@ def build_friction_suggestion_card(
             ]
         ]
     }
-    return (redact_secrets(text), reply_markup)
+    return (redact_mentor_text(text), reply_markup)

@@ -226,7 +226,11 @@ class TestTelegramQuizAndRadarCommands:
                 assert reply_radar is not None
                 assert "Weakness Radar" in reply_radar
                 assert "Obsidian vault synced" in reply_radar
-                assert (tmp_path / "vault" / "mentor" / "weakness_radar.md").is_file()
+                radar_file = tmp_path / "vault" / "mentor" / "weakness_radar.md"
+                deadline = time.monotonic() + 3.0
+                while not radar_file.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert radar_file.is_file()
 
                 reply_hinglish_radar = bridge.handle_update(
                     {"update_id": 4, "message": {"chat": {"id": 999001}, "text": "mere weak points"}}
@@ -681,7 +685,8 @@ class TestWorkFrictionWatcherAndBridge:
                 assert "SECRETVALUE1234567890ABCDEF" not in sug.summary
                 assert "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" not in sug.summary
 
-                # 4th hit does NOT re-trigger duplicate suggestion
+                # Before delivery ack, suggestion remains retryable; once marked prompted, 4th hit stays silent!
+                assert mentor.store.mark_friction_prompted(sug.suggestion_id) is True
                 assert watcher.observe_event(bad_ev, now=t0 + timedelta(days=2)) is None
 
                 # Build Telegram consent card & tap [✅ Add Revision Card]

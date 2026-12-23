@@ -28,6 +28,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     # prompts
     "DRILL_MODE_PREFIX": ("perla.mentor.prompts", "DRILL_MODE_PREFIX"),
     "STUDY_MODE_PREFIX": ("perla.mentor.prompts", "STUDY_MODE_PREFIX"),
+    "MentorEvalStreamFilter": ("perla.mentor.prompts", "MentorEvalStreamFilter"),
     "build_code_roast_prompt": ("perla.mentor.prompts", "build_code_roast_prompt"),
     "build_drill_system_prompt": ("perla.mentor.prompts", "build_drill_system_prompt"),
     "build_study_system_prompt": ("perla.mentor.prompts", "build_study_system_prompt"),
@@ -89,6 +90,7 @@ __all__ = [
     "ConceptSeed",
     "DrillSession",
     "FrictionSuggestion",
+    "MentorEvalStreamFilter",
     "MentorManager",
     "MentorStore",
     "MentorVaultSync",
