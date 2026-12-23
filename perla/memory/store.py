@@ -281,6 +281,7 @@ class MemoryResult:
     title: str = ""
     message: str = ""
     speak: bool = True
+    created_id: Optional[int] = None
 
 
 def _is_missing_fts5_error(exc: sqlite3.OperationalError) -> bool:
@@ -727,6 +728,7 @@ class PersonalMemoryManager:
                 message="Kya yaad rakhna hai? Jaise bolo: yaad rakhna mujhe black coffee pasand hai.",
             )
 
+        created_id: Optional[int] = None
         with self._lock:
             try:
                 self._ensure_store()
@@ -749,6 +751,8 @@ class PersonalMemoryManager:
                         (created_at, fact),
                     )
                     row_id = cur.lastrowid
+                    if row_id is not None:
+                        created_id = int(row_id)
                     if self._has_fts5_table(conn) and row_id is not None:
                         try:
                             conn.execute(
@@ -777,6 +781,7 @@ class PersonalMemoryManager:
             action="remember",
             title="Perla · Remembered",
             message=f"Yaad rakh liya: {fact}",
+            created_id=created_id,
         )
 
     def import_memory_markdown(self, markdown_text: str) -> dict[str, Any]:

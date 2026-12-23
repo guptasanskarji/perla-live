@@ -28,6 +28,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+
 from perla.utils.logging_manager import log_event, redact_secrets
 from perla.utils.subprocess_utils import win_no_window_kwargs
 
@@ -106,15 +111,15 @@ _SECRET_ENV_EXACT_KEYS: frozenset[str] = frozenset(
 )
 
 _AUTH_HEADER_DOUBLE_QUOTED_RE = re.compile(
-    r'"(\s*Authorization\s*:\s*)[^"]*"',
+    r'"(\s*(?:Authorization|X-API-Key|X-Auth-Token|Cookie)\s*:\s*)[^"]*"',
     re.IGNORECASE,
 )
 _AUTH_HEADER_SINGLE_QUOTED_RE = re.compile(
-    r"'(\s*Authorization\s*:\s*)[^']*'",
+    r"'(\s*(?:Authorization|X-API-Key|X-Auth-Token|Cookie)\s*:\s*)[^']*'",
     re.IGNORECASE,
 )
 _AUTH_HEADER_UNQUOTED_RE = re.compile(
-    r"(Authorization\s*:\s*)(?:(?:Bearer|Basic|Token|Digest)\s+)?[^\s\"';]+",
+    r"((?:Authorization|X-API-Key|X-Auth-Token|Cookie)\s*:\s*)(?:(?:Bearer|Basic|Token|Digest)\s+)?[^\s\"';]+",
     re.IGNORECASE,
 )
 
@@ -122,9 +127,23 @@ _LONG_SECRET_FLAG_RE = re.compile(
     r"""(?P<prefix>^|\s)(?P<flag>--(?:api[-_]?key|token|access[-_]?token|auth[-_]?token|bearer|password|passwd|secret|client[-_]?secret|auth))(?P<sep>=|\s+)(?P<val>"[^"]*"|'[^']*'|\S+)""",
     re.IGNORECASE,
 )
+_USER_CRED_FLAG_RE = re.compile(
+    r"""(?P<prefix>^|\s)(?P<flag>--user|-u)(?P<sep>=|\s+)(?P<val>"[^":\s]+:[^"]*"|'[^':\s]+:[^']*'|[^\s"':]+:[^\s"']+)""",
+    re.IGNORECASE,
+)
+_ATTACHED_USER_CRED_FLAG_RE = re.compile(
+    r"""(?P<prefix>^|\s)-u(?P<val>"[^":\s]+:[^"]*"|'[^':\s]+:[^']*'|[^\s"':]+:[^\s"']+)"""
+)
 _SHORT_PASS_FLAG_RE = re.compile(
     r"""(?P<prefix>^|\s)(?P<flag>-p)(?P<sep>=|\s+)(?P<val>"[^"]*"|'[^']*'|\S+)"""
 )
+_ATTACHED_PASS_TOOLS: frozenset[str] = frozenset(
+    {"mysql", "mariadb", "redis-cli", "7z", "unzip"}
+)
+_ATTACHED_SHORT_PASS_RE = re.compile(
+    r"""(?P<prefix>^|\s)-p(?P<val>"[^"]*"|'[^']*'|[^\s=]\S*)"""
+)
+_SEGMENT_CAPTURE_RE = re.compile(r"(\s*(?:&&|\|\||;|\|)\s*)")
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
@@ -210,27 +229,72 @@ def _segment_is_sensitive(segment: str) -> bool:
     return False
 
 
+def _extract_segment_command(segment: str) -> str:
+    """Return lowercase basename of the effective executable for a shell segment."""
+    text = (segment or "").strip()
+    if not text:
+        return ""
+    try:
+        tokens = shlex.split(text, posix=True)
+    except ValueError:
+        tokens = text.split()
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if _ENV_ASSIGN_TOKEN_RE.match(tok):
+            idx += 1
+            continue
+        base = os.path.basename(tok).lower()
+        if base in _WRAPPER_CMDS:
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                flag = tokens[idx]
+                idx += 1
+                if base == "sudo" and flag in ("-u", "-g", "-p", "-h", "-C"):
+                    idx += 1
+            continue
+        return base
+    return ""
+
+
+def _redact_attached_tool_passwords(cmd: str) -> str:
+    """Redact attached `-p<pass>` flags on DB/archive tools (`mysql`, `mariadb`, `redis-cli`, `7z`, `unzip`)."""
+    parts = _SEGMENT_CAPTURE_RE.split(cmd)
+    for i in range(0, len(parts), 2):
+        seg = parts[i]
+        if _extract_segment_command(seg) in _ATTACHED_PASS_TOOLS:
+            parts[i] = _ATTACHED_SHORT_PASS_RE.sub(r"\g<prefix>-p[REDACTED]", seg)
+    return "".join(parts)
+
+
 def sanitize_shell_command(cmd: str) -> Optional[str]:
     """Sanitize a shell command for local telemetry; return `None` if sensitive/ignored.
 
     1. Completely ignores commands matching sensitive prefixes (`ssh-add`, `gpg`,
        `security `, `op `, `vault `, `export `, `set -x`, `passwd`, `aws configure`,
-       `gh auth login`, `docker login`, `npm login`, `kubectl create secret`).
+       `gh auth login`, `docker login`, `npm login`, `kubectl create secret`) across
+       all multiline and chained segments (`&&`, `||`, `;`, `|`, `\\n`).
     2. Strips secret inline env-var values (`*_KEY=...`, `*_TOKEN=...`, `*_SECRET=...`,
        `*_PASSWORD=...`, `AUTH*`), `--token`, `--password`, `--api-key`, `--secret`,
-       `-p <val>`, `Authorization:` header values, and runs `redact_secrets()`.
+       `-u`/`--user` (`user:pass`), `-p <val>`, attached `-p<val>` for DB/archive tools,
+       `Authorization:`/`X-API-Key:`/`X-Auth-Token:`/`Cookie:` header values, and runs
+       `redact_secrets()`.
     """
     if not isinstance(cmd, str):
         return None
-    cleaned = _CONTROL_CHARS_RE.sub("", cmd)
-    cleaned = re.sub(r"[\r\n\t]+", " ", cleaned).strip()
-    if not cleaned:
+    raw_clean = _CONTROL_CHARS_RE.sub("", cmd)
+    if not raw_clean.strip():
         return None
 
-    # Check every chained segment (`&&`, `||`, `;`, `|`) for sensitive prefixes
-    for seg in _SEGMENT_SPLIT_RE.split(cleaned):
-        if _segment_is_sensitive(seg):
-            return None
+    # Check every newline-separated line AND every chained segment BEFORE collapsing whitespace
+    for raw_line in re.split(r"[\r\n]+", raw_clean):
+        for seg in _SEGMENT_SPLIT_RE.split(raw_line):
+            if _segment_is_sensitive(seg):
+                return None
+
+    cleaned = re.sub(r"[\r\n\t]+", " ", raw_clean).strip()
+    if not cleaned:
+        return None
 
     # Strip inline secret env-var assignments
     def _redact_env(match: re.Match[str]) -> str:
@@ -241,14 +305,17 @@ def sanitize_shell_command(cmd: str) -> Optional[str]:
 
     out = _SECRET_ENV_ASSIGN_RE.sub(_redact_env, cleaned)
 
-    # Strip Authorization header values (quoted first, then unquoted)
+    # Strip Authorization / X-API-Key / X-Auth-Token / Cookie header values (quoted first, then unquoted)
     out = _AUTH_HEADER_DOUBLE_QUOTED_RE.sub(r'"\1[REDACTED]"', out)
     out = _AUTH_HEADER_SINGLE_QUOTED_RE.sub(r"'\1[REDACTED]'", out)
     out = _AUTH_HEADER_UNQUOTED_RE.sub(r"\1[REDACTED]", out)
 
-    # Strip secret CLI flags (`--token`, `--password`, `--api-key`, `--secret`, `-p <val>`)
+    # Strip secret CLI flags (`--token`, `--password`, `--api-key`, `--secret`, `-u`/`--user` user:pass, `-p <val>`)
     out = _LONG_SECRET_FLAG_RE.sub(r"\g<prefix>\g<flag>\g<sep>[REDACTED]", out)
+    out = _USER_CRED_FLAG_RE.sub(r"\g<prefix>\g<flag>\g<sep>[REDACTED]", out)
+    out = _ATTACHED_USER_CRED_FLAG_RE.sub(r"\g<prefix>-u[REDACTED]", out)
     out = _SHORT_PASS_FLAG_RE.sub(r"\g<prefix>\g<flag>\g<sep>[REDACTED]", out)
+    out = _redact_attached_tool_passwords(out)
 
     # Global secret redaction pass (API keys, bearer tokens, JWTs, URL creds, etc.)
     out = redact_secrets(out).strip()
@@ -386,72 +453,143 @@ def _ps_single_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def generate_zsh_hook(events_path: Optional[Path | str] = None) -> str:
-    """Generate a lightweight opt-in zsh `preexec`/`precmd` hook script (<2ms overhead)."""
-    target = str(Path(events_path).expanduser() if events_path is not None else DEFAULT_SHELL_EVENTS_PATH)
-    q_target = _sh_single_quote(target)
-    return f"""# Perla Universal Terminal Hook (zsh) — opt-in, pure zsh, <2ms overhead
-[[ -n "${{_PERLA_SHELL_HOOK_LOADED:-}}" ]] && return 0
+_ZSH_HOOK_TEMPLATE = r"""# Perla Universal Terminal Hook (zsh) — opt-in, pure zsh, <2ms overhead
+[[ -n "${_PERLA_SHELL_HOOK_LOADED:-}" ]] && return 0
 _PERLA_SHELL_HOOK_LOADED=1
 
 zmodload zsh/datetime 2>/dev/null || true
 autoload -Uz add-zsh-hook 2>/dev/null || true
 
-_PERLA_EVENTS_FILE={q_target}
+_PERLA_EVENTS_FILE=__PERLA_EVENTS_FILE__
 _PERLA_LAST_CMD=""
 _PERLA_CMD_START=""
 
-_perla_json_escape() {{
+_perla_json_escape() {
   local s="$1"
-  s="${{s//\\\\/\\\\\\\\}}"
-  s="${{s//\\"/\\\\\\"}}"
-  s="${{s//$'\n'/\\\\n}}"
-  s="${{s//$'\r'/\\\\r}}"
-  s="${{s//$'\t'/\\\\t}}"
+  local nl=$'\n'
+  local cr=$'\r'
+  local tab=$'\t'
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$nl/\\n}"
+  s="${s//$cr/\\r}"
+  s="${s//$tab/\\t}"
   REPLY="$s"
-}}
+}
 
-_perla_is_sensitive_cmd() {{
-  local raw="$1"
-  local low="${{raw:l}}"
-  low="${{low##[[:space:]]##}}"
-  low="${{low#sudo }}"
-  case "$low" in
-    ssh-add|ssh-add\\ *|gpg|gpg\\ *|gpg2|gpg2\\ *|security|security\\ *|op|op\\ *|vault|vault\\ *|export|export\\ *|set\\ -x*|set\\ -*x*|set\\ -o\\ xtrace*|passwd|passwd\\ *|aws\\ configure*|gh\\ auth\\ login*|docker\\ login*|npm\\ login*|kubectl\\ create\\ secret*)
-      return 0
-      ;;
-  esac
+_perla_is_sensitive_cmd() {
+  emulate -L zsh
+  local s="$1"
+  local nl=$'\n'
+  local cr=$'\r'
+  s="${s//$cr/$nl}"
+  s="${s//&&/$nl}"
+  s="${s//||/$nl}"
+  s="${s//;/$nl}"
+  s="${s//|/$nl}"
+  local seg=""
+  local -a segs
+  segs=(${(f)s})
+  for seg in "${segs[@]}"; do
+    local low="${seg:l}"
+    while [[ "$low" == [[:space:]]* ]]; do
+      low="${low#?}"
+    done
+    while :; do
+      local first_tok="${low%% *}"
+      if [[ "$first_tok" == [a-z_]*=* && "${first_tok%%=*}" != *[^a-z0-9_]* ]]; then
+        [[ "$low" == *" "* ]] || { low=""; break; }
+        low="${low#* }"
+        while [[ "$low" == [[:space:]]* ]]; do
+          low="${low#?}"
+        done
+      else
+        break
+      fi
+    done
+    while :; do
+      case "$low" in
+        sudo\ *|command\ *|builtin\ *|noglob\ *|nohup\ *|time\ *|env\ *)
+          low="${low#* }"
+          while [[ "$low" == [[:space:]]* ]]; do
+            low="${low#?}"
+          done
+          ;;
+        *)
+          break
+          ;;
+      esac
+    done
+    case "$low" in
+      ssh-add|ssh-add\ *|gpg|gpg\ *|gpg2|gpg2\ *|security|security\ *|op|op\ *|vault|vault\ *|export|export\ *|set\ -x*|set\ -*x*|set\ -o\ xtrace*|passwd|passwd\ *|aws\ configure*|gh\ auth\ login*|docker\ login*|npm\ login*|kubectl\ create\ secret*)
+        return 0
+        ;;
+    esac
+  done
   return 1
-}}
+}
 
-_perla_sanitize_cmd() {{
+_perla_sanitize_cmd() {
   emulate -L zsh
   local s="$1"
   local tok=""
   local out=""
   local redact_next=0
+  local redact_auth=0
+  local redact_user=0
   local -a parts
-  parts=(${{(z)s}})
-  for tok in "${{parts[@]}}"; do
+  parts=(${(z)s})
+  for tok in "${parts[@]}"; do
+    local tok_low="${tok:l}"
+    if (( redact_auth )); then
+      case "$tok_low" in
+        bearer|basic|token|digest)
+          redact_auth=0
+          redact_next=1
+          continue
+          ;;
+        *)
+          out="$out [REDACTED]"
+          redact_auth=0
+          continue
+          ;;
+      esac
+    fi
+    if (( redact_user )); then
+      redact_user=0
+      if [[ "$tok" == *:* ]]; then
+        out="$out [REDACTED]"
+      else
+        out="$out $tok"
+      fi
+      continue
+    fi
     if (( redact_next )); then
       out="$out [REDACTED]"
       redact_next=0
       continue
     fi
-    local tok_low="${{tok:l}}"
     case "$tok_low" in
       --token|--password|--passwd|--api-key|--apikey|--secret|--client-secret|--auth)
         out="$out $tok"
         redact_next=1
         ;;
       --token=*|--password=*|--passwd=*|--api-key=*|--apikey=*|--secret=*|--client-secret=*|--auth=*)
-        out="$out ${{tok%%=*}}=[REDACTED]"
+        out="$out ${tok%%=*}=[REDACTED]"
+        ;;
+      -u|--user)
+        out="$out $tok"
+        redact_user=1
+        ;;
+      --user=*:*|-u*:*)
+        out="$out ${tok%%:*}=[REDACTED]"
         ;;
       *_key=*|*_token=*|*_secret=*|*_password=*|*_passwd=*|*_pass=*|*_auth=*|auth*=*|key=*|token=*|secret=*|password=*)
-        out="$out ${{tok%%=*}}=[REDACTED]"
+        out="$out ${tok%%=*}=[REDACTED]"
         ;;
-      authorization:*|\\\"authorization:*|\\\'authorization:*)
-        out="$out Authorization:[REDACTED]"
+      authorization:*|\"authorization:*|\'authorization:*|x-api-key:*|\"x-api-key:*|\'x-api-key:*|x-auth-token:*|\"x-auth-token:*|\'x-auth-token:*|cookie:*|\"cookie:*|\'cookie:*)
+        out="$out ${tok%%:*}:[REDACTED]"
+        [[ "$tok" == *: ]] && redact_auth=1
         ;;
       *)
         if [[ "$tok" == "-p" ]]; then
@@ -465,43 +603,44 @@ _perla_sanitize_cmd() {{
         ;;
     esac
   done
-  REPLY="${{out# }}"
-}}
+  REPLY="${out# }"
+}
 
-_perla_detect_git() {{
+_perla_detect_git() {
   local dir="$PWD"
   _PERLA_GIT_REPO=""
   _PERLA_GIT_BRANCH=""
   while [[ -n "$dir" ]]; do
     if [[ -f "$dir/.git/HEAD" ]]; then
-      _PERLA_GIT_REPO="${{dir:t}}"
+      _PERLA_GIT_REPO="${dir:t}"
       local head_line=""
       IFS= read -r head_line < "$dir/.git/HEAD" 2>/dev/null || true
-      if [[ "$head_line" == ref:\\ refs/heads/* ]]; then
-        _PERLA_GIT_BRANCH="${{head_line#ref: refs/heads/}}"
-      elif [[ "$head_line" == ref:\\ * ]]; then
-        _PERLA_GIT_BRANCH="${{head_line##*/}}"
+      if [[ "$head_line" == ref:\ refs/heads/* ]]; then
+        _PERLA_GIT_BRANCH="${head_line#ref: refs/heads/}"
+      elif [[ "$head_line" == ref:\ * ]]; then
+        _PERLA_GIT_BRANCH="${head_line##*/}"
       else
-        _PERLA_GIT_BRANCH="${{head_line[1,8]}}"
+        _PERLA_GIT_BRANCH="${head_line[1,8]}"
       fi
       return 0
     fi
     [[ "$dir" == "/" ]] && break
-    dir="${{dir:h}}"
+    dir="${dir:h}"
   done
-}}
+}
 
-_perla_preexec() {{
+_perla_preexec() {
   _PERLA_LAST_CMD="$1"
-  if [[ -n "${{EPOCHREALTIME:-}}" ]]; then
+  if [[ -n "${EPOCHREALTIME:-}" ]]; then
     _PERLA_CMD_START="$EPOCHREALTIME"
   else
     _PERLA_CMD_START="$SECONDS"
   fi
-}}
+}
 
-_perla_precmd() {{
+_perla_precmd() {
   local _perla_ec=$?
+  local LC_NUMERIC=C
   local _perla_cmd="$_PERLA_LAST_CMD"
   local _perla_start="$_PERLA_CMD_START"
   _PERLA_LAST_CMD=""
@@ -512,17 +651,17 @@ _perla_precmd() {{
 
   local _perla_now=""
   local _perla_dur="0.0"
-  if [[ -n "${{EPOCHREALTIME:-}}" && -n "$_perla_start" ]]; then
+  if [[ -n "${EPOCHREALTIME:-}" && -n "$_perla_start" ]]; then
     _perla_now="$EPOCHREALTIME"
     float _perla_diff=$(( _perla_now - _perla_start ))
     (( _perla_diff < 0 )) && _perla_diff=0
     printf -v _perla_dur '%.3f' "$_perla_diff"
   else
-    _perla_now="${{EPOCHSECONDS:-$SECONDS}}"
+    _perla_now="${EPOCHSECONDS:-$SECONDS}"
     if [[ -n "$_perla_start" ]]; then
       local _perla_int=$(( SECONDS - _perla_start ))
       (( _perla_int < 0 )) && _perla_int=0
-      _perla_dur="${{_perla_int}}.0"
+      _perla_dur="${_perla_int}.0"
     fi
   fi
 
@@ -539,71 +678,172 @@ _perla_precmd() {{
   _perla_json_escape "$_PERLA_GIT_BRANCH"
   local _j_branch="$REPLY"
 
-  local _perla_dir="${{_PERLA_EVENTS_FILE:h}}"
+  local _perla_dir="${_PERLA_EVENTS_FILE:h}"
   [[ -d "$_perla_dir" ]] || mkdir -p -m 700 "$_perla_dir" 2>/dev/null || return $_perla_ec
   if [[ ! -e "$_PERLA_EVENTS_FILE" ]]; then
     (umask 077; : > "$_PERLA_EVENTS_FILE") 2>/dev/null || return $_perla_ec
     chmod 600 "$_PERLA_EVENTS_FILE" 2>/dev/null || true
   fi
 
-  printf '{{"ts":%s,"cmd":"%s","exit_code":%d,"duration_s":%s,"cwd":"%s","repo":"%s","branch":"%s","stderr_tail":"","shell":"zsh"}}\\n' \\
-    "${{_perla_now:-0}}" "$_j_cmd" "$_perla_ec" "$_perla_dur" "$_j_cwd" "$_j_repo" "$_j_branch" \\
+  printf '{"ts":%s,"cmd":"%s","exit_code":%d,"duration_s":%s,"cwd":"%s","repo":"%s","branch":"%s","stderr_tail":"","shell":"zsh"}\n' \
+    "${_perla_now:-0}" "$_j_cmd" "$_perla_ec" "$_perla_dur" "$_j_cwd" "$_j_repo" "$_j_branch" \
     >> "$_PERLA_EVENTS_FILE" 2>/dev/null || true
   return $_perla_ec
-}}
+}
 
 add-zsh-hook preexec _perla_preexec 2>/dev/null || true
 add-zsh-hook precmd _perla_precmd 2>/dev/null || true
 """
 
 
-def generate_bash_hook(events_path: Optional[Path | str] = None) -> str:
-    """Generate a lightweight opt-in bash `DEBUG` trap + `PROMPT_COMMAND` hook (bash 3.2+ compatible)."""
+def generate_zsh_hook(events_path: Optional[Path | str] = None) -> str:
+    """Generate a lightweight opt-in zsh `preexec`/`precmd` hook script (<2ms overhead)."""
     target = str(Path(events_path).expanduser() if events_path is not None else DEFAULT_SHELL_EVENTS_PATH)
     q_target = _sh_single_quote(target)
-    return f"""# Perla Universal Terminal Hook (bash) — opt-in, bash 3.2+ compatible, <2ms overhead
-if [[ -n "${{_PERLA_SHELL_HOOK_LOADED:-}}" ]]; then
+    return _ZSH_HOOK_TEMPLATE.replace("__PERLA_EVENTS_FILE__", q_target)
+
+
+_BASH_HOOK_TEMPLATE = r"""# Perla Universal Terminal Hook (bash) — opt-in, bash 3.2+ compatible, <2ms overhead
+if [[ -n "${_PERLA_SHELL_HOOK_LOADED:-}" ]]; then
   return 0 2>/dev/null || exit 0
 fi
 _PERLA_SHELL_HOOK_LOADED=1
 
-_PERLA_EVENTS_FILE={q_target}
+_PERLA_EVENTS_FILE=__PERLA_EVENTS_FILE__
 _PERLA_LAST_CMD=""
 _PERLA_CMD_START=""
 _PERLA_IN_PROMPT=0
 
-_perla_json_escape() {{
+_perla_json_escape() {
   local s="$1"
-  s="${{s//\\\\/\\\\\\\\}}"
-  s="${{s//\\"/\\\\\\"}}"
-  s="${{s//$'\n'/\\\\n}}"
-  s="${{s//$'\r'/\\\\r}}"
-  s="${{s//$'\t'/\\\\t}}"
+  local nl=$'\n'
+  local cr=$'\r'
+  local tab=$'\t'
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$nl/\\n}"
+  s="${s//$cr/\\r}"
+  s="${s//$tab/\\t}"
   _PERLA_JSON_OUT="$s"
-}}
+}
 
-_perla_is_sensitive_cmd() {{
-  local raw="$1"
-  while [[ "$raw" == " "* || "$raw" == $'\t'* ]]; do
-    raw="${{raw#?}}"
+_perla_is_sensitive_cmd() {
+  local s="$1"
+  local nl=$'\n'
+  local cr=$'\r'
+  s="${s//$cr/$nl}"
+  s="${s//&&/$nl}"
+  s="${s//||/$nl}"
+  s="${s//;/$nl}"
+  s="${s//|/$nl}"
+  local seg=""
+  while :; do
+    if [[ "$s" == *"$nl"* ]]; then
+      seg="${s%%"$nl"*}"
+      s="${s#*"$nl"}"
+    else
+      seg="$s"
+      s=""
+    fi
+    while [[ "$seg" == " "* || "$seg" == $'\t'* ]]; do
+      seg="${seg#?}"
+    done
+    while :; do
+      local first_tok="${seg%% *}"
+      if [[ "$first_tok" == [A-Za-z_]*=* && "${first_tok%%=*}" != *[^A-Za-z0-9_]* ]]; then
+        case "$seg" in
+          *" "*) seg="${seg#* }" ;;
+          *) seg=""; break ;;
+        esac
+        while [[ "$seg" == " "* || "$seg" == $'\t'* ]]; do
+          seg="${seg#?}"
+        done
+      else
+        break
+      fi
+    done
+    while :; do
+      case "$seg" in
+        sudo\ *|command\ *|builtin\ *|noglob\ *|nohup\ *|time\ *|env\ *)
+          seg="${seg#* }"
+          while [[ "$seg" == " "* || "$seg" == $'\t'* ]]; do
+            seg="${seg#?}"
+          done
+          ;;
+        *)
+          break
+          ;;
+      esac
+    done
+    case "$seg" in
+      ssh-add|ssh-add\ *|gpg|gpg\ *|gpg2|gpg2\ *|security|security\ *|op|op\ *|vault|vault\ *|export|export\ *|set\ -x*|set\ -*x*|set\ -o\ xtrace*|passwd|passwd\ *|aws\ configure*|gh\ auth\ login*|docker\ login*|npm\ login*|kubectl\ create\ secret*)
+        return 0
+        ;;
+    esac
+    [[ -z "$s" ]] && break
   done
-  raw="${{raw#sudo }}"
-  case "$raw" in
-    ssh-add|ssh-add\\ *|gpg|gpg\\ *|gpg2|gpg2\\ *|security|security\\ *|op|op\\ *|vault|vault\\ *|export|export\\ *|set\\ -x*|set\\ -*x*|set\\ -o\\ xtrace*|passwd|passwd\\ *|aws\\ configure*|gh\\ auth\\ login*|docker\\ login*|npm\\ login*|kubectl\\ create\\ secret*)
-      return 0
-      ;;
-  esac
   return 1
-}}
+}
 
-_perla_sanitize_cmd() {{
+_perla_sanitize_cmd() {
   local s="$1"
   local tok=""
   local out=""
   local redact_next=0
+  local redact_auth=0
+  local redact_user=0
+  local _perla_had_noglob=0
+  case "$-" in
+    *f*) _perla_had_noglob=1 ;;
+  esac
+  set -f
   for tok in $s; do
+    if [[ "$redact_auth" -eq 1 ]]; then
+      case "$tok" in
+        Bearer|bearer|Basic|basic|Token|token|Digest|digest)
+          redact_auth=0
+          redact_next=1
+          continue
+          ;;
+        *\")
+          out="$out [REDACTED]\""
+          redact_auth=0
+          continue
+          ;;
+        *\')
+          out="$out [REDACTED]'"
+          redact_auth=0
+          continue
+          ;;
+        *)
+          out="$out [REDACTED]"
+          redact_auth=0
+          continue
+          ;;
+      esac
+    fi
+    if [[ "$redact_user" -eq 1 ]]; then
+      redact_user=0
+      case "$tok" in
+        *:*)
+          case "$tok" in
+            *\") out="$out [REDACTED]\"" ;;
+            *\') out="$out [REDACTED]'" ;;
+            *) out="$out [REDACTED]" ;;
+          esac
+          ;;
+        *)
+          out="$out $tok"
+          ;;
+      esac
+      continue
+    fi
     if [[ "$redact_next" -eq 1 ]]; then
-      out="$out [REDACTED]"
+      case "$tok" in
+        *\") out="$out [REDACTED]\"" ;;
+        *\') out="$out [REDACTED]'" ;;
+        *) out="$out [REDACTED]" ;;
+      esac
       redact_next=0
       continue
     fi
@@ -613,51 +853,84 @@ _perla_sanitize_cmd() {{
         redact_next=1
         ;;
       --token=*|--password=*|--passwd=*|--api-key=*|--apikey=*|--secret=*|--client-secret=*|-p=*)
-        out="$out ${{tok%%=*}}=[REDACTED]"
+        out="$out ${tok%%=*}=[REDACTED]"
+        ;;
+      -u|--user)
+        out="$out $tok"
+        redact_user=1
+        ;;
+      --user=*:*|-u*:*)
+        out="$out ${tok%%:*}=[REDACTED]"
         ;;
       *_KEY=*|*_TOKEN=*|*_SECRET=*|*_PASSWORD=*|*_PASSWD=*|*_PASS=*|*_AUTH=*|AUTH*=*|*_key=*|*_token=*|*_secret=*|*_password=*)
-        out="$out ${{tok%%=*}}=[REDACTED]"
+        out="$out ${tok%%=*}=[REDACTED]"
         ;;
-      Authorization:*|authorization:*)
-        out="$out Authorization:[REDACTED]"
+      Authorization:*|authorization:*|X-API-Key:*|x-api-key:*|X-Auth-Token:*|x-auth-token:*|Cookie:*|cookie:*)
+        out="$out ${tok%%:*}:[REDACTED]"
+        if [[ "$tok" == *: ]]; then
+          redact_auth=1
+        fi
+        ;;
+      \"Authorization:*|\"authorization:*|\"X-API-Key:*|\"x-api-key:*|\"X-Auth-Token:*|\"x-auth-token:*|\"Cookie:*|\"cookie:*)
+        if [[ "$tok" == *\" && "$tok" != \" ]]; then
+          out="$out ${tok%%:*}:[REDACTED]\""
+        elif [[ "$tok" == *: ]]; then
+          out="$out ${tok%%:*}:"
+          redact_auth=1
+        else
+          out="$out ${tok%%:*}:[REDACTED]"
+          redact_next=1
+        fi
+        ;;
+      \'Authorization:*|\'authorization:*|\'X-API-Key:*|\'x-api-key:*|\'X-Auth-Token:*|\'x-auth-token:*|\'Cookie:*|\'cookie:*)
+        if [[ "$tok" == *\' && "$tok" != \' ]]; then
+          out="$out ${tok%%:*}:[REDACTED]'"
+        elif [[ "$tok" == *: ]]; then
+          out="$out ${tok%%:*}:"
+          redact_auth=1
+        else
+          out="$out ${tok%%:*}:[REDACTED]"
+          redact_next=1
+        fi
         ;;
       *)
         out="$out $tok"
         ;;
     esac
   done
-  _PERLA_CLEAN_OUT="${{out# }}"
-}}
+  [[ "$_perla_had_noglob" -eq 0 ]] && set +f
+  _PERLA_CLEAN_OUT="${out# }"
+}
 
-_perla_detect_git() {{
+_perla_detect_git() {
   local dir="$PWD"
   _PERLA_GIT_REPO=""
   _PERLA_GIT_BRANCH=""
   while [[ -n "$dir" ]]; do
     if [[ -f "$dir/.git/HEAD" ]]; then
-      _PERLA_GIT_REPO="${{dir##*/}}"
+      _PERLA_GIT_REPO="${dir##*/}"
       local head_line=""
       IFS= read -r head_line < "$dir/.git/HEAD" 2>/dev/null || true
       case "$head_line" in
         "ref: refs/heads/"*)
-          _PERLA_GIT_BRANCH="${{head_line#ref: refs/heads/}}"
+          _PERLA_GIT_BRANCH="${head_line#ref: refs/heads/}"
           ;;
         "ref: "*)
-          _PERLA_GIT_BRANCH="${{head_line##*/}}"
+          _PERLA_GIT_BRANCH="${head_line##*/}"
           ;;
         *)
-          _PERLA_GIT_BRANCH="${{head_line:0:8}}"
+          _PERLA_GIT_BRANCH="${head_line:0:8}"
           ;;
       esac
       return 0
     fi
     [[ "$dir" == "/" ]] && break
-    dir="${{dir%/*}}"
+    dir="${dir%/*}"
     [[ -z "$dir" ]] && dir="/"
   done
-}}
+}
 
-_perla_debug_trap() {{
+_perla_debug_trap() {
   [[ "$_PERLA_IN_PROMPT" -eq 1 ]] && return 0
   local cur_cmd="$BASH_COMMAND"
   case "$cur_cmd" in
@@ -667,15 +940,15 @@ _perla_debug_trap() {{
   esac
   if [[ -z "$_PERLA_LAST_CMD" ]]; then
     _PERLA_LAST_CMD="$cur_cmd"
-    if [[ -n "${{EPOCHREALTIME:-}}" ]]; then
+    if [[ -n "${EPOCHREALTIME:-}" ]]; then
       _PERLA_CMD_START="$EPOCHREALTIME"
     else
       _PERLA_CMD_START="$SECONDS"
     fi
   fi
-}}
+}
 
-_perla_prompt_cmd() {{
+_perla_prompt_cmd() {
   local _perla_ec=$?
   _PERLA_IN_PROMPT=1
   local _perla_cmd="$_PERLA_LAST_CMD"
@@ -686,19 +959,19 @@ _perla_prompt_cmd() {{
   if [[ -n "$_perla_cmd" ]] && ! _perla_is_sensitive_cmd "$_perla_cmd"; then
     local _perla_now=""
     local _perla_dur="0"
-    if [[ -n "${{EPOCHREALTIME:-}}" && -n "$_perla_start" ]]; then
+    if [[ -n "${EPOCHREALTIME:-}" && -n "$_perla_start" ]]; then
       _perla_now="$EPOCHREALTIME"
-      local _s_sec="${{_perla_start%%.*}}"
-      local _n_sec="${{_perla_now%%.*}}"
+      local _s_sec="${_perla_start%%.*}"
+      local _n_sec="${_perla_now%%.*}"
       local _diff=$(( _n_sec - _s_sec ))
       (( _diff < 0 )) && _diff=0
-      _perla_dur="${{_diff}}.0"
+      _perla_dur="${_diff}.0"
     else
-      _perla_now="${{EPOCHSECONDS:-$SECONDS}}"
+      _perla_now="${EPOCHSECONDS:-$SECONDS}"
       if [[ -n "$_perla_start" ]]; then
         local _diff=$(( SECONDS - _perla_start ))
         (( _diff < 0 )) && _diff=0
-        _perla_dur="${{_diff}}.0"
+        _perla_dur="${_diff}.0"
       fi
     fi
 
@@ -714,115 +987,133 @@ _perla_prompt_cmd() {{
     _perla_json_escape "$_PERLA_GIT_BRANCH"
     local _j_branch="$_PERLA_JSON_OUT"
 
-    local _perla_dir="${{_PERLA_EVENTS_FILE%/*}}"
+    local _perla_dir="${_PERLA_EVENTS_FILE%/*}"
     if [[ -d "$_perla_dir" ]] || mkdir -p -m 700 "$_perla_dir" 2>/dev/null; then
       if [[ ! -e "$_PERLA_EVENTS_FILE" ]]; then
         (umask 077; : > "$_PERLA_EVENTS_FILE") 2>/dev/null || true
         chmod 600 "$_PERLA_EVENTS_FILE" 2>/dev/null || true
       fi
-      printf '{{"ts":%s,"cmd":"%s","exit_code":%d,"duration_s":%s,"cwd":"%s","repo":"%s","branch":"%s","stderr_tail":"","shell":"bash"}}\\n' \\
-        "${{_perla_now:-0}}" "$_j_cmd" "$_perla_ec" "$_perla_dur" "$_j_cwd" "$_j_repo" "$_j_branch" \\
+      LC_NUMERIC=C printf '{"ts":%s,"cmd":"%s","exit_code":%d,"duration_s":%s,"cwd":"%s","repo":"%s","branch":"%s","stderr_tail":"","shell":"bash"}\n' \
+        "${_perla_now:-0}" "$_j_cmd" "$_perla_ec" "$_perla_dur" "$_j_cwd" "$_j_repo" "$_j_branch" \
         >> "$_PERLA_EVENTS_FILE" 2>/dev/null || true
     fi
   fi
 
+  return $_perla_ec
+}
+
+_perla_prompt_post() {
+  local _perla_ec=$?
   _PERLA_IN_PROMPT=0
   return $_perla_ec
-}}
+}
 
 trap '_perla_debug_trap' DEBUG
-case ";${{PROMPT_COMMAND:-}};" in
+case ";${PROMPT_COMMAND:-};" in
   *";_perla_prompt_cmd;"*) ;;
   *)
-    if [[ -n "${{PROMPT_COMMAND:-}}" ]]; then
-      PROMPT_COMMAND="_perla_prompt_cmd; ${{PROMPT_COMMAND}}"
+    if [[ -n "${PROMPT_COMMAND:-}" ]]; then
+      PROMPT_COMMAND="_perla_prompt_cmd; ${PROMPT_COMMAND}; _perla_prompt_post"
     else
-      PROMPT_COMMAND="_perla_prompt_cmd"
+      PROMPT_COMMAND="_perla_prompt_cmd; _perla_prompt_post"
     fi
     ;;
 esac
 """
 
 
-def generate_powershell_hook(events_path: Optional[Path | str] = None) -> str:
-    """Generate a lightweight opt-in PowerShell `Prompt` wrapper hook."""
+def generate_bash_hook(events_path: Optional[Path | str] = None) -> str:
+    """Generate a lightweight opt-in bash `DEBUG` trap + `PROMPT_COMMAND` hook (bash 3.2+ compatible)."""
     target = str(Path(events_path).expanduser() if events_path is not None else DEFAULT_SHELL_EVENTS_PATH)
-    q_target = _ps_single_quote(target)
-    return f"""# Perla Universal Terminal Hook (PowerShell) — opt-in, pure PowerShell
-if ($global:_PerlaShellHookLoaded) {{ return }}
+    q_target = _sh_single_quote(target)
+    return _BASH_HOOK_TEMPLATE.replace("__PERLA_EVENTS_FILE__", q_target)
+
+
+_POWERSHELL_HOOK_TEMPLATE = r"""# Perla Universal Terminal Hook (PowerShell) — opt-in, pure PowerShell
+if ($global:_PerlaShellHookLoaded) { return }
 $global:_PerlaShellHookLoaded = $true
 
-$global:_PerlaEventsFile = {q_target}
+$global:_PerlaEventsFile = __PERLA_EVENTS_FILE__
 $global:_PerlaLastHistoryId = -1
 $global:_PerlaStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-if (Test-Path Function:\\Prompt) {{
-    $global:_PerlaOrigPrompt = (Get-Item Function:\\Prompt).ScriptBlock
-}} else {{
-    $global:_PerlaOrigPrompt = {{ "PS $($executionContext.SessionState.Path.CurrentLocation)$('>' * ($nestedPromptLevel + 1)) " }}
-}}
+if (Test-Path Function:\Prompt) {
+    $global:_PerlaOrigPrompt = (Get-Item Function:\Prompt).ScriptBlock
+} else {
+    $global:_PerlaOrigPrompt = { "PS $($executionContext.SessionState.Path.CurrentLocation)$('>' * ($nestedPromptLevel + 1)) " }
+}
 
-function global:_PerlaIsSensitiveCmd([string]$Cmd) {{
-    if ([string]::IsNullOrWhiteSpace($Cmd)) {{ return $true }}
-    $trimmed = $Cmd.Trim() -replace '^(?i)sudo\\s+', ''
-    return ($trimmed -match '^(?i)(ssh-add|gpg2?|security|op|vault|export|passwd)(\\s|$)|^(?i)(set\\s+-[a-z]*x|aws\\s+configure|gh\\s+auth\\s+login|docker\\s+login|npm\\s+login|kubectl\\s+create\\s+secret)(\\s|$)')
-}}
+function global:_PerlaIsSensitiveCmd([string]$Cmd) {
+    if ([string]::IsNullOrWhiteSpace($Cmd)) { return $true }
+    $segments = $Cmd -split '(?:\r?\n|&&|\|\||;|\|)'
+    foreach ($seg in $segments) {
+        $trimmed = $seg.Trim()
+        if ([string]::IsNullOrEmpty($trimmed)) { continue }
+        $trimmed = $trimmed -replace '^(?i)(?:(?:sudo|command|builtin|noglob|nohup|time|env)\s+)+', ''
+        if ($trimmed -match '^(?i)(ssh-add|gpg2?|security|op|vault|export|passwd)(\s|$)|^(?i)(set\s+-[a-z]*x|set\s+-o\s+xtrace|aws\s+configure|gh\s+auth\s+login|docker\s+login|npm\s+login|kubectl\s+create\s+secret)(\s|$)') {
+            return $true
+        }
+    }
+    return $false
+}
 
-function global:_PerlaSanitizeCmd([string]$Cmd) {{
+function global:_PerlaSanitizeCmd([string]$Cmd) {
     $out = $Cmd
-    $out = $out -replace '(?i)(^|\\s)([A-Z0-9_]+(?:_KEY|_TOKEN|_SECRET|_PASSWORD|_PASSWD|_PASS|_AUTH)|AUTH[A-Z0-9_]*)=("[^"]*"|''[^'']*''|\\S+)', '$1$2=[REDACTED]'
-    $out = $out -replace '(?i)(^|\\s)(--(?:api[-_]?key|token|password|passwd|secret|client[-_]?secret))(=|\\s+)("[^"]*"|''[^'']*''|\\S+)', '$1$2$3[REDACTED]'
-    $out = $out -replace '(^|\\s)(-p)(=|\\s+)("[^"]*"|''[^'']*''|\\S+)', '$1$2$3[REDACTED]'
-    $out = $out -replace '(?i)(Authorization:\\s*)(?:(?:Bearer|Basic|Token)\\s+)?[^\\s"'';]+', '$1[REDACTED]'
+    $out = $out -replace '(?i)(\$env:[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASS\w*|AUTH)\s*=\s*)(?:"[^"]*"|''[^'']*''|[^\s;]+)', '$1[REDACTED]'
+    $out = $out -replace '(?i)(^|\s)([A-Z0-9_]+(?:_KEY|_TOKEN|_SECRET|_PASSWORD|_PASSWD|_PASS|_AUTH)|AUTH[A-Z0-9_]*)=("[^"]*"|''[^'']*''|\S+)', '$1$2=[REDACTED]'
+    $out = $out -replace '(?i)(^|\s)(--(?:api[-_]?key|token|password|passwd|secret|client[-_]?secret))(=|\s+)("[^"]*"|''[^'']*''|\S+)', '$1$2$3[REDACTED]'
+    $out = $out -replace '(?i)(^|\s)(--user|-u)(=|\s+)("[^":\s]+:[^"]*"|''[^'':\s]+:[^'']*''|[^\s"'':]+:[^\s"'']+)', '$1$2$3[REDACTED]'
+    $out = $out -replace '(^|\s)(-p)(=|\s+)("[^"]*"|''[^'']*''|\S+)', '$1$2$3[REDACTED]'
+    $out = $out -replace '(?i)((?:Authorization|X-API-Key|X-Auth-Token|Cookie):\s*)(?:(?:Bearer|Basic|Token|Digest)\s+)?[^\s"'';]+', '$1[REDACTED]'
     return $out
-}}
+}
 
-function global:_PerlaDetectGit([string]$StartDir) {{
+function global:_PerlaDetectGit([string]$StartDir) {
     $dir = $StartDir
-    while (-not [string]::IsNullOrEmpty($dir)) {{
-        $head = Join-Path $dir '.git\\HEAD'
-        if (Test-Path -LiteralPath $head) {{
+    while (-not [string]::IsNullOrEmpty($dir)) {
+        $head = Join-Path $dir '.git\HEAD'
+        if (Test-Path -LiteralPath $head) {
             $repo = Split-Path -Leaf $dir
             $branch = ''
-            try {{
+            try {
                 $line = (Get-Content -LiteralPath $head -TotalCount 1 -ErrorAction Stop).Trim()
-                if ($line.StartsWith('ref: refs/heads/')) {{
+                if ($line.StartsWith('ref: refs/heads/')) {
                     $branch = $line.Substring(16)
-                }} elseif ($line.StartsWith('ref: ')) {{
+                } elseif ($line.StartsWith('ref: ')) {
                     $branch = $line.Split('/')[-1]
-                }} elseif ($line.Length -ge 8) {{
+                } elseif ($line.Length -ge 8) {
                     $branch = $line.Substring(0, 8)
-                }}
-            }} catch {{}}
-            return @{{ repo = $repo; branch = $branch }}
-        }}
+                }
+            } catch {}
+            return @{ repo = $repo; branch = $branch }
+        }
         $parent = Split-Path -Parent $dir
-        if ($parent -eq $dir) {{ break }}
+        if ($parent -eq $dir) { break }
         $dir = $parent
-    }}
-    return @{{ repo = ''; branch = '' }}
-}}
+    }
+    return @{ repo = ''; branch = '' }
+}
 
-function global:Prompt {{
+function global:Prompt {
     $cmdOk = $?
     $lastExit = $LASTEXITCODE
-    try {{
+    try {
         $hist = Get-History -Count 1 -ErrorAction SilentlyContinue
-        if ($null -ne $hist -and $hist.Id -ne $global:_PerlaLastHistoryId) {{
+        if ($null -ne $hist -and $hist.Id -ne $global:_PerlaLastHistoryId) {
             $global:_PerlaLastHistoryId = $hist.Id
             $rawCmd = [string]$hist.CommandLine
-            if (-not (_PerlaIsSensitiveCmd $rawCmd)) {{
+            if (-not (_PerlaIsSensitiveCmd $rawCmd)) {
                 $cleanCmd = _PerlaSanitizeCmd $rawCmd
-                $ec = if ($null -ne $lastExit -and $lastExit -ne 0) {{ [int]$lastExit }} elseif (-not $cmdOk) {{ 1 }} else {{ 0 }}
+                $ec = if ($cmdOk) { 0 } elseif ($null -ne $lastExit -and $lastExit -ne 0) { [int]$lastExit } else { 1 }
                 $dur = 0.0
-                if ($null -ne $hist.StartExecutionTime -and $null -ne $hist.EndExecutionTime) {{
+                if ($null -ne $hist.StartExecutionTime -and $null -ne $hist.EndExecutionTime) {
                     $dur = [math]::Max(0.0, [math]::Round(($hist.EndExecutionTime - $hist.StartExecutionTime).TotalSeconds, 3))
-                }} else {{
+                } else {
                     $dur = [math]::Round($global:_PerlaStopwatch.Elapsed.TotalSeconds, 3)
-                }}
+                }
                 $cwd = (Get-Location).Path
                 $gitInfo = _PerlaDetectGit $cwd
                 $ts = [math]::Round([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0, 3)
-                $payload = [ordered]@{{
+                $payload = [ordered]@{
                     ts = $ts
                     cmd = $cleanCmd
                     exit_code = $ec
@@ -832,20 +1123,27 @@ function global:Prompt {{
                     branch = $gitInfo.branch
                     stderr_tail = ''
                     shell = 'powershell'
-                }} | ConvertTo-Json -Compress
+                } | ConvertTo-Json -Compress
                 $parentDir = Split-Path -Parent $global:_PerlaEventsFile
-                if (-not (Test-Path -LiteralPath $parentDir)) {{
+                if (-not (Test-Path -LiteralPath $parentDir)) {
                     New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
-                }}
+                }
                 [System.IO.File]::AppendAllText($global:_PerlaEventsFile, $payload + "`n", [System.Text.UTF8Encoding]::new($false))
-            }}
-        }}
-    }} catch {{}}
+            }
+        }
+    } catch {}
     $global:_PerlaStopwatch.Restart()
     $global:LASTEXITCODE = $lastExit
     & $global:_PerlaOrigPrompt
-}}
+}
 """
+
+
+def generate_powershell_hook(events_path: Optional[Path | str] = None) -> str:
+    """Generate a lightweight opt-in PowerShell `Prompt` wrapper hook."""
+    target = str(Path(events_path).expanduser() if events_path is not None else DEFAULT_SHELL_EVENTS_PATH)
+    q_target = _ps_single_quote(target)
+    return _POWERSHELL_HOOK_TEMPLATE.replace("__PERLA_EVENTS_FILE__", q_target)
 
 
 def _detect_default_shell() -> str:
@@ -965,6 +1263,8 @@ def install_shell_hook(
         Path(events_path).expanduser() if events_path is not None else DEFAULT_SHELL_EVENTS_PATH
     )
     target_rc = Path(rc_path).expanduser() if rc_path is not None else _default_rc_path(shell_norm)
+    if target_rc.is_symlink():
+        target_rc = target_rc.resolve(strict=False)
     hook_path = target_hook_dir / _hook_script_filename(shell_norm)
 
     if uninstall:
@@ -1100,9 +1400,14 @@ class ShellEventWatcher:
         self._last_mtime_ns: int = -1
         self._last_size: int = -1
         self._offset: int = 0
+        self._approx_lines: int = 0
 
         if start_at_end:
             self._seek_to_end()
+
+    @property
+    def _rotation_byte_threshold(self) -> int:
+        return max(self.max_events * 256, 32768)
 
     def _seek_to_end(self) -> None:
         with self._lock:
@@ -1112,11 +1417,13 @@ class ShellEventWatcher:
                 self._last_mtime_ns = st.st_mtime_ns
                 self._last_size = st.st_size
                 self._offset = st.st_size
+                self._approx_lines = 0
             except OSError:
                 self._last_inode = -1
                 self._last_mtime_ns = -1
                 self._last_size = -1
                 self._offset = 0
+                self._approx_lines = 0
 
     def _parse_json_line(self, line: str) -> Optional[ShellEvent]:
         clean = (line or "").strip()
@@ -1131,32 +1438,102 @@ class ShellEventWatcher:
         return ShellEvent.from_dict(raw)
 
     def _rotate_if_oversized_locked(self) -> None:
-        """Rotate `events_path` atomically to the last `max_events` valid sanitized lines (`0600`)."""
+        """Rotate `events_path` atomically to the last `max_events` valid sanitized lines (`0600`).
+
+        Concurrency-safe on POSIX: uses `fcntl.flock` on a sibling lockfile AND keeps an open FD
+        on the pre-swap inode to drain any concurrent shell `>>` appends written during `os.replace`.
+        """
         if not self.events_path.is_file():
             return
-        try:
-            raw_lines = self.events_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            return
-        if len(raw_lines) <= self.max_events:
-            return
 
-        sanitized_lines: list[str] = []
-        for raw_line in raw_lines:
-            ev = self._parse_json_line(raw_line)
-            if ev is not None:
-                sanitized_lines.append(json.dumps(ev.to_dict(), ensure_ascii=False))
-        kept = sanitized_lines[-self.max_events :]
-        content = ("\n".join(kept) + "\n") if kept else ""
+        lock_fh = None
+        if fcntl is not None and os.name == "posix":
+            lock_path = self.events_path.with_name(f".{self.events_path.name}.lock")
+            try:
+                fd_lock = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                lock_fh = os.fdopen(fd_lock, "r+b")
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            except OSError:
+                if lock_fh is not None:
+                    try:
+                        lock_fh.close()
+                    except OSError:
+                        pass
+                    lock_fh = None
+
+        old_fd: Optional[int] = None
         try:
+            try:
+                old_fd = os.open(str(self.events_path), os.O_RDONLY)
+            except OSError:
+                return
+
+            chunks: list[bytes] = []
+            while True:
+                buf = os.read(old_fd, 65536)
+                if not buf:
+                    break
+                chunks.append(buf)
+            raw_text = b"".join(chunks).decode("utf-8", errors="replace")
+            raw_lines = raw_text.splitlines()
+            if len(raw_lines) <= self.max_events:
+                self._approx_lines = len(raw_lines)
+                return
+
+            sanitized_lines: list[str] = []
+            for raw_line in raw_lines:
+                ev = self._parse_json_line(raw_line)
+                if ev is not None:
+                    sanitized_lines.append(json.dumps(ev.to_dict(), ensure_ascii=False))
+            kept = sanitized_lines[-self.max_events :]
+            content = ("\n".join(kept) + "\n") if kept else ""
             _atomic_write_text(self.events_path, content, private=True)
+
+            # Drain any lines appended concurrently by shell hooks to the old inode during swap
+            extra_chunks: list[bytes] = []
+            while True:
+                extra_buf = os.read(old_fd, 65536)
+                if not extra_buf:
+                    break
+                extra_chunks.append(extra_buf)
+            extra_lines_appended = 0
+            if extra_chunks:
+                extra_text = b"".join(extra_chunks).decode("utf-8", errors="replace")
+                drained: list[str] = []
+                for raw_extra in extra_text.splitlines():
+                    ev = self._parse_json_line(raw_extra)
+                    if ev is not None:
+                        drained.append(json.dumps(ev.to_dict(), ensure_ascii=False))
+                if drained:
+                    with self.events_path.open("a", encoding="utf-8") as fh:
+                        fh.write("\n".join(drained) + "\n")
+                    _chmod_private_file(self.events_path)
+                    extra_lines_appended = len(drained)
+
             st = self.events_path.stat()
             self._last_inode = st.st_ino
             self._last_mtime_ns = st.st_mtime_ns
             self._last_size = st.st_size
             self._offset = st.st_size
+            self._approx_lines = len(kept) + extra_lines_appended
         except OSError as exc:
             logger.debug("Shell events rotation skipped: %s", exc)
+        finally:
+            if old_fd is not None:
+                try:
+                    os.close(old_fd)
+                except OSError:
+                    pass
+            if lock_fh is not None:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    lock_fh.close()
+                except OSError:
+                    pass
 
     def poll_new_events(self) -> list[ShellEvent]:
         """Incrementally read newly appended shell events with zero-CPU `stat()` fast path."""
@@ -1175,6 +1552,7 @@ class ShellEventWatcher:
 
             if st.st_ino != self._last_inode or st.st_size < self._offset:
                 self._offset = 0
+                self._approx_lines = 0
 
             try:
                 with self.events_path.open("rb") as fh:
@@ -1186,6 +1564,7 @@ class ShellEventWatcher:
             events: list[ShellEvent] = []
             consumed_bytes = 0
             if chunk:
+                self._approx_lines += chunk.count(b"\n")
                 raw_parts = chunk.splitlines(keepends=True)
                 for part in raw_parts:
                     ends_nl = part.endswith(b"\n")
@@ -1207,8 +1586,9 @@ class ShellEventWatcher:
             self._last_mtime_ns = st.st_mtime_ns
             self._last_size = st.st_size
 
-            # Rotate if oversized after returning new events (updates cached stat/offset)
-            self._rotate_if_oversized_locked()
+            # Gate rotation behind byte-size threshold or tracked line count so small polls never re-read byte 0
+            if st.st_size > self._rotation_byte_threshold or self._approx_lines > self.max_events:
+                self._rotate_if_oversized_locked()
             return events
 
     def _read_all_valid_events(self) -> list[ShellEvent]:
@@ -1270,10 +1650,11 @@ class ShellEventWatcher:
                     fh.write(line)
                 _chmod_private_file(self.events_path)
 
-            # Rotate only if line count exceeds max_events
+            # Gate rotation behind byte-size threshold or tracked line count
+            self._approx_lines += 1
             try:
-                raw_lines = self.events_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                if len(raw_lines) > self.max_events:
+                st_sz = self.events_path.stat().st_size
+                if st_sz > self._rotation_byte_threshold or self._approx_lines > self.max_events:
                     self._rotate_if_oversized_locked()
             except OSError:
                 pass

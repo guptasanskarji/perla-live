@@ -704,12 +704,20 @@ class TestConfigHUDAndLivePTYIntegration:
         hud._proc = type("_FakeProc", (), {"stdout": fake_stdout})()  # type: ignore[assignment]
         hud._read_actions()
 
-        assert actions == [
-            ("dictate_toggle", None),
-            ("dictate_toggle", None),
-            ("push_to_talk", None),
-        ]
+        # P3-1: When on_dictate_toggle is set, dictate_toggle does NOT double-invoke on_action
+        assert actions == [("push_to_talk", None)]
         assert len(toggles) == 2
+
+        # Fallback: when on_dictate_toggle is NOT set, dictate_toggle routes to on_action
+        fallback_actions: list[tuple[str, Any]] = []
+        hud_fb = PerlaHUD(
+            tmp_path,
+            enabled=False,
+            on_action=lambda a, v=None: fallback_actions.append((a, v)),
+        )
+        hud_fb._proc = type("_FakeProc", (), {"stdout": io.StringIO('{"action":"dictate_toggle"}\n')})()  # type: ignore[assignment]
+        hud_fb._read_actions()
+        assert fallback_actions == [("dictate_toggle", None)]
 
     def test_windows_hud_dictating_state_and_alt_shift_d_hotkey(self):
         pal = get_state_palette("dictating")
@@ -797,13 +805,22 @@ class TestConfigHUDAndLivePTYIntegration:
         )
         app = PerlaLivePTY(load_config(cfg_path), tmp_path, backend="auto", config_path=cfg_path, headless=True)
         try:
-            # First press starts dictation; second press signals stop_recording_event
+            # P2-2: Pressing toggle twice while still idle cancels _dictate_event cleanly
             app.handle_hud_action("dictate_toggle")
             assert app._dictate_event.is_set() is True
             assert app._dictate_stop_event.is_set() is False
 
             app.handle_hud_action("dictate_toggle")
+            assert app._dictate_event.is_set() is False
+            assert app._dictate_stop_event.is_set() is False
+
+            # When actively listening, second press signals _dictate_stop_event to finish immediately
+            app.dictation._context_fn = lambda: ("Notes", "Draft", "")
+            app.dictation.injector._secure_field_fn = lambda: False
+            assert app.dictation.begin_listening() is True
+            app.handle_hud_action("dictate_toggle")
             assert app._dictate_stop_event.is_set() is True
+            app.dictation.cancel()
 
             # Emergency stop clears dictation cleanly
             app.trigger_stop_now()
@@ -838,3 +855,126 @@ class TestConfigHUDAndLivePTYIntegration:
             assert app.dictation.formatter.llm_timeout_s == 1.5
         finally:
             app.dictation.close()
+
+
+class TestDictationPrincipalSkepticFixes:
+    def test_p1_3_colon_preservation_dictionary_order_and_you_know_guard(self, tmp_path: Path):
+        dict_file = tmp_path / "dict.yaml"
+        dict_file.write_text(
+            "snippets:\n"
+            '  my email: "mailto:dev@example.com"\n'
+            '  base img: "python:alpine"\n',
+            encoding="utf-8",
+        )
+        d = PersonalDictionary(dict_file)
+
+        # Colons in code/identifiers/URLs/snippets NEVER get spaces inserted or `::` collapsed
+        assert strip_fillers_and_clean("docker pull python:alpine", persona="ide_terminal") == "docker pull python:alpine"
+        assert strip_fillers_and_clean("std::vector<int>", persona="ide_terminal") == "std::vector<int>"
+        assert strip_fillers_and_clean("git push origin HEAD:main", persona="ide_terminal") == "git push origin HEAD:main"
+        assert strip_fillers_and_clean("Contact my email for base img", persona="chat", dictionary=d) == (
+            "Contact mailto:dev@example.com for python:alpine"
+        )
+
+        # Tighten "you know" filler: real clauses preserved, parenthetical/hesitation stripped
+        assert strip_fillers_and_clean("You know him well", persona="chat") == "You know him well"
+        assert strip_fillers_and_clean("Only you know the answer", persona="chat") == "Only you know the answer"
+        assert strip_fillers_and_clean("You know, we should ship it", persona="chat") == "We should ship it"
+        assert strip_fillers_and_clean("uh you know we should ship it", persona="chat") == "We should ship it"
+        assert strip_fillers_and_clean("We should ship it, you know", persona="chat") == "We should ship it"
+
+    def test_p1_1_and_p1_2_secure_field_fail_closed_and_windows_vk_return(self, monkeypatch: pytest.MonkeyPatch):
+        import perla.dictation.injector as inj_mod
+
+        # macOS: Carbon HIToolbox fast-path returning True blocks without invoking osascript
+        monkeypatch.setattr(inj_mod, "_check_macos_secure_event_input", lambda: True)
+        assert inj_mod._check_macos_secure_text_field() is True
+
+        # macOS: TimeoutExpired fails closed (returns True)
+        monkeypatch.setattr(inj_mod, "_check_macos_secure_event_input", lambda: False)
+        monkeypatch.setattr(
+            inj_mod.subprocess,
+            "run",
+            lambda *_a, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("osascript", 0.6)),
+        )
+        assert inj_mod._check_macos_secure_text_field() is True
+
+        # Windows: SendMessageTimeoutW with SMTO_ABORTIFHUNG fails closed on timeout (return 0)
+        class _FakeUser32:
+            def __init__(self, sm_ok: int, pwd_val: int) -> None:
+                self.sm_ok = sm_ok
+                self.pwd_val = pwd_val
+                self.flags_seen: list[int] = []
+
+            def GetGUIThreadInfo(self, _tid: int, ptr: Any) -> int:
+                # Set hwndFocus (field index 3 -> offset after cbSize, flags, hwndActive)
+                gti = ptr._obj
+                gti.hwndFocus = 0x1234
+                return 1
+
+            def SendMessageTimeoutW(self, _hwnd: Any, _msg: int, _wp: int, _lp: int, flags: int, _to: int, res_ptr: Any) -> int:
+                self.flags_seen.append(flags)
+                res_ptr._obj.value = self.pwd_val
+                return self.sm_ok
+
+        u_hung = _FakeUser32(sm_ok=0, pwd_val=0)
+        assert inj_mod._check_windows_secure_text_field(user32=u_hung) is True
+        assert u_hung.flags_seen == [inj_mod.SMTO_ABORTIFHUNG]
+
+        u_clear = _FakeUser32(sm_ok=1, pwd_val=0)
+        assert inj_mod._check_windows_secure_text_field(user32=u_clear) is False
+
+        u_pwd = _FakeUser32(sm_ok=1, pwd_val=ord("*"))
+        assert inj_mod._check_windows_secure_text_field(user32=u_pwd) is True
+
+        # P1-2: _windows_send_unicode_text emits VK_RETURN for '\n' and skips '\r'
+        captured_inputs: list[tuple[int, int, int]] = []
+
+        class _FakeSendUser32:
+            def SendInput(self, n: int, arr_ptr: Any, _sz: int) -> int:
+                arr = arr_ptr._obj
+                for i in range(n):
+                    ki = arr[i].union.ki
+                    captured_inputs.append((ki.wVk, ki.wScan, ki.dwFlags))
+                return n
+
+        assert inj_mod._windows_send_unicode_text("a\r\nb", user32=_FakeSendUser32()) is True
+        assert (inj_mod.VK_RETURN, 0, 0) in captured_inputs
+        assert (inj_mod.VK_RETURN, 0, inj_mod.KEYEVENTF_KEYUP) in captured_inputs
+        assert all(scan != 0x000A and scan != 0x000D for _vk, scan, _fl in captured_inputs)
+
+    def test_p2_1_cancel_event_on_timeout_and_p2_2_early_privacy_and_pill_preservation(self):
+        # P2-1: cancel_event is passed to polish_fn and set when timeout fires
+        seen_cancel: list[threading.Event] = []
+
+        def slow_cancellable(_text: str, _prompt: str, *, cancel_event: threading.Event | None = None, **_kw: Any) -> str:
+            assert cancel_event is not None
+            seen_cancel.append(cancel_event)
+            cancel_event.wait(timeout=2.0)
+            return ""
+
+        fmt = DictationFormatter(polish_fn=slow_cancellable, use_llm_cleanup=True, llm_timeout_s=0.08)
+        try:
+            res = fmt.format("hello world", app_name="Slack")
+            assert res.llm_fallback_reason == "timeout"
+            assert seen_cancel and seen_cancel[0].is_set() is True
+        finally:
+            fmt.close()
+
+        # P2-2: begin_listening() blocks early in password manager and preserves Privacy Protected HUD pill
+        hud_calls: list[tuple[str, str]] = []
+        ctrl = DictationController(
+            formatter=DictationFormatter(use_llm_cleanup=False),
+            injector=TextInjector(platform_name="darwin", secure_field_fn=lambda: False),
+            on_state_change=lambda st, title, _sub: hud_calls.append((st, title)),
+            context_fn=lambda: ("1Password", "Vault", ""),
+        )
+        assert ctrl.begin_listening() is False
+        assert ctrl.state == STATE_IDLE
+        assert hud_calls[-1] == ("action", "Perla · Privacy Protected")
+
+        # process_and_inject blocked pill is NOT overwritten by idle in finally:
+        hud_calls.clear()
+        res_blk = ctrl.process_and_inject("secret")
+        assert res_blk.success is False
+        assert hud_calls[-1] == ("action", "Perla · Privacy Protected")

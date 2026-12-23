@@ -2436,9 +2436,19 @@ class PerlaLivePTY:
             return
         self._hud(hud_state, title, subtitle)
 
-    def _dictation_polish_fn(self, raw_text: str, system_prompt: str) -> str:
-        """Lightweight fast LLM polish reusing existing configured Brain / AppleFM (zero new ML models)."""
-        timeout_s = max(0.2, float(self.config.dictation.llm_timeout_s))
+    def _dictation_polish_fn(
+        self,
+        raw_text: str,
+        system_prompt: str,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        timeout_s: Optional[float] = None,
+    ) -> str:
+        """Lightweight fast LLM polish reusing existing configured Brain / AppleFM with shared monotonic deadline."""
+        budget = max(0.2, float(timeout_s if timeout_s is not None else self.config.dictation.llm_timeout_s))
+        deadline = time.monotonic() + budget
+        if cancel_event is not None and cancel_event.is_set():
+            return ""
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": raw_text},
@@ -2457,14 +2467,20 @@ class PerlaLivePTY:
         if not chain:
             return ""
 
-        # Try the first ready fast provider (prefer AppleFM only if already warm on brain)
+        # Enforce one shared monotonic deadline across the entire provider chain
         for provider in chain:
+            if cancel_event is not None and cancel_event.is_set():
+                return ""
+            rem = deadline - time.monotonic()
+            if rem <= 0.05:
+                return ""
             if provider.name == "apple-fm":
                 if self.brain is not None and self.brain._apple_fm_client is not None:
                     try:
                         res = self.brain._apple_fm_client.stream_chat(
                             messages,
-                            timeout=timeout_s,
+                            timeout=rem,
+                            cancel_event=cancel_event,
                         )
                         if res.content and not res.cancelled:
                             return res.content.strip()
@@ -2477,7 +2493,8 @@ class PerlaLivePTY:
                     messages,
                     temperature=0.2,
                     max_tokens=256,
-                    timeout=timeout_s,
+                    timeout=rem,
+                    cancel_event=cancel_event,
                 )
                 if res.content and not res.cancelled:
                     return res.content.strip()
@@ -2491,9 +2508,17 @@ class PerlaLivePTY:
             self._hud("action", "Perla · Dictation Off", "Enable dictation in config.yaml")
             return
 
-        # Second press while dictating finishes recording immediately so text injects right away
-        if self._dictate_event.is_set() or self.dictation.state == "listening":
+        # Second press while actively listening finishes recording immediately so text injects right away
+        if self.dictation.state == "listening":
             self._dictate_stop_event.set()
+            return
+
+        # Second press before the main loop has even started listening cancels the queued toggle cleanly
+        if self._dictate_event.is_set() and self.dictation.state == "idle":
+            self._dictate_event.clear()
+            self._dictate_stop_event.clear()
+            if not self._muted_event.is_set():
+                self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}" · ⌥D dictate')
             return
 
         if self.dictation.is_active:

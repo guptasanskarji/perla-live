@@ -122,6 +122,7 @@ class PerlaHUD:
                 self.on_dictate_toggle()
             except Exception as e:
                 logger.debug("HUD dictate_toggle callback error: %s", e)
+            return
         if self.on_action is None:
             return
         try:

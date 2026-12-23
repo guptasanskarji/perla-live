@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 import threading
@@ -10,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import yaml
 
@@ -392,49 +393,22 @@ _HINGLISH_COMBO_FILLER_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Standalone "you know" filler (guarded so valid questions like "do you know" are NEVER stripped)
-_YOU_KNOW_GUARD_PREV: frozenset[str] = frozenset(
-    {
-        "do",
-        "did",
-        "don't",
-        "dont",
-        "didn't",
-        "didnt",
-        "if",
-        "as",
-        "let",
-        "lets",
-        "let's",
-        "would",
-        "could",
-        "should",
-        "will",
-        "can",
-        "that",
-        "what",
-        "how",
-        "who",
-        "where",
-        "when",
-        "why",
-        "since",
-        "because",
-        "before",
-        "until",
-        "unless",
-        "think",
-        "thought",
-        "hope",
-        "wish",
-        "glad",
-        "know",
-        "kya",
-    }
-)
-_YOU_KNOW_RE = re.compile(
-    r"(?P<prev>[A-Za-z']+)?(?P<sep>[\s,]*)\byou\s+know\b(?P<trail>[\s,]*)",
-    re.IGNORECASE,
+# Strictly parenthetical / hesitation-linked "you know" fillers only (never eats "You know him well" or "Only you know the answer")
+_YOU_KNOW_FILLER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # Parenthetical ", you know," -> ", "
+    (re.compile(r",\s*you\s+know\s*,", re.IGNORECASE), ", "),
+    # Leading "you know, " at start of line/sentence
+    (re.compile(r"(?:^|(?<=\n)|(?<=[.!?]\s))you\s+know,\s+", re.IGNORECASE), ""),
+    # Trailing ", you know" at end of clause/line
+    (re.compile(r",\s*you\s+know(?=[.!?]?(?:$|\n))", re.IGNORECASE), ""),
+    # Directly preceded by an unambiguous hesitation token ("uh you know", "um, you know,")
+    (
+        re.compile(
+            r"(?:^|(?<=[\s,;:\(\[\-—]))(?:u+h+m*|u+m+h*|e+r+m+|h+m+m+)[,\s]+you\s+know(?:\s*,\s*|\s+|$)",
+            re.IGNORECASE,
+        ),
+        " ",
+    ),
 )
 
 # Unambiguous spoken hesitation tokens (never valid English or Hinglish words)
@@ -560,22 +534,11 @@ def _apply_self_correction_to_sentence(sentence: str) -> str:
 
 
 def _strip_you_know_fillers(text: str) -> str:
-    """Remove standalone spoken 'you know' fillers while keeping valid grammar like 'Do you know...'."""
-
-    def _repl(m: re.Match[str]) -> str:
-        prev = (m.group("prev") or "").strip()
-        sep = m.group("sep") or ""
-        trail = m.group("trail") or ""
-        if prev and prev.lower() in _YOU_KNOW_GUARD_PREV and "," not in sep:
-            return m.group(0)
-        # Preserve the preceding word if present; collapse surrounding separator cleanly
-        if prev:
-            if "," in sep and "," in trail:
-                return f"{prev}, "
-            return f"{prev} " if (sep or trail) else prev
-        return ""
-
-    return _YOU_KNOW_RE.sub(_repl, text)
+    """Remove clearly parenthetical/hesitation 'you know' fillers while keeping real clauses intact."""
+    out = text
+    for pat, repl in _YOU_KNOW_FILLER_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
 
 
 def _collapse_stutters(text: str) -> str:
@@ -595,12 +558,13 @@ def _capitalize_sentences(text: str, *, persona: str) -> str:
 
     if persona == "ide_terminal":
         stripped = text.lstrip()
-        # Preserve lowercase code identifiers (`snake_case`, `camelCase`, CLI commands, paths, flags)
+        # Preserve lowercase code identifiers (`snake_case`, `camelCase`, `std::vector`, `python:alpine`, CLI commands, paths, flags)
         first_token = stripped.split()[0] if stripped.split() else ""
         if (
             _CODE_LOWERCASE_START_RE.match(stripped)
             or "_" in first_token
             or "/" in first_token
+            or (":" in first_token and not first_token.endswith(":"))
             or first_token.startswith(("-", ".", "$", "@", "#"))
             or any(c.isupper() for c in first_token[1:])  # camelCase like getUserById
         ):
@@ -610,12 +574,17 @@ def _capitalize_sentences(text: str, *, persona: str) -> str:
     cap_next = True
     for idx, ch in enumerate(chars):
         if cap_next and ch.isalpha():
-            # Only auto-uppercase if the whole token isn't already mixed-case (like iPhone, eBay, camelCase)
+            # Only auto-uppercase if the whole token isn't already mixed-case, snake_case, or colon-qualified (std::vector, python:alpine, mailto:x)
             end = idx
-            while end < len(chars) and (chars[end].isalnum() or chars[end] == "_"):
+            while end < len(chars) and (chars[end].isalnum() or chars[end] in "_:"):
                 end += 1
             token = "".join(chars[idx:end])
-            if not any(c.isupper() for c in token[1:]) and "_" not in token:
+            has_inner_colon = ":" in token and not token.rstrip(":").count(":") == 0 and not token.endswith(":")
+            if (
+                not any(c.isupper() for c in token[1:])
+                and "_" not in token
+                and not has_inner_colon
+            ):
                 chars[idx] = ch.upper()
             cap_next = False
         elif ch in ".!?\n":
@@ -669,31 +638,36 @@ def strip_fillers_and_clean(
         resolved_lines.append(" ".join(p for p in fixed_parts if p))
     cleaned = "\n".join(resolved_lines)
 
-    # 2. Strip Hinglish combo fillers ("matlab um", "matlab uh") and pure hesitations
+    # 2. Strip Hinglish combo fillers ("matlab um", "matlab uh"), parenthetical "you know", and pure hesitations
     cleaned = _HINGLISH_COMBO_FILLER_RE.sub(" ", cleaned)
-    cleaned = _PURE_FILLER_RE.sub(" ", cleaned)
     cleaned = _strip_you_know_fillers(cleaned)
+    cleaned = _PURE_FILLER_RE.sub(" ", cleaned)
 
-    # 3. Clean orphaned punctuation left behind after filler removal
+    # 3. Clean orphaned punctuation left behind after filler removal (preserve `::` and `:cmd`)
     cleaned = re.sub(r"[ \t]+([,.;:!?])", r"\1", cleaned)
-    cleaned = re.sub(r"([,;:])(?:\s*[,;:])+", r"\1", cleaned)
-    cleaned = re.sub(r"(^|\n)\s*[,;:]+\s*", r"\1", cleaned)
-    cleaned = re.sub(r"(?<=[.!?])\s*[,;:]+\s*", " ", cleaned)
+    cleaned = re.sub(r"([,;])(?:\s*[,;])+", r"\1", cleaned)
+    cleaned = re.sub(r"(^|\n)\s*[,;]+\s*", r"\1", cleaned)
+    cleaned = re.sub(r"(?<=[.!?])\s*[,;]+\s*", " ", cleaned)
     cleaned = re.sub(r"[ \t]+", " ", cleaned)
 
     # 4. Collapse accidental word stutters (preserving Hinglish reduplications)
     cleaned = _collapse_stutters(cleaned)
 
-    # 5. Apply personal dictionary & snippets
+    # 5. Punctuation spacing BEFORE dictionary.apply() so dictionary snippets/identifiers are preserved verbatim.
+    # Never insert spaces after `:` in `ide_terminal` or between word/colon tokens (`python:alpine`, `std::vector`, `HEAD:main`, `mailto:dev@example.com`).
+    cleaned = re.sub(r"[ \t]+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"([,;])(?=[A-Za-z])", r"\1 ", cleaned)
+    if norm_persona != "ide_terminal":
+        cleaned = re.sub(r"(?<!\w)(?<!:):(?=[A-Za-z])(?!:)", ": ", cleaned)
+
+    # 6. Apply personal dictionary & snippets (exact replacements preserved untouched)
     if dictionary is not None:
         cleaned = dictionary.apply(cleaned)
 
-    # 6. Final whitespace & punctuation polish
-    cleaned = re.sub(r"[ \t]+([,.;:!?])", r"\1", cleaned)
-    cleaned = re.sub(r"([,;:])(?=[A-Za-z])", r"\1 ", cleaned)
+    # 7. Final horizontal whitespace normalization
     cleaned = "\n".join(re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.split("\n")).strip()
 
-    # 7. Persona-aware capitalization and terminal punctuation
+    # 8. Persona-aware capitalization and terminal punctuation
     cleaned = _capitalize_sentences(cleaned, persona=norm_persona)
 
     if norm_persona in ("email", "docs") and cleaned:
@@ -798,7 +772,7 @@ class DictationFormatter:
     def __init__(
         self,
         dictionary: Optional[PersonalDictionary] = None,
-        polish_fn: Optional[Callable[[str, str], str]] = None,
+        polish_fn: Optional[Callable[..., str]] = None,
         *,
         use_llm_cleanup: bool = True,
         llm_timeout_s: float = 2.5,
@@ -888,10 +862,31 @@ class DictationFormatter:
             )
 
         system_prompt = get_persona_system_prompt(resolved_persona)
+        cancel_event = threading.Event()
+
+        def _invoke_polish() -> str:
+            fn = self.polish_fn
+            assert fn is not None
+            kwargs: dict[str, Any] = {}
+            try:
+                sig = inspect.signature(fn)
+                params = sig.parameters
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if has_var_kw or "cancel_event" in params:
+                    kwargs["cancel_event"] = cancel_event
+                if has_var_kw or "timeout_s" in params:
+                    kwargs["timeout_s"] = self.llm_timeout_s
+            except (TypeError, ValueError):
+                pass
+            if kwargs:
+                return fn(det, system_prompt, **kwargs)
+            return fn(det, system_prompt)
+
         try:
-            future = executor.submit(self.polish_fn, det, system_prompt)
+            future = executor.submit(_invoke_polish)
             polished_raw = future.result(timeout=self.llm_timeout_s)
         except FuturesTimeoutError:
+            cancel_event.set()
             future.cancel()
             logger.debug(
                 "Dictation LLM polish timed out after %.2fs (persona=%s, chars=%d)",

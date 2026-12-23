@@ -23,14 +23,18 @@ from perla.vision.privacy import check_vision_privacy
 
 logger = logging.getLogger(__name__)
 
-# Win32 SendInput constants for Unicode typing and Ctrl+V / Ctrl+Z
+# Win32 SendInput & clipboard constants for Unicode typing and Ctrl+V / Ctrl+Z
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
+VK_RETURN = 0x0D
 VK_CONTROL = 0x11
 VK_V = 0x56
 VK_Z = 0x5A
 EM_GETPASSWORDCHAR = 0x00D2
+SMTO_ABORTIFHUNG = 0x0002
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
 
 
 @dataclass(frozen=True)
@@ -107,8 +111,38 @@ _MACOS_FOCUSED_AX_SCRIPT = (
 )
 
 
+def _check_macos_secure_event_input() -> Optional[bool]:
+    """Fast (<0.1ms) Carbon HIToolbox check (requires zero Accessibility permissions)."""
+    try:
+        hitoolbox = ctypes.CDLL(
+            "/System/Library/Frameworks/Carbon.framework/Frameworks/HIToolbox.framework/HIToolbox"
+        )
+        fn = hitoolbox.IsSecureEventInputEnabled
+        fn.argtypes = []
+        fn.restype = ctypes.c_bool
+        return bool(fn())
+    except Exception:
+        return None
+
+
+_EXPECTED_MACOS_AX_SKIP_MARKERS: tuple[str, ...] = (
+    "not allowed assistive access",
+    "can't get attribute",
+    "can't get value",
+    "can't get first application process",
+    "(-1719)",
+    "(-1728)",
+    "(-1002)",
+    "(-25211)",
+)
+
+
 def _check_macos_secure_text_field(timeout: float = 0.6) -> bool:
-    """Inspect focused macOS AX element via fast osascript; returns True on secure/password field."""
+    """Inspect macOS secure input via Carbon HIToolbox first (<0.1ms), then AX osascript (fail-closed on timeout/crash)."""
+    secure_event = _check_macos_secure_event_input()
+    if secure_event is True:
+        return True
+
     try:
         proc = subprocess.run(
             ["osascript", "-e", _MACOS_FOCUSED_AX_SCRIPT],
@@ -116,28 +150,79 @@ def _check_macos_secure_text_field(timeout: float = 0.6) -> bool:
             text=True,
             timeout=timeout,
         )
-        if proc.returncode != 0:
-            return False
-        raw = (proc.stdout or "").strip()
-        if not raw:
-            return False
-        parts = raw.split("|")
-        role = parts[0] if len(parts) > 0 else ""
-        subrole = parts[1] if len(parts) > 1 else ""
-        desc = parts[2] if len(parts) > 2 else ""
-        return is_secure_ax_element(role, subrole, desc)
-    except Exception as exc:
-        logger.debug("macOS secure-field AX check skipped: %s", redact_secrets(str(exc)))
+    except subprocess.TimeoutExpired:
+        logger.warning("macOS secure-field AX probe timed out after %.2fs (fail-closed)", timeout)
+        return True
+    except FileNotFoundError:
         return False
+    except Exception as exc:
+        logger.warning(
+            "macOS secure-field AX probe failed unexpectedly (fail-closed): %s",
+            redact_secrets(str(exc)),
+        )
+        return True
 
-
-def _check_windows_secure_text_field() -> bool:
-    """Fast Win32 check via GetGUIThreadInfo + EM_GETPASSWORDCHAR on the focused control."""
-    try:
-        windll = getattr(ctypes, "windll", None)
-        if windll is None:
+    if proc.returncode != 0:
+        err_low = (proc.stderr or "").lower()
+        if any(marker in err_low for marker in _EXPECTED_MACOS_AX_SKIP_MARKERS) or not err_low.strip():
             return False
-        user32 = windll.user32
+        logger.warning(
+            "macOS secure-field AX probe exited with unexpected error rc=%d (fail-closed): %s",
+            proc.returncode,
+            redact_secrets((proc.stderr or "").strip()[:160]),
+        )
+        return True
+
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        return False
+    parts = raw.split("|")
+    role = parts[0] if len(parts) > 0 else ""
+    subrole = parts[1] if len(parts) > 1 else ""
+    desc = parts[2] if len(parts) > 2 else ""
+    return is_secure_ax_element(role, subrole, desc)
+
+
+def _configure_win32_send_message_timeout(user32: Any) -> Any:
+    """Set explicit 64-bit argtypes/restype on `user32.SendMessageTimeoutW`."""
+    try:
+        from ctypes import wintypes
+
+        t_hwnd: Any = wintypes.HWND
+        t_uint: Any = wintypes.UINT
+        t_wparam: Any = wintypes.WPARAM
+        t_lparam: Any = wintypes.LPARAM
+    except Exception:
+        t_hwnd = ctypes.c_void_p
+        t_uint = ctypes.c_uint
+        t_wparam = ctypes.c_size_t
+        t_lparam = ctypes.c_ssize_t
+
+    fn = user32.SendMessageTimeoutW
+    try:
+        fn.argtypes = [
+            t_hwnd,
+            t_uint,
+            t_wparam,
+            t_lparam,
+            t_uint,
+            t_uint,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        fn.restype = ctypes.c_ssize_t
+    except (AttributeError, TypeError):
+        pass
+    return fn
+
+
+def _check_windows_secure_text_field(*, user32: Any = None) -> bool:
+    """Fast Win32 check via GetGUIThreadInfo + SendMessageTimeoutW (SMTO_ABORTIFHUNG, 100ms)."""
+    try:
+        if user32 is None:
+            windll = getattr(ctypes, "windll", None)
+            if windll is None:
+                return False
+            user32 = windll.user32
 
         class _RECT(ctypes.Structure):
             _fields_ = [
@@ -167,11 +252,25 @@ def _check_windows_secure_text_field() -> bool:
         hwnd_focus = gti.hwndFocus
         if not hwnd_focus:
             return False
-        pwd_char = int(user32.SendMessageW(hwnd_focus, EM_GETPASSWORDCHAR, 0, 0))
-        return pwd_char != 0
+
+        send_msg_timeout = _configure_win32_send_message_timeout(user32)
+        result = ctypes.c_size_t(0)
+        ok = send_msg_timeout(
+            hwnd_focus,
+            EM_GETPASSWORDCHAR,
+            0,
+            0,
+            SMTO_ABORTIFHUNG,
+            100,
+            ctypes.byref(result),
+        )
+        if not ok:
+            logger.warning("Windows SendMessageTimeoutW timed out / hung (fail-closed)")
+            return True
+        return result.value != 0
     except Exception as exc:
-        logger.debug("Windows secure-field check skipped: %s", redact_secrets(str(exc)))
-        return False
+        logger.warning("Windows secure-field check failed (fail-closed): %s", redact_secrets(str(exc)))
+        return True
 
 
 def is_secure_text_field(*, platform_name: Optional[str] = None) -> bool:
@@ -279,9 +378,124 @@ def _macos_send_keystroke(key: str, timeout: float = 1.5) -> None:
         raise RuntimeError(f"osascript keystroke failed (rc={proc.returncode}): {err}")
 
 
+def _windows_read_clipboard_win32(*, user32: Any = None, kernel32: Any = None) -> Optional[bytes]:
+    """Read UTF-8 bytes from Win32 clipboard via OpenClipboard / CF_UNICODETEXT (exact, no trailing newline)."""
+    if user32 is None or kernel32 is None:
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return None
+        user32 = user32 or windll.user32
+        kernel32 = kernel32 or windll.kernel32
+
+    try:
+        user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+        user32.OpenClipboard.restype = ctypes.c_int
+        user32.GetClipboardData.argtypes = [ctypes.c_uint]
+        user32.GetClipboardData.restype = ctypes.c_void_p
+        user32.CloseClipboard.argtypes = []
+        user32.CloseClipboard.restype = ctypes.c_int
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalUnlock.restype = ctypes.c_int
+    except (AttributeError, TypeError):
+        pass
+
+    if not user32.OpenClipboard(None):
+        raise RuntimeError("Win32 OpenClipboard failed")
+    try:
+        hmem = user32.GetClipboardData(CF_UNICODETEXT)
+        if not hmem:
+            return b""
+        ptr = kernel32.GlobalLock(hmem)
+        if not ptr:
+            return b""
+        try:
+            text = ctypes.wstring_at(ptr)
+            return text.encode("utf-8")
+        finally:
+            kernel32.GlobalUnlock(hmem)
+    finally:
+        user32.CloseClipboard()
+
+
+def _windows_write_clipboard_win32(
+    data: bytes,
+    *,
+    user32: Any = None,
+    kernel32: Any = None,
+) -> bool:
+    """Write UTF-8 bytes to Win32 clipboard via OpenClipboard / CF_UNICODETEXT."""
+    if user32 is None or kernel32 is None:
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return False
+        user32 = user32 or windll.user32
+        kernel32 = kernel32 or windll.kernel32
+
+    try:
+        user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+        user32.OpenClipboard.restype = ctypes.c_int
+        user32.EmptyClipboard.argtypes = []
+        user32.EmptyClipboard.restype = ctypes.c_int
+        user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+        user32.SetClipboardData.restype = ctypes.c_void_p
+        user32.CloseClipboard.argtypes = []
+        user32.CloseClipboard.restype = ctypes.c_int
+        kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalUnlock.restype = ctypes.c_int
+        kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalFree.restype = ctypes.c_void_p
+    except (AttributeError, TypeError):
+        pass
+
+    text = data.decode("utf-8", errors="replace")
+    raw_u16 = (text + "\x00").encode("utf-16-le")
+
+    if not user32.OpenClipboard(None):
+        raise RuntimeError("Win32 OpenClipboard failed")
+    hmem = None
+    owned_by_system = False
+    try:
+        user32.EmptyClipboard()
+        hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(raw_u16))
+        if not hmem:
+            raise RuntimeError("Win32 GlobalAlloc failed")
+        ptr = kernel32.GlobalLock(hmem)
+        if not ptr:
+            raise RuntimeError("Win32 GlobalLock failed")
+        try:
+            ctypes.memmove(ptr, raw_u16, len(raw_u16))
+        finally:
+            kernel32.GlobalUnlock(hmem)
+        if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
+            raise RuntimeError("Win32 SetClipboardData failed")
+        owned_by_system = True
+        return True
+    finally:
+        if hmem and not owned_by_system:
+            kernel32.GlobalFree(hmem)
+        user32.CloseClipboard()
+
+
 def _windows_read_clipboard(timeout: float = 1.5) -> bytes:
+    win32_res = _windows_read_clipboard_win32()
+    if win32_res is not None:
+        return win32_res
     proc = subprocess.run(
-        ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", "Get-Clipboard -Raw"],
+        [
+            "powershell",
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+            "$v = Get-Clipboard -Raw; if ($null -ne $v) { [Console]::Out.Write($v) }",
+        ],
         capture_output=True,
         timeout=timeout,
         **win_no_window_kwargs(),
@@ -292,6 +506,8 @@ def _windows_read_clipboard(timeout: float = 1.5) -> bytes:
 
 
 def _windows_write_clipboard(data: bytes, timeout: float = 1.5) -> None:
+    if _windows_write_clipboard_win32(data):
+        return
     proc = subprocess.run(
         [
             "powershell",
@@ -299,6 +515,7 @@ def _windows_write_clipboard(data: bytes, timeout: float = 1.5) -> None:
             "-WindowStyle",
             "Hidden",
             "-Command",
+            "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); "
             "$inputText = [Console]::In.ReadToEnd(); Set-Clipboard -Value $inputText",
         ],
         input=data,
@@ -364,9 +581,21 @@ def _build_win32_input_types() -> tuple[Any, Any]:
 
 
 def _windows_send_unicode_text(text: str, *, user32: Any = None) -> bool:
-    """Type Unicode text on Windows via Win32 SendInput (`KEYEVENTF_UNICODE`), handling surrogate pairs."""
-    code_units = encode_utf16_code_units(text)
-    if not code_units:
+    """Type Unicode text on Windows via Win32 SendInput (`KEYEVENTF_UNICODE`), using `VK_RETURN` for newlines."""
+    if not text:
+        return True
+
+    events_spec: list[tuple[int, int, int]] = []  # (wVk, wScan, base_flags)
+    for ch in text:
+        if ch == "\r":
+            continue
+        if ch == "\n":
+            events_spec.append((VK_RETURN, 0, 0))
+            continue
+        for unit in encode_utf16_code_units(ch):
+            events_spec.append((0, unit, KEYEVENTF_UNICODE))
+
+    if not events_spec:
         return True
 
     if user32 is None:
@@ -376,17 +605,17 @@ def _windows_send_unicode_text(text: str, *, user32: Any = None) -> bool:
         user32 = windll.user32
 
     _INPUT, _KEYBDINPUT = _build_win32_input_types()
-    n_events = len(code_units) * 2
+    n_events = len(events_spec) * 2
     arr = (_INPUT * n_events)()
     idx = 0
-    for unit in code_units:
+    for vk, scan, flags in events_spec:
         # Key down
         arr[idx].type = INPUT_KEYBOARD
-        arr[idx].union.ki = _KEYBDINPUT(0, unit, KEYEVENTF_UNICODE, 0, 0)
+        arr[idx].union.ki = _KEYBDINPUT(vk, scan, flags, 0, 0)
         idx += 1
         # Key up
         arr[idx].type = INPUT_KEYBOARD
-        arr[idx].union.ki = _KEYBDINPUT(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0)
+        arr[idx].union.ki = _KEYBDINPUT(vk, scan, flags | KEYEVENTF_KEYUP, 0, 0)
         idx += 1
 
     sent = int(user32.SendInput(n_events, ctypes.byref(arr), ctypes.sizeof(_INPUT)))

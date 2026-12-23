@@ -46,6 +46,7 @@ from perla.actions.calendar_sync import (
 )
 from perla.actions.commands import fetch_weather, search_local_files
 from perla.actions.github_watchdog import GitHubWatchdog
+from perla.actions.shell_hook import ShellEventWatcher
 from perla.brain import BrainTurnResult, StandaloneBrain
 from perla.brain.providers import DEFAULT_SECRETS_PATH, resolve_api_key
 from perla.brain.tools import BrainToolRegistry
@@ -150,8 +151,14 @@ _REMOTE_BLOCKED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "shell_or_command_execution",
         re.compile(
-            r"\b(?:sudo|rm\s+-rf|rm\s+-r|chmod|chown|mkfs|dd\s+if=|bash\s+-c|sh\s+-c|"
-            r"powershell|cmd\.exe|run\s+shell|execute\s+command|terminal\s+command|killall|pkill)\b",
+            r"(?:"
+            r"\b(?:sudo|rm\s+-rf|rm\s+-r|chmod|chown|mkfs|dd\s+if=|"
+            r"rm\b(?:\\\r?\n|[^\n])*?--(?:force|recursive)|"
+            r"(?:bash|sh|zsh|dash|ksh|fish)\b(?:\\\r?\n|[^\n])*\s-[a-zA-Z]*c\b|"
+            r"(?:python3?|node|perl|ruby|osascript)\s+-[a-zA-Z]*[ce]\b|"
+            r"powershell|cmd\.exe|run\s+shell|execute\s+command|terminal\s+command|killall|pkill)\b|"
+            r"\b(?:curl|wget)\b[\s\S]*?\|\s*(?:/\S+/)?(?:sh|bash|zsh|python3?)\b"
+            r")",
             re.IGNORECASE,
         ),
     ),
@@ -252,6 +259,15 @@ _JOB_CANCEL_RE = re.compile(
 _MISSION_CONTROL_RE = re.compile(
     r"^(?:please\s+|perla\s+)?(?:/mission|mission(?:\s+control)?|sessions?\s+card)$",
     re.IGNORECASE,
+)
+_RESET_SESSION_RE = re.compile(
+    r"^(?:please\s+|perla\s+)?"
+    r"(?:/reset_session|reset\s+session|clear\s+session|default\s+session|"
+    r"session\s+reset(?:\s+karo|\s+kar\s+do)?)$",
+    re.IGNORECASE,
+)
+_SLOW_CALLBACK_KINDS: frozenset[str] = frozenset(
+    {"send_to_agy", "explain_terminal_error", "send_terminal_to_agy"}
 )
 
 _AGY_FAILURE_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -1595,6 +1611,87 @@ class AsyncTelegramJobManager:
         log_event("telegram_async_job_promoted", job_id=job.job_id, label=clean_label)
         return (True, ack, "job_ack", job.job_id)
 
+    def submit_async(
+        self,
+        *,
+        chat_id: str,
+        label: str,
+        work_fn: Callable[[threading.Event], None],
+    ) -> tuple[bool, Optional[int], str]:
+        """Dispatch a non-blocking background task immediately (never blocks `_poll_loop`)."""
+        if self._stopped.is_set():
+            return (False, None, "Background job manager is stopping.")
+
+        clean_label = re.sub(r"\s+", " ", redact_secrets((label or "").strip()))[:64] or "callback"
+        with self._lock:
+            if self._stopped.is_set():
+                return (False, None, "Background job manager is stopping.")
+            active_now = sum(1 for j in self._jobs.values() if self._is_live_worker(j))
+            if active_now >= self.max_concurrent:
+                return (
+                    False,
+                    None,
+                    f"Busy ({active_now}/{self.max_concurrent} background jobs active).",
+                )
+            job_id = self._next_id
+            self._next_id += 1
+            job = TelegramAsyncJob(
+                job_id=job_id,
+                chat_id=str(chat_id),
+                label=clean_label,
+                promoted_to_async=True,
+            )
+            job.ack_sent_event.set()
+            self._jobs[job_id] = job
+            self._prune_locked()
+
+        def _worker() -> None:
+            failed = False
+            err_msg = ""
+            try:
+                work_fn(job.cancel_event)
+            except Exception as exc:
+                failed = True
+                err_msg = redact_secrets(str(exc))
+                log_event(
+                    "telegram_async_callback_error",
+                    level="WARNING",
+                    job_id=job.job_id,
+                    error=err_msg,
+                )
+            finally:
+                with job.state_lock:
+                    was_cancelled = job.cancel_event.is_set() or job.status == "cancelled"
+                    if job.finished_mono is None:
+                        job.finished_mono = time.monotonic()
+                    if was_cancelled:
+                        job.status = "cancelled"
+                    elif failed:
+                        job.status = "failed"
+                        job.error = err_msg
+                    else:
+                        job.status = "completed"
+                    job.done_event.set()
+
+        worker = threading.Thread(
+            target=_worker,
+            name=f"perla-tg-cb-{job.job_id}",
+            daemon=True,
+        )
+        with self._lock:
+            if self._stopped.is_set():
+                with job.state_lock:
+                    job.status = "cancelled"
+                    job.cancel_event.set()
+                    job.done_event.set()
+                self._jobs.pop(job.job_id, None)
+                return (False, None, "Background job manager is stopping.")
+            with job.state_lock:
+                job.thread = worker
+            worker.start()
+
+        return (True, job.job_id, "")
+
     def stop(self, timeout: float = 3.0) -> None:
         """Cancel all running jobs and join worker threads cleanly (zero leaked threads)."""
         self._stopped.set()
@@ -1751,6 +1848,8 @@ class TelegramBridge:
         )
         self._active_session_id: Optional[str] = None
         self._callback_handlers: dict[str, Callable[..., Any]] = {}
+        self._slow_callback_kinds: set[str] = set(_SLOW_CALLBACK_KINDS)
+        self._callback_threads: list[threading.Thread] = []
 
     @property
     def client(self) -> Optional[TelegramHTTPClient]:
@@ -1848,12 +1947,20 @@ class TelegramBridge:
     # Interactive Mission Control, Callback Router & HITL Remote Approvals
     # ------------------------------------------------------------------
 
-    def register_callback_handler(self, kind: str, fn: Callable[..., Any]) -> None:
+    def register_callback_handler(
+        self,
+        kind: str,
+        fn: Callable[..., Any],
+        *,
+        slow: bool = False,
+    ) -> None:
         """Register an extensible callback handler for opaque `cb:<nonce>` buttons of type `kind`."""
         clean_kind = re.sub(r"[^A-Za-z0-9_.-]+", "_", (kind or "").strip())[:48]
         if not clean_kind:
             raise ValueError("Callback handler kind must be non-empty.")
         self._callback_handlers[clean_kind] = fn
+        if slow:
+            self._slow_callback_kinds.add(clean_kind)
 
     def _send_api_message(
         self,
@@ -2060,6 +2167,10 @@ class TelegramBridge:
                 ]
             )
 
+        if self._active_session_id:
+            reset_tok = self.approval_broker.register_action("reset_session", {})
+            keyboard.append([{"text": "Reset to Default 🔄", "callback_data": reset_tok}])
+
         diff_tok = self.approval_broker.register_action(
             "git_diff",
             {"repo": "workspace"},
@@ -2103,6 +2214,7 @@ class TelegramBridge:
                 {
                     "filing_id": receipt.filing_id,
                     "tasks": [it.text for it in receipt.code_tasks],
+                    "undo_callback_data": undo_tok,
                 },
                 single_use=True,
             )
@@ -2148,12 +2260,23 @@ class TelegramBridge:
         card_lines.append(f"Expires in {int(round(eff_timeout))}s.")
         card_text = redact_secrets("\n".join(card_lines))
 
-        sent_msg = self._send_api_message(
-            self.allowed_chat_id,
-            card_text,
-            reply_markup=ticket.reply_markup,
-        )
+        try:
+            sent_msg = self._send_api_message(
+                self.allowed_chat_id,
+                card_text,
+                reply_markup=ticket.reply_markup,
+            )
+        except Exception as exc:
+            self.approval_broker.expire_ticket(ticket.nonce)
+            err = redact_secrets(str(exc))
+            log_event("telegram_approval_send_error", level="WARNING", error=err)
+            return (False, f"Failed to send remote approval request: {err}")
+
         sent_msg_id = sent_msg.get("message_id") if isinstance(sent_msg, dict) else None
+        if sent_msg_id is None:
+            self.approval_broker.expire_ticket(ticket.nonce)
+            log_event("telegram_approval_send_empty", level="WARNING")
+            return (False, f"Remote approval failed to deliver card: {ticket.action_label}")
 
         decision = self.approval_broker.wait_for_decision(ticket.nonce, timeout_s=eff_timeout)
         if decision is True:
@@ -2161,14 +2284,15 @@ class TelegramBridge:
         if decision is False:
             return (False, f"Denied remotely: {ticket.action_label}")
 
-        # Expired / timed out — best-effort clear buttons
-        if sent_msg_id is not None:
-            self._edit_api_text(
-                self.allowed_chat_id,
-                int(sent_msg_id),
-                f"{card_text}\n\n⌛ Expired",
-                reply_markup={"inline_keyboard": []},
-            )
+        # Expired / timed out — best-effort clear buttons (avoid duplicate edit 400 error)
+        self.approval_broker.expire_ticket(ticket.nonce)
+        edited = self._edit_api_text(
+            self.allowed_chat_id,
+            int(sent_msg_id),
+            f"{card_text}\n\n⌛ Expired",
+            reply_markup={"inline_keyboard": []},
+        )
+        if not edited:
             self._edit_api_reply_markup(
                 self.allowed_chat_id,
                 int(sent_msg_id),
@@ -2224,6 +2348,10 @@ class TelegramBridge:
                 reply = f"{reply}\n{redact_secrets(summary)}"
             return (f"Switched to {info.title[:32]}", reply, False)
 
+        if kind == "reset_session":
+            self._active_session_id = None
+            return ("Session reset", "Active session reset to default.", False)
+
         if kind == "watch_session":
             sid = str(payload.get("session_id") or "").strip()
             if not sid or self.session_watcher is None:
@@ -2274,6 +2402,73 @@ class TelegramBridge:
 
         return ("Unknown action", f"Unsupported button action: {kind}", False)
 
+    @staticmethod
+    def _build_markup_preserving_siblings(
+        orig_markup: Any,
+        tapped_data: str,
+        *,
+        fallback_undo_cb: str = "",
+    ) -> dict[str, Any]:
+        """Remove ONLY the tapped button while keeping sibling buttons (e.g. Undo) intact."""
+        if isinstance(orig_markup, dict) and isinstance(orig_markup.get("inline_keyboard"), list):
+            new_rows: list[list[dict[str, Any]]] = []
+            for row in orig_markup["inline_keyboard"]:
+                if not isinstance(row, list):
+                    continue
+                kept = [
+                    btn
+                    for btn in row
+                    if isinstance(btn, dict) and str(btn.get("callback_data") or "") != tapped_data
+                ]
+                if kept:
+                    new_rows.append(kept)
+            return {"inline_keyboard": new_rows}
+        if fallback_undo_cb:
+            return {
+                "inline_keyboard": [
+                    [{"text": "Undo Last Filing ↩️", "callback_data": fallback_undo_cb}]
+                ]
+            }
+        return {"inline_keyboard": []}
+
+    def _apply_callback_result(
+        self,
+        *,
+        kind: str,
+        payload: dict[str, Any],
+        tapped_data: str,
+        chat_id: Any,
+        message_id: Any,
+        orig_markup: Any,
+        reply_text: str,
+        clear_buttons: bool,
+    ) -> None:
+        if clear_buttons and message_id is not None:
+            if kind == "send_to_agy":
+                undo_cb = str(payload.get("undo_callback_data") or "").strip()
+                updated_markup = self._build_markup_preserving_siblings(
+                    orig_markup,
+                    tapped_data,
+                    fallback_undo_cb=undo_cb,
+                )
+            else:
+                updated_markup = {"inline_keyboard": []}
+            self._edit_api_reply_markup(
+                chat_id,
+                int(message_id),
+                reply_markup=updated_markup,
+            )
+        if reply_text:
+            self._send_api_message(chat_id, reply_text)
+            self._record_chat_turn(
+                incoming_text=f"[Button: {kind}]",
+                reply_text=reply_text,
+                is_voice=False,
+                route="callback",
+            )
+        self._last_route = "callback"
+        log_event("telegram_callback_handled", kind=kind)
+
     def _handle_callback_query(self, callback_query: dict[str, Any]) -> Optional[str]:
         """Process an authorized Telegram `callback_query` (HITL approval or opaque button)."""
         cb_id = str(callback_query.get("id") or "").strip()
@@ -2285,8 +2480,9 @@ class TelegramBridge:
         chat_id = chat.get("id")
         message_id = msg.get("message_id")
         orig_text = str(msg.get("text") or "").strip()
+        orig_markup = msg.get("reply_markup")
 
-        # 1. HITL Approval callback (`ap:<nonce>:y` / `ap:<nonce>:n`)
+        # 1. HITL Approval callback (`ap:<nonce>:y` / `ap:<nonce>:n`) — always fast & synchronous
         parsed_approval = self.approval_broker.parse_approval_callback(data)
         if parsed_approval is not None:
             nonce, approved = parsed_approval
@@ -2324,6 +2520,60 @@ class TelegramBridge:
             return expired_msg
 
         kind, payload = resolved
+
+        # 2a. Slow LLM/agy callbacks run asynchronously so `_poll_loop` NEVER blocks or deadlocks
+        if kind in self._slow_callback_kinds:
+            self._answer_api_callback(cb_id, text="Working...", show_alert=False)
+
+            def _run_slow_callback(_cancel_ev: Optional[threading.Event] = None) -> None:
+                try:
+                    _toast, reply_text, clear_buttons = self._dispatch_opaque_action(
+                        kind,
+                        payload,
+                        callback_query,
+                    )
+                except Exception as exc:
+                    err = redact_secrets(f"Action '{kind}' failed: {exc}")
+                    log_event("telegram_callback_error", level="WARNING", kind=kind, error=err)
+                    self._send_api_message(chat_id, err)
+                    return
+                self._apply_callback_result(
+                    kind=kind,
+                    payload=payload,
+                    tapped_data=data,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    orig_markup=orig_markup,
+                    reply_text=reply_text,
+                    clear_buttons=clear_buttons,
+                )
+
+            jm = getattr(self, "job_manager", None)
+            if jm is not None and hasattr(jm, "submit_async"):
+                ok_sub, _jid, err_sub = jm.submit_async(
+                    chat_id=str(chat_id if chat_id is not None else self.allowed_chat_id),
+                    label=f"callback:{kind}",
+                    work_fn=_run_slow_callback,
+                )
+                if not ok_sub:
+                    msg_busy = err_sub or "Background worker busy — try again shortly."
+                    self._send_api_message(chat_id, msg_busy)
+                    return msg_busy
+            else:
+                worker = threading.Thread(
+                    target=_run_slow_callback,
+                    name=f"perla-tg-cb-{kind}",
+                    daemon=True,
+                )
+                with self._lock:
+                    self._callback_threads = [t for t in self._callback_threads if t.is_alive()]
+                    self._callback_threads.append(worker)
+                worker.start()
+
+            self._last_route = "callback"
+            return "Working..."
+
+        # 2b. Fast callbacks execute synchronously and crisply
         try:
             toast, reply_text, clear_buttons = self._dispatch_opaque_action(
                 kind,
@@ -2337,22 +2587,16 @@ class TelegramBridge:
             return err
 
         self._answer_api_callback(cb_id, text=toast[:180], show_alert=False)
-        if clear_buttons and message_id is not None:
-            self._edit_api_reply_markup(
-                chat_id,
-                int(message_id),
-                reply_markup={"inline_keyboard": []},
-            )
-        if reply_text:
-            self._send_api_message(chat_id, reply_text)
-            self._record_chat_turn(
-                incoming_text=f"[Button: {kind}]",
-                reply_text=reply_text,
-                is_voice=False,
-                route="callback",
-            )
-        self._last_route = "callback"
-        log_event("telegram_callback_handled", kind=kind)
+        self._apply_callback_result(
+            kind=kind,
+            payload=payload,
+            tapped_data=data,
+            chat_id=chat_id,
+            message_id=message_id,
+            orig_markup=orig_markup,
+            reply_text=reply_text,
+            clear_buttons=clear_buttons,
+        )
         return reply_text or toast
 
     def _get_vision_client(self) -> VisionClient:
@@ -2685,7 +2929,11 @@ class TelegramBridge:
         if job_ctrl is not None:
             return job_ctrl
 
-        # 2c. Interactive Mission Control Card (`/mission`, `mission`, `sessions card`)
+        # 2c. Interactive Mission Control Card (`/mission`, `mission`, `sessions card`) & session reset
+        if _RESET_SESSION_RE.match(clean.strip(" .,!?")):
+            self._active_session_id = None
+            return ("Active session reset to default.", "session")
+
         if _MISSION_CONTROL_RE.match(clean.strip(" .,!?")):
             card_text, markup = self.build_mission_control_card()
             if _reply_markup_out is not None and markup is not None:
@@ -2771,6 +3019,32 @@ class TelegramBridge:
         )
         if plugin_res.matched:
             return (plugin_res.message, "plugin")
+
+        # 5c. Active switched session routing (from Mission Control `[Switch #N]`)
+        active_sid = self._active_session_id
+        if active_sid and self.session_watcher is not None and hasattr(self.session_watcher, "send_prompt"):
+            resolved_sess = (
+                self.session_watcher.resolve_session(active_sid)
+                if hasattr(self.session_watcher, "resolve_session")
+                else True
+            )
+            if resolved_sess is not None:
+                try:
+                    ok_sp, sp_reply = self.session_watcher.send_prompt(
+                        clean,
+                        ref=active_sid,
+                        remote=True,
+                        timeout=self.agy_timeout_seconds,
+                        auto_resume=auto_resume_sessions,
+                        cancel_event=cancel_event,
+                        on_progress=on_progress,
+                    )
+                except TypeError:
+                    ok_sp, sp_reply = self.session_watcher.send_prompt(clean, ref=active_sid)
+                if ok_sp or (sp_reply or "").strip():
+                    return (redact_secrets(str(sp_reply or "")), "session")
+            else:
+                self._active_session_id = None
 
         # 6. Active agy session -> Automatic Free Fallback (Isolated StandaloneBrain)
         llm_reply, llm_route = self._answer_prompt_with_llm(
@@ -3379,6 +3653,12 @@ class TelegramBridge:
                 self.job_manager.stop(timeout=timeout)
             except Exception:
                 pass
+        with self._lock:
+            cb_threads = list(self._callback_threads)
+            self._callback_threads.clear()
+        for cbt in cb_threads:
+            if cbt.is_alive() and cbt is not threading.current_thread():
+                cbt.join(timeout=min(1.0, max(0.1, float(timeout))))
         if (
             self._owns_session_watcher
             and self.session_watcher is not None
@@ -3484,13 +3764,19 @@ def build_bridge_from_config(
     mem = memory or PersonalMemoryManager()
     nt = notes_timers or NotesAndTimersManager()
     owns_brain = brain is None
+    eff_shell_watcher = shell_watcher
+    if eff_shell_watcher is None and getattr(config, "shell_hook", None) is not None and config.shell_hook.enabled:
+        eff_shell_watcher = ShellEventWatcher(
+            config.shell_hook.events_path,
+            max_events=config.shell_hook.max_events,
+        )
     if brain is None:
         safe_tools = BrainToolRegistry(
             memory=mem,
             notes_timers=nt,
             default_city=config.weather.default_city,
             brain_config=config.brain,
-            shell_watcher=shell_watcher,
+            shell_watcher=eff_shell_watcher,
             allowed_tools=REMOTE_SAFE_BRAIN_TOOLS,
         )
         br: StandaloneBrain = StandaloneBrain(

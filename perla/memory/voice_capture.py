@@ -84,7 +84,7 @@ _CLAUSE_CONJUNCTION_SPLIT_RE = re.compile(
     re.IGNORECASE,
 )
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Za-z0-9/])")
-_SOFT_AUR_SPLIT_RE = re.compile(r"\s+\b(?:aur|and)\b\s+", re.IGNORECASE)
+_SOFT_AUR_SPLIT_RE = re.compile(r"\s+\b(aur|and)\b\s+", re.IGNORECASE)
 
 # Classification patterns
 _EXPLICIT_KIND_PREFIX_RE = re.compile(
@@ -174,11 +174,27 @@ def _ensure_vault_dirs(vault_dir: Path) -> Path:
 
 def _atomic_write_private(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    _chmod_dir_private(path.parent)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(content, encoding="utf-8")
-    _chmod_file_private(tmp)
-    os.replace(tmp, path)
-    _chmod_file_private(path)
+    try:
+        if os.name == "posix":
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+        else:
+            tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, path)
+        _chmod_file_private(path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _normalize_tokens(text: str) -> set[str]:
@@ -311,6 +327,7 @@ class CaptureItem:
     topic: str = ""
     deduped: bool = False
     dedupe_source: str = ""  # "daily_vault" | "second_brain" | ""
+    blocked_secret: bool = False
 
 
 @dataclass
@@ -328,27 +345,31 @@ class FilingReceipt:
 
     @property
     def filed_items(self) -> list[CaptureItem]:
-        return [it for it in self.items if not it.deduped]
+        return [it for it in self.items if not it.deduped and not it.blocked_secret]
 
     @property
     def deduped_items(self) -> list[CaptureItem]:
         return [it for it in self.items if it.deduped]
 
     @property
+    def blocked_secret_items(self) -> list[CaptureItem]:
+        return [it for it in self.items if it.blocked_secret]
+
+    @property
     def notes(self) -> list[CaptureItem]:
-        return [it for it in self.items if it.kind == "note" and not it.deduped]
+        return [it for it in self.items if it.kind == "note" and not it.deduped and not it.blocked_secret]
 
     @property
     def todos(self) -> list[CaptureItem]:
-        return [it for it in self.items if it.kind == "todo" and not it.deduped]
+        return [it for it in self.items if it.kind == "todo" and not it.deduped and not it.blocked_secret]
 
     @property
     def facts(self) -> list[CaptureItem]:
-        return [it for it in self.items if it.kind == "fact" and not it.deduped]
+        return [it for it in self.items if it.kind == "fact" and not it.deduped and not it.blocked_secret]
 
     @property
     def code_tasks(self) -> list[CaptureItem]:
-        return [it for it in self.items if it.kind == "code_task" and not it.deduped]
+        return [it for it in self.items if it.kind == "code_task" and not it.deduped and not it.blocked_secret]
 
 
 class VoiceCaptureTriage:
@@ -428,8 +449,12 @@ class VoiceCaptureTriage:
             parts = _SOFT_AUR_SPLIT_RE.split(clause)
             if len(parts) > 1:
                 rebuilt: list[str] = [parts[0].strip()]
-                for nxt in parts[1:]:
-                    nxt_clean = nxt.strip()
+                # Capturing split produces [seg0, conn0, seg1, conn1, seg2, ...]
+                for idx in range(1, len(parts), 2):
+                    conn = parts[idx]
+                    nxt_clean = parts[idx + 1].strip() if idx + 1 < len(parts) else ""
+                    if not nxt_clean:
+                        continue
                     prev = rebuilt[-1]
                     prev_words = len(prev.split())
                     nxt_words = len(nxt_clean.split())
@@ -442,7 +467,7 @@ class VoiceCaptureTriage:
                     if prev_words >= 3 and nxt_words >= 3 and has_cue:
                         rebuilt.append(nxt_clean)
                     else:
-                        rebuilt[-1] = f"{prev} aur {nxt_clean}" if " aur " in clause.lower() else f"{prev} and {nxt_clean}"
+                        rebuilt[-1] = f"{prev} {conn} {nxt_clean}"
                 final.extend(p.strip(" ,;.") for p in rebuilt if p.strip(" ,;."))
             else:
                 cleaned = clause.strip(" ,;")
@@ -683,6 +708,10 @@ class VoiceCaptureTriage:
             seen_in_batch: list[str] = []
 
             for item in items:
+                # Privacy guard BEFORE writing to daily Markdown vault, todos, or personal memory!
+                if contains_sensitive_secret(item.text):
+                    item.blocked_secret = True
+                    continue
                 if self._is_duplicate_in_daily(item.text, existing_bullets) or self._is_duplicate_in_daily(
                     item.text, seen_in_batch
                 ):
@@ -698,7 +727,7 @@ class VoiceCaptureTriage:
             start_marker = f"<!-- perla-filing:{filing_id}:start -->"
             end_marker = f"<!-- perla-filing:{filing_id}:end -->"
 
-            to_file = [it for it in items if not it.deduped]
+            to_file = [it for it in items if not it.deduped and not it.blocked_secret]
             created_todo_ids: list[int] = []
             created_fact_ids: list[int] = []
 
@@ -723,10 +752,10 @@ class VoiceCaptureTriage:
                 new_content = existing_content.rstrip("\n") + "\n" + "\n".join(block_lines)
                 _atomic_write_private(daily_path, new_content)
 
-                # Wire todos -> NotesAndTimersManager
+                # Wire todos -> NotesAndTimersManager (re-checked for secrets)
                 if self.notes_manager is not None:
                     for it in to_file:
-                        if it.kind != "todo":
+                        if it.kind != "todo" or contains_sensitive_secret(it.text):
                             continue
                         todo_label = (
                             f"{it.text} (due: {it.due_label})" if it.due_label else it.text
@@ -741,25 +770,16 @@ class VoiceCaptureTriage:
                         except Exception as exc:
                             logger.debug("VoiceCaptureTriage todo wiring failed: %s", exc)
 
-                # Wire facts -> PersonalMemoryManager
+                # Wire facts -> PersonalMemoryManager using direct created_id (race-free)
                 if self.personal_memory is not None:
                     for it in to_file:
-                        if it.kind != "fact":
-                            continue
-                        if contains_sensitive_secret(it.text):
+                        if it.kind != "fact" or contains_sensitive_secret(it.text):
                             continue
                         try:
-                            before_ids: set[int] = set()
-                            if hasattr(self.personal_memory, "list_facts"):
-                                before_ids = {
-                                    e.id for e in self.personal_memory.list_facts()
-                                }
-                            self.personal_memory.remember(it.text)
-                            if hasattr(self.personal_memory, "list_facts"):
-                                after_entries = self.personal_memory.list_facts()
-                                for entry in after_entries:
-                                    if entry.id not in before_ids:
-                                        created_fact_ids.append(int(entry.id))
+                            res = self.personal_memory.remember(it.text)
+                            created_id = getattr(res, "created_id", None)
+                            if isinstance(created_id, int):
+                                created_fact_ids.append(created_id)
                         except Exception as exc:
                             logger.debug("VoiceCaptureTriage memory wiring failed: %s", exc)
 
@@ -805,6 +825,7 @@ class VoiceCaptureTriage:
             # 1. Remove exact marker block from vault Markdown file
             start_marker = f"<!-- perla-filing:{receipt.filing_id}:start -->"
             end_marker = f"<!-- perla-filing:{receipt.filing_id}:end -->"
+            vault_block_removed = False
             if receipt.vault_file.is_file():
                 try:
                     raw = receipt.vault_file.read_text(encoding="utf-8", errors="replace")
@@ -812,9 +833,11 @@ class VoiceCaptureTriage:
                         r"\n?" + re.escape(start_marker) + r".*?" + re.escape(end_marker) + r"\n?",
                         re.DOTALL,
                     )
-                    updated = pattern.sub("\n", raw)
-                    updated = re.sub(r"\n{3,}", "\n\n", updated).rstrip("\n") + "\n"
-                    _atomic_write_private(receipt.vault_file, updated)
+                    updated, sub_count = pattern.subn("\n", raw)
+                    if sub_count > 0:
+                        vault_block_removed = True
+                        updated = re.sub(r"\n{3,}", "\n\n", updated).rstrip("\n") + "\n"
+                        _atomic_write_private(receipt.vault_file, updated)
                 except OSError as exc:
                     return (False, redact_secrets(f"Vault rollback failed: {exc}"))
 
@@ -846,13 +869,19 @@ class VoiceCaptureTriage:
         log_event(
             "voice_capture_undone",
             filing_id=receipt.filing_id,
-            removed_items=len(receipt.filed_items),
+            vault_block_removed=vault_block_removed,
+            removed_items=len(receipt.filed_items) if vault_block_removed else 0,
             removed_todos=removed_todos,
             removed_facts=removed_facts,
         )
+        vault_part = (
+            f"removed {len(receipt.filed_items)} vault item(s)"
+            if vault_block_removed
+            else "vault block already absent"
+        )
         return (
             True,
-            f"Undone filing `{receipt.filing_id}`: removed {len(receipt.filed_items)} vault item(s)"
+            f"Undone filing `{receipt.filing_id}`: {vault_part}"
             + (f", {removed_todos} todo(s)" if removed_todos else "")
             + (f", {removed_facts} memory fact(s)" if removed_facts else "")
             + ".",
@@ -863,16 +892,26 @@ class VoiceCaptureTriage:
         """Render a concise structured Telegram/voice receipt for a `FilingReceipt`."""
         filed = filing.filed_items
         deduped = filing.deduped_items
+        blocked = filing.blocked_secret_items
         date_str = filing.created_at.strftime("%Y-%m-%d")
 
         if not filing.items:
             return "Capture mein koi actionable item nahi mila."
 
-        if not filed and deduped:
+        if not filed and blocked and not deduped:
             return (
+                f"🔒 Privacy Protected ({date_str})\n"
+                f"• Refused {len(blocked)} sensitive item(s) — passwords, OTPs, PINs ya API keys vault/todos/memory mein save nahi kiye jaate."
+            )
+
+        if not filed and deduped:
+            msg = (
                 f"📥 Vault Checked ({date_str})\n"
                 f"• Skipped {len(deduped)} duplicate(s) already in brain/vault — kuch naya file nahi kiya."
             )
+            if blocked:
+                msg += f"\n• Privacy: refused {len(blocked)} sensitive item(s)."
+            return msg
 
         lines: list[str] = [f"📥 Filed to Vault (`daily/{date_str}.md` · `{filing.filing_id}`):"]
         if filing.notes:
@@ -892,5 +931,9 @@ class VoiceCaptureTriage:
             )
         if deduped:
             lines.append(f"• Deduped: skipped {len(deduped)} duplicate(s) already in brain/vault.")
+        if blocked:
+            lines.append(
+                f"• Privacy: refused {len(blocked)} sensitive item(s) (passwords/OTPs/PINs/API keys)."
+            )
 
         return redact_secrets("\n".join(lines))

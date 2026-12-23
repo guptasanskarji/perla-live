@@ -360,20 +360,41 @@ class TestVaultFilingDedupeUndoAndIntegration:
             assert "Undo Last Filing ↩️" in btn_map
             assert "Send Task to agy 🚀" in btn_map
 
-            # 2. Tap [Send Task to agy 🚀] -> dispatches code task to agy_responder
+            # 2. Tap [Send Task to agy 🚀] -> async non-blocking dispatch + keeps sibling Undo button intact (P0-4, P3-4)
             agy_cb_res = bridge.handle_update(
                 {
                     "update_id": 2,
                     "callback_query": {
                         "id": "cb_send_agy",
                         "from": {"id": 777888},
-                        "message": {"message_id": sent_card["message_id"], "chat": {"id": 777888}},
+                        "message": {
+                            "message_id": sent_card["message_id"],
+                            "chat": {"id": 777888},
+                            "reply_markup": sent_card["reply_markup"],
+                        },
                         "data": btn_map["Send Task to agy 🚀"],
                     },
                 }
             )
-            assert agy_cb_res == "agy queued task successfully"
+            assert agy_cb_res == "Working..."
+            import time as _t
+
+            _deadline = _t.monotonic() + 2.0
+            while _t.monotonic() < _deadline and not any(
+                m["text"] == "agy queued task successfully" for m in api.sent_messages
+            ):
+                _t.sleep(0.02)
+            assert any(m["text"] == "agy queued task successfully" for m in api.sent_messages)
             assert agy_prompts and "telegram callback test" in agy_prompts[0]
+            # P3-4: Sibling [Undo Last Filing ↩️] button must STILL remain in the edited keyboard!
+            assert api.edited_markups
+            remaining_btns = [
+                b["text"]
+                for row in api.edited_markups[-1]["reply_markup"]["inline_keyboard"]
+                for b in row
+            ]
+            assert "Undo Last Filing ↩️" in remaining_btns
+            assert "Send Task to agy 🚀" not in remaining_btns
 
             # 3. Tap [Undo Last Filing ↩️] -> rolls back vault block & todo, clears buttons
             undo_cb_res = bridge.handle_update(
@@ -389,7 +410,7 @@ class TestVaultFilingDedupeUndoAndIntegration:
             )
             assert undo_cb_res is not None and "Undone filing" in undo_cb_res
             assert nt.pending_todo_count() == 0
-            assert len(api.edited_markups) >= 1
+            assert len(api.edited_markups) >= 2
 
             # 4. Direct `/capture` text command works identically
             cap_reply = bridge.handle_update(
@@ -406,3 +427,48 @@ class TestVaultFilingDedupeUndoAndIntegration:
         finally:
             bridge.stop()
             nt.shutdown()
+
+    def test_p1_6_refuses_otp_pin_password_before_vault_todos_memory_and_direct_created_id(self, tmp_path: Path):
+        vault_dir = tmp_path / "vault"
+        mem = PersonalMemoryManager(memory_dir=tmp_path / "mem")
+        nt = NotesAndTimersManager(notes_path=tmp_path / "notes.md", state_path=tmp_path / "tasks.json")
+        triage = VoiceCaptureTriage(vault_dir=vault_dir, notes_manager=nt, personal_memory=mem)
+        ref = datetime(2026, 12, 23, 15, 0, tzinfo=timezone.utc)
+        try:
+            # Sensitive OTP, PIN, and password must NEVER land in vault, todos, or personal memory!
+            receipt = triage.triage_and_file(
+                "Capture: my OTP is 839201, also remind me tomorrow 5pm my bank pin is 9876, "
+                "also yaad rakhna my password is hunter2",
+                now=ref,
+            )
+            assert len(receipt.filed_items) == 0
+            assert len(receipt.blocked_secret_items) == 3
+            assert not receipt.vault_file.exists()
+            assert nt.pending_todo_count() == 0
+            assert mem.count_facts() == 0
+            assert "Privacy Protected" in triage.format_receipt(receipt)
+
+            # Direct created_id returned on MemoryResult
+            mem_res = mem.remember("I prefer dark roast espresso")
+            assert isinstance(mem_res.created_id, int)
+            dup_res = mem.remember("I prefer dark roast espresso")
+            assert dup_res.created_id is None
+        finally:
+            nt.shutdown()
+
+    def test_p2_5_undo_reports_absent_block_and_p3_3_preserves_and_connector(self, tmp_path: Path):
+        triage = VoiceCaptureTriage(vault_dir=tmp_path / "vault")
+        # P3-3: preserves original "and" connector (never rewrites to "aur")
+        clauses = triage._split_clauses_offline("buy bread and butter")
+        assert clauses == ["buy bread and butter"]
+        clauses_hi = triage._split_clauses_offline("chai aur samosa")
+        assert clauses_hi == ["chai aur samosa"]
+
+        # P2-5: undo accurately reports when vault block was already removed
+        ref = datetime(2026, 12, 23, 16, 0, tzinfo=timezone.utc)
+        receipt = triage.triage_and_file("Capture: design notes on local caching", now=ref)
+        assert receipt.vault_file.is_file()
+        receipt.vault_file.write_text("# Manually cleared\n", encoding="utf-8")
+        ok, msg = triage.undo_filing(receipt.filing_id)
+        assert ok is True
+        assert "already absent" in msg.lower()

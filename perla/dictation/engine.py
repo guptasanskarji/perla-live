@@ -158,7 +158,31 @@ class DictationController:
         return ("", "", "")
 
     def begin_listening(self) -> bool:
-        """Transition `idle -> listening` and emit HUD `dictating` state. Returns False if busy/disabled."""
+        """Transition `idle -> listening` after checking privacy/secure-field safety. Returns False if busy/disabled/blocked."""
+        with self._lock:
+            if not self.enabled or self._state != STATE_IDLE or self._in_flight:
+                return False
+
+        # Fail-closed privacy & secure-field check BEFORE listening so private/password windows
+        # never stream live partial transcripts to the HUD bubble.
+        ctx_app, ctx_title, ctx_url = self._read_context()
+        checker = self.injector._secure_field_fn or (
+            lambda: is_secure_text_field(platform_name=self.injector.platform_name)
+        )
+        pre_safety = check_injection_safety(
+            app_name=ctx_app,
+            window_title=ctx_title,
+            tab_url=ctx_url,
+            check_secure_field=True,
+            secure_field_checker=checker,
+        )
+        if not pre_safety.allowed:
+            cat = pre_safety.category or "privacy_blocked"
+            logger.info("Dictation blocked before listening (reason=%s)", cat)
+            log_event("dictation_blocked", stage="begin_listening", reason=cat)
+            self._notify_state("action", "Perla · Privacy Protected", pre_safety.reason)
+            return False
+
         with self._lock:
             if not self.enabled or self._state != STATE_IDLE or self._in_flight:
                 return False
@@ -234,6 +258,7 @@ class DictationController:
             self._in_flight = True
             self._state = STATE_PROCESSING
 
+        preserve_terminal_pill = False
         try:
             clean_raw = (raw_text or "").strip()
             if not clean_raw:
@@ -245,7 +270,10 @@ class DictationController:
 
             # Voice undo command inside dictation mode
             if is_undo_dictation_command(clean_raw):
-                return self.undo_last()
+                undo_res = self.undo_last()
+                if undo_res.success:
+                    preserve_terminal_pill = True
+                return undo_res
 
             if app_name is None and window_title is None and tab_url is None:
                 ctx_app, ctx_title, ctx_url = self._read_context()
@@ -283,6 +311,7 @@ class DictationController:
                     latency_ms=lat_ms,
                 )
                 self._notify_state("action", "Perla · Privacy Protected", pre_safety.reason)
+                preserve_terminal_pill = True
                 return DictationResult(
                     success=False,
                     blocked_reason=cat,
@@ -363,4 +392,5 @@ class DictationController:
             with self._lock:
                 self._in_flight = False
                 self._state = STATE_IDLE
-            self._notify_state("idle", "Perla · Ready", "")
+            if not preserve_terminal_pill:
+                self._notify_state("idle", "Perla · Ready", "")

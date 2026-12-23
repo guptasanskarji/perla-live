@@ -52,6 +52,11 @@ SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"(?:bot)?(?<!\d)\d{8,12}:[A-Za-z0-9_-]{30,}"),
     re.compile(
+        r"\b(?:https?|ftp|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqp)://[^/\s:@]+:[^/\s@]+@",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+    re.compile(
         r"\b(?:api[_-]?key|password|passwd|secret[_-]?key|access[_-]?token|telegram[_-]?bot[_-]?token|google[_-]?calendar[_-]?ics[_-]?url)\s*[:=]\s*['\"]?[^\s'\",;}{]+['\"]?",
         re.IGNORECASE,
     ),
@@ -68,6 +73,17 @@ _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bxox([bp])-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])"), r"xox\1-[REDACTED]"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AKIA[REDACTED]"),
     (re.compile(r"(?:bot)?(?<!\d)\d{8,12}:[A-Za-z0-9_-]{30,}"), "[REDACTED_BOT_TOKEN]"),
+    (
+        re.compile(
+            r"\b(https?|ftp|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqp)://[^/\s:@]+:[^/\s@]+@",
+            re.IGNORECASE,
+        ),
+        r"\1://[REDACTED]@",
+    ),
+    (
+        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+        "[REDACTED_JWT]",
+    ),
     (re.compile(r"(private-)[A-Za-z0-9_-]{8,}", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE), r"\1 [REDACTED]"),
     (

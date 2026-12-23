@@ -937,15 +937,27 @@ class ProactiveScheduler:
             logger.debug("EOD git check skipped: %s", exc)
 
         emitted: list[ProactiveNotification] = []
+        eod_alerts_present = False
+        eod_delivered = False
         for alert in alerts:
+            if alert.kind == "on_eod_uncommitted_git":
+                eod_alerts_present = True
+            tg_delivered = False
+            # Deliver Telegram alert even when laptop Perla is muted (matches check_personal_automations)
+            if self._on_telegram_alert is not None:
+                try:
+                    tg_delivered = bool(self._on_telegram_alert(alert))
+                except Exception as exc:
+                    logger.debug("Event trigger Telegram alert failed: %s", exc)
             note = self._dispatch(alert.kind, alert.title, alert.message)
             if note is not None:
                 emitted.append(note)
-                if self._on_telegram_alert is not None:
-                    try:
-                        self._on_telegram_alert(alert)
-                    except Exception as exc:
-                        logger.debug("Event trigger Telegram alert failed: %s", exc)
+            if alert.kind == "on_eod_uncommitted_git" and (note is not None or tg_delivered):
+                eod_delivered = True
+
+        # Only keep today's EOD git check stamped if at least one channel delivered it
+        if eod_alerts_present and not eod_delivered and hasattr(self.event_triggers, "clear_eod_git_check_date"):
+            self.event_triggers.clear_eod_git_check_date(ref_now.strftime("%Y-%m-%d"))
         return emitted
 
     # ------------------------------------------------------------------

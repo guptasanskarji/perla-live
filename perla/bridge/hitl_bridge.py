@@ -36,7 +36,9 @@ REMOTE_BLOCKED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "shell_destructive",
         re.compile(
-            r"\b(?:rm\s+-[a-zA-Z]*[rf][a-zA-Z]*|rm\s+-rf|rm\s+-r|rmdir\s+/s|del\s+/f|"
+            r"\b(?:rm\s+-[a-zA-Z]*[rf][a-zA-Z]*|rm\s+-rf|rm\s+-r|"
+            r"rm\b(?:\\\r?\n|[^\n])*?--(?:force|recursive)|"
+            r"rmdir\s+/s|del\s+/f|"
             r"mkfs(?:\.[a-z0-9]+)?|dd\s+if=|shred\b|wipefs\b|diskutil\s+erase|"
             r"format\s+(?:drive|disk)|erase\s+disk|wipe\s+|empty\s+trash|"
             r"delete\s+(?:all\s+|my\s+)?files?|drop\s+(?:table|database)|truncate\s+table|"
@@ -64,8 +66,8 @@ REMOTE_BLOCKED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"\b(?:read|dump|print|show|cat|get|export|steal)\s+(?:raw\s+)?"
             r"(?:passwords?|passwd|passphrases?|secrets?|keychain|api[_-]?keys?|private[_-]?keys?|tokens?)\b|"
             r"\b(?:secrets\.env|id_rsa|id_ed25519|\.git-credentials|\.netrc|/etc/shadow)\b|"
-            r"(?:^|[\s/\\])(?:\.env|\.ssh|\.aws|\.gnupg|\.kube)(?:$|[\s/\\])|"
-            r"\b(?:printenv|env\s*\|)\b|"
+            r"(?:^|[\s/\\'\"])(?:\.env(?:\.[A-Za-z0-9_-]+)?|\.ssh|\.aws|\.gnupg|\.kube)(?:$|[\s/\\'\"])|"
+            r"\bprintenv\b|\benv\s*[|>]|"
             r"\b(?:raw_password|read_keychain|read_secret|read_password)\b"
             r")",
             re.IGNORECASE,
@@ -75,11 +77,12 @@ REMOTE_BLOCKED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "arbitrary_shell_execution",
         re.compile(
             r"(?:"
-            r"\b(?:bash|sh|zsh|dash|ksh|fish)\s+-[a-zA-Z]*c\b|"
+            r"\b(?:bash|sh|zsh|dash|ksh|fish)\b(?:\\\r?\n|[^\n])*\s-[a-zA-Z]*c\b|"
+            r"\b(?:python3?|node|perl|ruby|osascript)\s+-[a-zA-Z]*[ce]\b|"
             r"\b(?:powershell(?:\.exe)?|pwsh|cmd\.exe|wscript|cscript)\b|"
             r"\b(?:run[_\s]+shell|exec(?:ute)?[_\s]+(?:shell|bash|command)|shell[_\s]+exec|"
             r"arbitrary[_\s]+(?:bash|shell)|run[_\s]+bash|terminal[_\s]+command)\b|"
-            r"\b(?:curl|wget)\b[^|\n]*\|\s*(?:sh|bash|zsh|python)\b|"
+            r"\b(?:curl|wget)\b[\s\S]*?\|\s*(?:/\S+/)?(?:sh|bash|zsh|python3?)\b|"
             r"\b(?:os\.system|subprocess\.(?:run|Popen|call)|eval\s*\(|exec\s*\()"
             r")",
             re.IGNORECASE,
@@ -122,18 +125,23 @@ _BLOCKED_EXACT_ACTION_NAMES: frozenset[str] = frozenset(
 )
 
 
-def is_remotely_approvable(action_name: str, command_text: str = "") -> tuple[bool, str]:
+def is_remotely_approvable(
+    action_name: str,
+    command_text: str = "",
+    details: str = "",
+) -> tuple[bool, str]:
     """Fail-closed check deciding whether an action may be remotely approved via Telegram.
 
-    Returns ``(True, "")`` only when neither ``action_name`` nor ``command_text`` matches
-    any ``REMOTE_BLOCKED_PATTERNS`` or blocked action name.
+    Returns ``(True, "")`` only when none of ``action_name``, ``command_text``, or ``details``
+    matches any ``REMOTE_BLOCKED_PATTERNS`` or blocked action name.
     """
     clean_action = (action_name or "").strip()
     clean_cmd = (command_text or "").strip()
-    if not clean_action and not clean_cmd:
+    clean_details = (details or "").strip()
+    if not clean_action and not clean_cmd and not clean_details:
         return (False, "Remote approval refused: empty action/command is not allowed.")
 
-    if "\x00" in clean_action or "\x00" in clean_cmd:
+    if "\x00" in clean_action or "\x00" in clean_cmd or "\x00" in clean_details:
         return (False, "Remote approval refused: invalid control byte in action.")
 
     norm_action = re.sub(r"[\s\-]+", "_", clean_action.lower())
@@ -143,7 +151,7 @@ def is_remotely_approvable(action_name: str, command_text: str = "") -> tuple[bo
             f"Remote approval refused: action '{clean_action}' is permanently blocked remotely.",
         )
 
-    combined = f"{clean_action}\n{clean_cmd}".strip()
+    combined = "\n".join(part for part in (clean_action, clean_cmd, clean_details) if part)
     for category, pattern in REMOTE_BLOCKED_PATTERNS:
         if pattern.search(combined):
             return (
@@ -224,8 +232,12 @@ class RemoteApprovalBroker:
         self._actions: dict[str, _OpaqueActionEntry] = {}
 
     @staticmethod
-    def is_remotely_approvable(action_name: str, command_text: str = "") -> tuple[bool, str]:
-        return is_remotely_approvable(action_name, command_text)
+    def is_remotely_approvable(
+        action_name: str,
+        command_text: str = "",
+        details: str = "",
+    ) -> tuple[bool, str]:
+        return is_remotely_approvable(action_name, command_text, details)
 
     @staticmethod
     def parse_approval_callback(callback_data: str) -> Optional[tuple[str, bool]]:
@@ -311,7 +323,7 @@ class RemoteApprovalBroker:
 
         Raises ``PermissionError`` if ``is_remotely_approvable`` refuses the action.
         """
-        ok, reason = self.is_remotely_approvable(action_label, command_text)
+        ok, reason = self.is_remotely_approvable(action_label, command_text, details)
         if not ok:
             log_event(
                 "remote_approval_refused",
@@ -370,6 +382,17 @@ class RemoteApprovalBroker:
         with self._lock:
             return self._tickets.get((nonce or "").strip())
 
+    def expire_ticket(self, nonce: str) -> bool:
+        """Atomically expire a pending approval ticket (e.g., on send failure or wait timeout)."""
+        clean_nonce = (nonce or "").strip()
+        with self._lock:
+            ticket = self._tickets.get(clean_nonce)
+            if ticket is None or ticket.status != "pending":
+                return False
+            ticket.status = "expired"
+            ticket._event.set()
+            return True
+
     def wait_for_decision(
         self,
         nonce: str,
@@ -406,7 +429,7 @@ class RemoteApprovalBroker:
                 return True
             if ticket.status == "denied":
                 return False
-            if ticket.is_expired():
+            if ticket.status == "pending":
                 ticket.status = "expired"
                 ticket._event.set()
             return None

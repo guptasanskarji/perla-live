@@ -1215,8 +1215,17 @@ def main() -> None:
     if args.install_shell_hook or args.uninstall_shell_hook:
         from perla.actions.shell_hook import install_shell_hook
 
+        events_path = None
+        if cfg_path.is_file():
+            try:
+                cfg_for_hook = load_config(str(cfg_path))
+                events_path = cfg_for_hook.shell_hook.events_path
+            except Exception:
+                events_path = None
+
         res = install_shell_hook(
             shell=args.shell,
+            events_path=events_path,
             uninstall=bool(args.uninstall_shell_hook),
         )
         print(res.get("message", ""))
