@@ -416,6 +416,41 @@ class ShellHookConfig:
 
 
 @dataclass
+class MentorConfig:
+    enabled: bool = True
+    db_path: str = "~/.perla/mentor.db"
+    desired_retention: float = 0.90
+    experience_years: int = 5
+    daily_quiz_time: str = "09:30"
+    weekly_report_day: str = "sun"
+    passive_friction_enabled: bool = True
+
+    def __post_init__(self) -> None:
+        self.enabled = True if self.enabled is None else bool(self.enabled)
+        raw_db = str(self.db_path).strip() if self.db_path else ""
+        self.db_path = raw_db if raw_db else "~/.perla/mentor.db"
+        try:
+            r = 0.90 if self.desired_retention is None else float(self.desired_retention)
+            self.desired_retention = max(0.55, min(0.98, r))
+        except (TypeError, ValueError):
+            self.desired_retention = 0.90
+        try:
+            self.experience_years = (
+                5 if self.experience_years is None else max(1, min(30, int(self.experience_years)))
+            )
+        except (TypeError, ValueError):
+            self.experience_years = 5
+        raw_time = str(self.daily_quiz_time or "09:30").strip()
+        self.daily_quiz_time = raw_time if raw_time else "09:30"
+        raw_day = str(self.weekly_report_day or "sun").strip().lower()
+        valid_days = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+        self.weekly_report_day = raw_day if raw_day in valid_days else "sun"
+        self.passive_friction_enabled = (
+            True if self.passive_friction_enabled is None else bool(self.passive_friction_enabled)
+        )
+
+
+@dataclass
 class PerlaConfig:
     wake: WakeConfig = field(default_factory=WakeConfig)
     stt: STTConfig = field(default_factory=STTConfig)
@@ -437,6 +472,7 @@ class PerlaConfig:
     github_watchdog: GitHubWatchdogConfig = field(default_factory=GitHubWatchdogConfig)
     dictation: DictationConfig = field(default_factory=DictationConfig)
     shell_hook: ShellHookConfig = field(default_factory=ShellHookConfig)
+    mentor: MentorConfig = field(default_factory=MentorConfig)
 
 
 def _build_section(cls: type[T], raw: Any) -> T:
@@ -517,5 +553,6 @@ def load_config(path: Optional[str | Path] = None) -> PerlaConfig:
         github_watchdog=_build_section(GitHubWatchdogConfig, raw_data.get("github_watchdog")),
         dictation=_build_section(DictationConfig, raw_data.get("dictation")),
         shell_hook=_build_section(ShellHookConfig, raw_data.get("shell_hook")),
+        mentor=_build_section(MentorConfig, raw_data.get("mentor")),
     )
     return _apply_env_overrides(cfg)

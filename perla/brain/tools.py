@@ -47,6 +47,7 @@ class BrainToolRegistry:
         vision_client: Optional[Any] = None,
         rag_index: Optional[Any] = None,
         shell_watcher: Optional[Any] = None,
+        mentor: Optional[Any] = None,
         browser_guard: Optional[BrowserActionGuard] = None,
         allowed_tools: Optional[frozenset[str] | set[str] | tuple[str, ...]] = None,
     ) -> None:
@@ -57,6 +58,7 @@ class BrainToolRegistry:
         self.vision_client: Optional[Any] = vision_client
         self.rag_index: Optional[Any] = rag_index
         self.shell_watcher: Optional[Any] = shell_watcher
+        self.mentor: Optional[Any] = mentor
         self.allowed_tools: Optional[frozenset[str]] = (
             frozenset(allowed_tools) if allowed_tools is not None else None
         )
@@ -301,6 +303,151 @@ class BrainToolRegistry:
                                 "default": 3,
                             },
                         },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "mentor_get_weak_points",
+                    "description": (
+                        "Return the user's top ranked Senior SWE weak concepts and unresolved misconceptions "
+                        "ordered by composite WeaknessRank (FSRS forgetting + Elo + overconfidence + error frequency)."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "limit": {
+                                "type": "integer",
+                                "description": "Maximum concepts to return (1-15, default 5).",
+                                "default": 5,
+                            },
+                            "pillar": {
+                                "type": "string",
+                                "description": "Optional Senior SWE pillar filter (e.g. 'Database Internals').",
+                            },
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "mentor_log_weak_point",
+                    "description": (
+                        "Persist a specific recurring engineering misconception or weak point for future "
+                        "revision (never store secrets, passwords, OTPs, or API keys)."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "concept_id": {
+                                "type": "string",
+                                "description": "Skill DAG node ID e.g. 'async.cancellation' or 'db.mvcc_isolation'.",
+                            },
+                            "pattern": {
+                                "type": "string",
+                                "description": "Crisp description of the exact misconception or mistake (<=180 chars).",
+                            },
+                            "severity": {
+                                "type": "integer",
+                                "enum": [1, 2, 3],
+                                "default": 2,
+                            },
+                            "create_card": {
+                                "type": "boolean",
+                                "description": "Also create a targeted FSRS-6 revision card due tomorrow.",
+                                "default": True,
+                            },
+                        },
+                        "required": ["concept_id", "pattern"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "mentor_get_due_cards",
+                    "description": (
+                        "Return due FSRS-6 active-recall cards with hints, expected points, memory trick, "
+                        "and interval previews."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "limit": {
+                                "type": "integer",
+                                "description": "Maximum due cards to return (1-15, default 5).",
+                                "default": 5,
+                            },
+                            "pillar": {
+                                "type": "string",
+                                "description": "Optional Senior SWE pillar filter.",
+                            },
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "mentor_record_review",
+                    "description": (
+                        "Record an evaluated active-recall attempt, updating FSRS-6 schedule, Elo mastery, "
+                        "upstream DAG prerequisites, and missed production edge cases."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "card_id": {"type": "integer"},
+                            "rating": {"type": "integer", "enum": [1, 2, 3, 4]},
+                            "hints_used": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0},
+                            "self_confidence": {"type": "integer", "enum": [1, 2, 3, 4]},
+                            "missing_points": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "maxItems": 4,
+                            },
+                            "error_pattern": {"type": "string", "maxLength": 200, "default": ""},
+                            "channel": {
+                                "type": "string",
+                                "enum": ["voice_drill", "voice_study", "telegram_quiz"],
+                                "default": "voice_study",
+                            },
+                        },
+                        "required": ["card_id", "rating"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "mentor_create_card",
+                    "description": (
+                        "Create a new 5-YoE Senior SWE active-recall FSRS-6 card with expected points, "
+                        "mental model, sticky Yaad Rakhne Ka Trick, and Socratic hints."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "concept_id": {"type": "string"},
+                            "prompt": {"type": "string"},
+                            "expected_points": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "mental_model": {"type": "string"},
+                            "memory_trick": {"type": "string", "default": ""},
+                            "hint_1": {"type": "string", "default": ""},
+                            "hint_2": {"type": "string", "default": ""},
+                            "card_type": {
+                                "type": "string",
+                                "enum": ["feynman", "scenario", "debug", "edge_case", "code_roast"],
+                                "default": "scenario",
+                            },
+                            "bloom_level": {"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
+                        },
+                        "required": ["concept_id", "prompt", "expected_points", "mental_model"],
                     },
                 },
             },
@@ -554,6 +701,166 @@ class BrainToolRegistry:
                     entry += f"\n   stderr_tail: {tail}"
                 lines.append(entry)
             return "\n".join(lines)
+
+        if name in (
+            "mentor_get_weak_points",
+            "mentor_log_weak_point",
+            "mentor_get_due_cards",
+            "mentor_record_review",
+            "mentor_create_card",
+        ):
+            from perla.mentor.engine import MentorManager
+
+            mgr = self.mentor if self.mentor is not None else MentorManager()
+            store = mgr.store if hasattr(mgr, "store") else mgr
+
+            if name == "mentor_get_weak_points":
+                try:
+                    limit = max(1, min(15, int(args.get("limit") or 5)))
+                except (TypeError, ValueError):
+                    limit = 5
+                pillar = str(args.get("pillar") or "").strip() or None
+                items = store.get_weak_points(limit=limit, pillar=pillar)
+                if not items:
+                    return "No weak points found."
+                lines = ["Top Senior SWE weak points (ranked by WeaknessRank):"]
+                for idx, item in enumerate(items, start=1):
+                    wps = item.get("weak_points") or []
+                    wp_text = "; ".join(str(w["pattern"]) for w in wps[:2]) if wps else "needs recall"
+                    lines.append(
+                        f"{idx}. {item['concept_id']} [{item['pillar']}] Elo={item['elo_mastery']} "
+                        f"R={int(round(item['retrievability'] * 100))}% rank={item['weakness_rank']} — {wp_text}"
+                    )
+                return "\n".join(lines)
+
+            if name == "mentor_log_weak_point":
+                concept_id = str(args.get("concept_id") or "").strip()
+                pattern = str(args.get("pattern") or "").strip()
+                if not concept_id or not pattern:
+                    return "Both concept_id and pattern are required."
+                try:
+                    severity = max(1, min(3, int(args.get("severity") or 2)))
+                except (TypeError, ValueError):
+                    severity = 2
+                raw_create = args.get("create_card")
+                create_card = True if raw_create is None else bool(raw_create)
+                try:
+                    logged = store.log_weak_point(
+                        concept_id=concept_id,
+                        pattern=pattern,
+                        severity=severity,
+                        create_card=create_card,
+                    )
+                except ValueError as exc:
+                    return str(exc)
+                return (
+                    f"Logged weak point #{logged['id']} on {logged['concept_id']} "
+                    f"(severity={logged['severity']}, occurrences={logged['occurrences']}, "
+                    f"card_id={logged['created_card_id']}): {logged['pattern']}"
+                )
+
+            if name == "mentor_get_due_cards":
+                try:
+                    limit = max(1, min(15, int(args.get("limit") or 5)))
+                except (TypeError, ValueError):
+                    limit = 5
+                pillar = str(args.get("pillar") or "").strip() or None
+                cards = store.get_due_cards(limit=limit, pillar=pillar)
+                if not cards:
+                    return "No FSRS-6 revision cards due right now."
+                lines = [f"Due FSRS-6 cards ({len(cards)}):"]
+                for c in cards:
+                    lines.append(
+                        f"- card#{c['id']} [{c['concept_id']} · L{c['bloom_level']} · Elo {c.get('elo_mastery', 1000)}] "
+                        f"Q: {c['prompt']} | Trick: {c.get('memory_trick', '')}"
+                    )
+                return "\n".join(lines)
+
+            if name == "mentor_record_review":
+                try:
+                    card_id = int(args.get("card_id"))
+                    rating = int(args.get("rating"))
+                except (TypeError, ValueError):
+                    return "Valid integer card_id and rating (1..4) are required."
+                try:
+                    hints_used = max(0, min(3, int(args.get("hints_used") or 0)))
+                except (TypeError, ValueError):
+                    hints_used = 0
+                raw_conf = args.get("self_confidence")
+                self_conf = None
+                if raw_conf is not None:
+                    try:
+                        self_conf = int(raw_conf)
+                    except (TypeError, ValueError):
+                        self_conf = None
+                missing = args.get("missing_points")
+                if isinstance(missing, str):
+                    missing_list = [missing]
+                elif isinstance(missing, list):
+                    missing_list = [str(x) for x in missing if str(x).strip()]
+                else:
+                    missing_list = []
+                error_pattern = str(args.get("error_pattern") or "").strip()
+                channel = str(args.get("channel") or "voice_study").strip()
+                try:
+                    res = store.record_review(
+                        card_id=card_id,
+                        rating=rating,
+                        hints_used=hints_used,
+                        self_confidence=self_conf,
+                        missing_points=missing_list,
+                        error_pattern=error_pattern,
+                        channel=channel,
+                    )
+                except ValueError as exc:
+                    return str(exc)
+                root_gap = (
+                    f", root_gap={res['root_gap_concept_id']}"
+                    if res.get("root_gap_concept_id")
+                    else ""
+                )
+                return (
+                    f"Recorded review for card#{res['card_id']} ({res['concept_id']}): "
+                    f"rating={res['rating']}, next_review={res['next_review_label']}, "
+                    f"elo={res['elo_before']}->{res['elo_after']} ({res['elo_delta']:+.1f}){root_gap}."
+                )
+
+            if name == "mentor_create_card":
+                concept_id = str(args.get("concept_id") or "").strip()
+                prompt = str(args.get("prompt") or "").strip()
+                mental_model = str(args.get("mental_model") or "").strip()
+                expected = args.get("expected_points") or []
+                if isinstance(expected, str):
+                    expected_list = [expected]
+                elif isinstance(expected, list):
+                    expected_list = [str(x) for x in expected if str(x).strip()]
+                else:
+                    expected_list = []
+                if not concept_id or not prompt or not mental_model:
+                    return "concept_id, prompt, and mental_model are required."
+                try:
+                    bloom_level = max(1, min(5, int(args.get("bloom_level") or 3)))
+                except (TypeError, ValueError):
+                    bloom_level = 3
+                try:
+                    card = store.create_card(
+                        concept_id=concept_id,
+                        prompt=prompt,
+                        expected_points=expected_list,
+                        mental_model=mental_model,
+                        memory_trick=str(args.get("memory_trick") or "").strip(),
+                        hint_1=str(args.get("hint_1") or "").strip(),
+                        hint_2=str(args.get("hint_2") or "").strip(),
+                        card_type=str(args.get("card_type") or "scenario").strip(),
+                        bloom_level=bloom_level,
+                        source="study",
+                    )
+                except ValueError as exc:
+                    return str(exc)
+                return (
+                    f"Created FSRS-6 card#{card['id']} on {card['concept_id']} "
+                    f"(type={card['card_type']}, L{card['bloom_level']})."
+                )
 
         if name.startswith("mcp__") and self.mcp_manager is not None:
             if is_browser_tool(name):

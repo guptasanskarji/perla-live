@@ -52,12 +52,13 @@ def build_system_prompt(
     memory: Optional[PersonalMemoryManager] = None,
     memory_enabled: bool = True,
     mode_prefix: str = "",
+    mentor_context: str = "",
     app_name: str = "",
     auto_persona: bool = True,
     max_memory_items: int = 3,
     max_memory_chars: int = 320,
 ) -> str:
-    """Assemble Perla's system prompt with USER.md profile, FTS5 memory recall, and active app persona."""
+    """Assemble Perla's system prompt with USER.md profile, FTS5 memory recall, mentor context, and app persona."""
     parts = [_BASE_PERSONA_PROMPT]
 
     if memory_enabled:
@@ -72,6 +73,9 @@ def build_system_prompt(
             )
             if mem_ctx:
                 parts.append(f"Relevant Personal Memory: {mem_ctx}")
+
+    if mentor_context and mentor_context.strip():
+        parts.append(f"Senior SWE Mentor Context: {mentor_context.strip()}")
 
     if mode_prefix:
         parts.append(f"Active Voice Mode Instruction: {mode_prefix.strip()}")

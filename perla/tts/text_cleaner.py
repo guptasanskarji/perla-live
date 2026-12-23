@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from perla.mentor.prompts import parse_and_strip_mentor_eval
 from perla.utils.modes import VOICE_MODES
 
 _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```", flags=re.MULTILINE)
@@ -307,7 +308,11 @@ def clean_for_speech(text: str, *, apply_lexicon: bool = False) -> str:
     if not text:
         return ""
 
-    out = _FENCED_CODE_RE.sub(" ", text)
+    out, _eval = parse_and_strip_mentor_eval(text)
+    if not out:
+        return ""
+
+    out = _FENCED_CODE_RE.sub(" ", out)
     out = _MD_IMAGE_RE.sub(r"\1", out)
     out = _MD_LINK_RE.sub(r"\1", out)
     out = _INLINE_CODE_RE.sub(r"\1", out)

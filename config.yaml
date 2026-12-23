@@ -319,3 +319,14 @@ shell_hook:
   low_battery_percent: 20
   eod_git_check_hour: 19
   max_events: 200
+
+mentor:
+  # Senior SWE Mentor & Adaptive Mastery Engine (FSRS-6 + 8-pillar Skill DAG + Voice Drill).
+  # Pure Python stdlib backed by local SQLite WAL + FTS5 (~/.perla/mentor.db, 0600 perms).
+  enabled: true
+  db_path: "~/.perla/mentor.db"
+  desired_retention: 0.90
+  experience_years: 5
+  daily_quiz_time: "09:30"
+  weekly_report_day: "sun"
+  passive_friction_enabled: true

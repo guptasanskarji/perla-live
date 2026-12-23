@@ -27,6 +27,7 @@ from perla.brain.tools import BrainToolRegistry
 from perla.config import BrainConfig
 from perla.mcp.client import MCPManager
 from perla.memory.store import PersonalMemoryManager
+from perla.mentor.prompts import parse_and_strip_mentor_eval
 from perla.utils.logging_manager import log_event, redact_secrets
 from perla.utils.notes_timers import NotesAndTimersManager
 
@@ -84,6 +85,7 @@ class StandaloneBrain:
         mcp_manager: Optional[MCPManager] = None,
         rag_index: Optional[Any] = None,
         shell_watcher: Optional[Any] = None,
+        mentor: Optional[Any] = None,
         browser_guard: Optional[BrowserActionGuard] = None,
     ) -> None:
         if config is None:
@@ -94,6 +96,7 @@ class StandaloneBrain:
             self._default_provider_override = provider
         self.memory = memory or PersonalMemoryManager()
         self.notes_timers = notes_timers or NotesAndTimersManager()
+        self.mentor: Optional[Any] = mentor
         self.client = client or OpenAICompatStreamingClient()
         self._apple_fm_client = apple_fm_client
         self.tools = tools or BrainToolRegistry(
@@ -104,6 +107,7 @@ class StandaloneBrain:
             brain_config=self.config,
             rag_index=rag_index,
             shell_watcher=shell_watcher,
+            mentor=self.mentor,
             browser_guard=browser_guard,
         )
         self.session = session or BrainSession(
@@ -175,6 +179,8 @@ class StandaloneBrain:
         on_done: Optional[Callable[[BrainTurnResult], None]] = None,
         cancel_event: Optional[threading.Event] = None,
         mode_prefix: str = "",
+        mentor_context: str = "",
+        mode: str = "",
         app_name: str = "",
         auto_persona: bool = True,
         provider_override: Optional[str] = None,
@@ -205,11 +211,29 @@ class StandaloneBrain:
                 start_ts=t0,
             )
 
+        eff_mentor_context = (mentor_context or "").strip()
+        if not eff_mentor_context and self.mentor is not None:
+            inferred_mode = (mode or "").strip().lower()
+            if not inferred_mode:
+                if mode_prefix.startswith("[Drill Mode:"):
+                    inferred_mode = "drill"
+                elif mode_prefix.startswith("[Study Mode:"):
+                    inferred_mode = "study"
+            try:
+                if self.mentor.should_inject_context(mode=inferred_mode, query=clean_user):
+                    eff_mentor_context = self.mentor.build_mentor_context_snippet(
+                        query=clean_user,
+                        limit=2,
+                    )
+            except Exception as exc:
+                logger.debug("Mentor context build skipped: %s", exc)
+
         system_prompt = build_system_prompt(
             user_query=clean_user,
             memory=self.memory,
             memory_enabled=self.memory_enabled,
             mode_prefix=mode_prefix,
+            mentor_context=eff_mentor_context,
             app_name=app_name,
             auto_persona=auto_persona,
             max_memory_items=self.max_memory_items,
@@ -377,6 +401,11 @@ class StandaloneBrain:
                             on_clause(clause)
 
                 full_text = "".join(final_text_parts).strip()
+                if full_text and "MENTOR_EVAL" in full_text.upper():
+                    if self.mentor is not None and hasattr(self.mentor, "apply_eval_trailer_if_active"):
+                        full_text, _eval_obj = self.mentor.apply_eval_trailer_if_active(full_text)
+                    else:
+                        full_text, _eval_obj = parse_and_strip_mentor_eval(full_text)
                 cancelled_now = bool(cancel_event is not None and cancel_event.is_set())
                 if save_to_session and full_text and not cancelled_now:
                     self.session.append_turn(clean_user, full_text)

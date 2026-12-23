@@ -144,6 +144,11 @@ REMOTE_SAFE_BRAIN_TOOLS: frozenset[str] = frozenset(
         "get_weather",
         "get_current_time",
         "get_last_terminal_event",
+        "mentor_get_weak_points",
+        "mentor_log_weak_point",
+        "mentor_get_due_cards",
+        "mentor_record_review",
+        "mentor_create_card",
     }
 )
 

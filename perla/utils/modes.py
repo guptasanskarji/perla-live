@@ -1,10 +1,12 @@
-"""Voice mode presets for Perla: Normal, Brief (coding), Study (tutor), and Focus (wake-only)."""
+"""Voice mode presets for Perla: Normal, Brief (coding), Study (Senior SWE mentor), Drill, and Focus."""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 from typing import Optional
+
+from perla.mentor.prompts import DRILL_MODE_PREFIX, STUDY_MODE_PREFIX
 
 
 @dataclass(frozen=True)
@@ -51,13 +53,22 @@ VOICE_MODES: dict[str, VoiceModeSpec] = {
     ),
     "study": VoiceModeSpec(
         name="study",
-        label="Study (Tutor)",
-        prompt_prefix=(
-            "[Study Mode: give a full detailed spoken explanation of one concept clearly in simple "
-            "Hinglish/English, then ask 1 short check question based strictly on what you just taught] "
-        ),
+        label="Study (Senior SWE Mentor)",
+        prompt_prefix=STUDY_MODE_PREFIX,
         allow_follow_up=True,
-        spoken_confirmation="Study mode on — ab main poori detail mein bolkar samjhaungi, chalo milke seekhte hain!",
+        spoken_confirmation="Study mode on — ab main 5 YoE Senior SWE mentor style mein simple Hinglish aur memory trick ke saath samjhaungi!",
+        allows_detailed_speech=True,
+        speech_max_sentences=None,
+        speech_max_chars=None,
+        tts_rate="-4%",
+        tts_pitch="-1Hz",
+    ),
+    "drill": VoiceModeSpec(
+        name="drill",
+        label="Drill (Active Recall)",
+        prompt_prefix=DRILL_MODE_PREFIX,
+        allow_follow_up=True,
+        spoken_confirmation="Drill mode on — chalo active recall revision shuru karte hain, bina spoon-feeding ke!",
         allows_detailed_speech=True,
         speech_max_sentences=None,
         speech_max_chars=None,
@@ -86,7 +97,7 @@ _MODE_SWITCH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "normal",
         re.compile(
             r"\b(?:normal\s+mode(?:\s+on)?|default\s+mode|"
-            r"(?:brief|short|coding|study(?:\s+focus)?|focus\s+study|padhai|tutor|focus|deep\s+work)"
+            r"(?:brief|short|coding|study(?:\s+focus)?|focus\s+study|padhai|tutor|drill|revision|quiz|focus|deep\s+work)"
             r"\s+mode\s+(?:off|band(?:\s+karo|\s+kar\s+do)?))\b",
             re.IGNORECASE,
         ),
@@ -95,6 +106,13 @@ _MODE_SWITCH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "brief",
         re.compile(
             r"\b(?:brief|short|coding|concise)\s+mode(?:\s+(?:on|chalu|lagao|laga\s+do|karo|kar\s+do))?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "drill",
+        re.compile(
+            r"\b(?:drill|revision|quiz)\s+mode(?:\s+(?:on|chalu|lagao|laga\s+do|karo|kar\s+do))?\b",
             re.IGNORECASE,
         ),
     ),

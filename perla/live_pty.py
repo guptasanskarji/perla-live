@@ -82,6 +82,7 @@ from perla.gateway.multi_cli import MultiCLIGateway
 from perla.gateway.session_watcher import MultiSessionManager
 from perla.meetings import MeetingCopilot
 from perla.memory import ClipboardMemoryManager, PersonalMemoryManager
+from perla.mentor import MentorManager, parse_and_strip_mentor_eval
 from perla.plugins import PluginManager
 from perla.proactive import SPEAK as PROACTIVE_SPEAK
 from perla.proactive import (
@@ -1388,6 +1389,15 @@ class PerlaLivePTY:
             if config.shell_hook.enabled
             else None
         )
+        self.mentor: Optional[MentorManager] = (
+            MentorManager(
+                db_path=config.mentor.db_path,
+                desired_retention=config.mentor.desired_retention,
+                experience_years=config.mentor.experience_years,
+            )
+            if config.mentor.enabled
+            else None
+        )
         self.brain: Optional[StandaloneBrain] = (
             StandaloneBrain(
                 config=config.brain,
@@ -1399,6 +1409,7 @@ class PerlaLivePTY:
                 max_memory_chars=config.memory.max_context_chars,
                 rag_index=self.rag_index,
                 shell_watcher=self.shell_watcher,
+                mentor=self.mentor,
                 browser_guard=self.browser_guard,
             )
             if self.is_standalone
@@ -3087,6 +3098,13 @@ class PerlaLivePTY:
                 )
                 return
             outgoing = text
+            if self.mentor is not None and self.mentor.should_inject_context(
+                mode=self.modes.name,
+                query=text,
+            ):
+                mentor_ctx = self.mentor.build_mentor_context_snippet(query=text, limit=2)
+                if mentor_ctx:
+                    outgoing = f"{mentor_ctx} {outgoing}"
             if self.config.memory.enabled and self.config.memory.auto_inject:
                 mem_ctx = self.memory.format_memory_context(
                     text,
@@ -3224,7 +3242,10 @@ class PerlaLivePTY:
                         or self._muted_event.is_set()
                     ):
                         return
-                    spoken_clause = speech_cap.accept_clause(clause)
+                    clause_no_eval, _eval = parse_and_strip_mentor_eval(clause)
+                    if not clause_no_eval:
+                        return
+                    spoken_clause = speech_cap.accept_clause(clause_no_eval)
                     if not spoken_clause:
                         if speech_cap.capped and first_clause_seen and not turn_end_emitted:
                             turn_end_emitted = True
@@ -3248,12 +3269,15 @@ class PerlaLivePTY:
                     on_clause=_on_clause,
                     cancel_event=cancel_event,
                     mode_prefix=mode_prefix,
+                    mode=self.modes.name,
                     app_name=app_name,
                     auto_persona=self.config.conversation.auto_persona,
                     provider_override=self.backend,
                 )
                 if res.text or written_tokens:
-                    self._last_written_reply = (res.text or "".join(written_tokens)).strip()
+                    raw_written = (res.text or "".join(written_tokens)).strip()
+                    clean_written, _eval = parse_and_strip_mentor_eval(raw_written)
+                    self._last_written_reply = clean_written
                 if printed_header:
                     with self._stdout_lock:
                         try:
@@ -3548,12 +3572,15 @@ class PerlaLivePTY:
         """Speak cleaned response with zero-disk streaming TTS, 1-clause lookahead & safe barge-in."""
         if self._muted_event.is_set():
             return
-        if self.modes.allows_detailed_speech or _is_protected_spoken_prompt(text):
-            cleaned = clean_for_speech(text)
-        elif record_latency or _has_structured_block(text):
-            cleaned = condense_for_speech(text, mode=self.modes.name)
+        text_no_eval, _eval = parse_and_strip_mentor_eval(text)
+        if not text_no_eval:
+            return
+        if self.modes.allows_detailed_speech or _is_protected_spoken_prompt(text_no_eval):
+            cleaned = clean_for_speech(text_no_eval)
+        elif record_latency or _has_structured_block(text_no_eval):
+            cleaned = condense_for_speech(text_no_eval, mode=self.modes.name)
         else:
-            cleaned = clean_for_speech(text)
+            cleaned = clean_for_speech(text_no_eval)
         if not cleaned:
             return
 
@@ -3875,7 +3902,8 @@ class PerlaLivePTY:
                 or _is_superseded()
             ):
                 return False
-            cleaned = clean_for_speech(clause)
+            clause_no_eval, _eval = parse_and_strip_mentor_eval(clause)
+            cleaned = clean_for_speech(clause_no_eval)
             if not cleaned:
                 return True
 
@@ -4475,6 +4503,16 @@ class PerlaLivePTY:
             if msg and not self._muted_event.is_set():
                 self._enqueue_speech(msg, record_latency=False)
             return True
+
+        if self.mentor is not None:
+            m_matched, m_reply, m_target_mode = self.mentor.handle_mentor_reflex(text)
+            if m_matched:
+                if m_target_mode is not None:
+                    self.set_voice_mode(m_target_mode, announce=False)
+                self._hud("action", "Perla · Senior SWE Mentor", m_reply[:220])
+                if m_reply and not self._muted_event.is_set():
+                    self._enqueue_speech(m_reply, record_latency=False)
+                return True
 
         target_mode, is_mode_query = parse_mode_command(text)
         if is_mode_query:
