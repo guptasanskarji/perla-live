@@ -1,5 +1,14 @@
 """Zero-port remote messaging bridges for Perla ("Perla Anywhere")."""
 
+from perla.bridge.hitl_bridge import (
+    DEFAULT_ACTION_TTL_SECONDS,
+    DEFAULT_APPROVAL_TTL_SECONDS,
+    DEFAULT_MAX_BROKER_ENTRIES,
+    REMOTE_BLOCKED_PATTERNS,
+    ApprovalTicket,
+    RemoteApprovalBroker,
+    is_remotely_approvable,
+)
 from perla.bridge.telegram import (
     DEFAULT_TELEGRAM_CHAT_PATH,
     MAX_INCOMING_DOC_BYTES,
@@ -17,6 +26,7 @@ from perla.bridge.telegram import (
     decode_ogg_to_pcm16k,
     is_agy_failure_response,
     is_allowed_outbound_file,
+    is_authorized_callback,
     is_authorized_chat,
     load_telegram_chat_history,
     parse_outbound_file_request,
@@ -25,11 +35,17 @@ from perla.bridge.telegram import (
 )
 
 __all__ = [
+    "DEFAULT_ACTION_TTL_SECONDS",
+    "DEFAULT_APPROVAL_TTL_SECONDS",
+    "DEFAULT_MAX_BROKER_ENTRIES",
     "DEFAULT_TELEGRAM_CHAT_PATH",
     "MAX_INCOMING_DOC_BYTES",
     "MAX_INCOMING_PHOTO_BYTES",
     "MAX_OUTBOUND_FILE_BYTES",
+    "REMOTE_BLOCKED_PATTERNS",
+    "ApprovalTicket",
     "AsyncTelegramJobManager",
+    "RemoteApprovalBroker",
     "TelegramAPIError",
     "TelegramAsyncJob",
     "TelegramBridge",
@@ -41,7 +57,9 @@ __all__ = [
     "decode_ogg_to_pcm16k",
     "is_agy_failure_response",
     "is_allowed_outbound_file",
+    "is_authorized_callback",
     "is_authorized_chat",
+    "is_remotely_approvable",
     "load_telegram_chat_history",
     "parse_outbound_file_request",
     "resolve_telegram_credentials",

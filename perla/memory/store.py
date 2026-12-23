@@ -956,6 +956,38 @@ class PersonalMemoryManager:
                     message="Memory delete karne mein error aa gaya.",
                 )
 
+    def delete_fact_by_id(self, fact_id: int) -> bool:
+        """Delete a single stored fact by its SQLite row ID (for exact filing undo)."""
+        with self._lock:
+            if not self.db_path.is_file():
+                return False
+            try:
+                with closing(self._connect()) as conn:
+                    self._init_schema(conn)
+                    row = conn.execute(
+                        "SELECT id FROM memories WHERE id = ?",
+                        (int(fact_id),),
+                    ).fetchone()
+                    if row is None:
+                        return False
+                    conn.execute("DELETE FROM memories WHERE id = ?", (int(fact_id),))
+                    if self._has_fts5_table(conn):
+                        try:
+                            conn.execute(
+                                "DELETE FROM memories_fts WHERE rowid = ?",
+                                (int(fact_id),),
+                            )
+                        except sqlite3.OperationalError as exc:
+                            if _is_missing_fts5_error(exc):
+                                self._fts5_available = False
+                    self._semantic.delete_vectors(conn, [int(fact_id)])
+                    conn.commit()
+                    self._rewrite_memory_markdown(conn)
+                return True
+            except (OSError, sqlite3.Error) as exc:
+                logger.warning("Failed to delete memory id=%s: %s", fact_id, exc)
+                return False
+
     def forget_topic(self, topic: str) -> MemoryResult:
         clean_topic = re.sub(r"\s+", " ", (topic or "")).strip(" .,!?-—")
         if not clean_topic:

@@ -1416,6 +1416,7 @@ class PerlaLivePTY:
                 automations=self.automations,
                 session_watcher=self.session_watcher,
                 rag_index=self.rag_index,
+                vault_dir=config.memory.vault_dir,
                 transcriber=self._transcribe_meeting_chunk,
                 agy_responder=(
                     self.dispatch_remote_agy_query

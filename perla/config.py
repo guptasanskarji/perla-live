@@ -194,6 +194,11 @@ class MemoryConfig:
     auto_inject: bool = True
     max_context_items: int = 3
     max_context_chars: int = 320
+    vault_dir: str = "~/.perla/vault"
+
+    def __post_init__(self) -> None:
+        raw_vault = str(self.vault_dir).strip() if self.vault_dir else ""
+        self.vault_dir = raw_vault if raw_vault else "~/.perla/vault"
 
 
 @dataclass
@@ -225,12 +230,23 @@ class TelegramBridgeConfig:
     poll_timeout: int = 25
     route_to_agy: bool = True
     agy_timeout_seconds: float = 90.0
+    inline_controls: bool = True
+    approval_timeout_seconds: int = 120
     send_file_allowed_dirs: list[str] = field(
         default_factory=lambda: ["~/Documents", "~/Desktop", "~/Downloads"]
     )
     max_outbound_file_mb: int = 45
 
     def __post_init__(self) -> None:
+        self.inline_controls = True if self.inline_controls is None else bool(self.inline_controls)
+        try:
+            self.approval_timeout_seconds = (
+                120
+                if self.approval_timeout_seconds is None
+                else max(5, min(600, int(self.approval_timeout_seconds)))
+            )
+        except (TypeError, ValueError):
+            self.approval_timeout_seconds = 120
         if isinstance(self.send_file_allowed_dirs, list):
             cleaned = [str(d).strip() for d in self.send_file_allowed_dirs if d is not None and str(d).strip()]
             self.send_file_allowed_dirs = cleaned if cleaned else ["~/Documents", "~/Desktop", "~/Downloads"]

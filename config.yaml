@@ -203,6 +203,8 @@ memory:
   auto_inject: true
   max_context_items: 3
   max_context_chars: 320
+  # Local Obsidian-compatible Markdown vault for travel voice-note capture & PKM triage
+  vault_dir: "~/.perla/vault"
 
 brain:
   # Standalone streaming brain engine (`perla-live --backend auto|groq|gemini|nvidia|ollama|openai-compat`)
@@ -262,6 +264,9 @@ bridge:
     # then fall back automatically to free Standalone Brain (auto: Groq -> Gemini -> NVIDIA -> Ollama).
     route_to_agy: true
     agy_timeout_seconds: 90.0
+    # Interactive Mission Control inline buttons, Capture Undo/Send-to-agy, and HITL approval cards
+    inline_controls: true
+    approval_timeout_seconds: 120
     # Fail-closed allowlist for laptop-to-phone file delivery (`sendDocument`) — secrets, keys & ~/.perla are always blocked.
     send_file_allowed_dirs:
       - "~/Documents"
