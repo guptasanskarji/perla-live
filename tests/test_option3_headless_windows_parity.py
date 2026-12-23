@@ -227,6 +227,7 @@ class TestLowCPUWindowsHUDHotkeysAndTray:
         assert set(unregistered) == {
             WindowsHotkeyManager.HOTKEY_LISTEN_ID,
             WindowsHotkeyManager.HOTKEY_MUTE_ID,
+            WindowsHotkeyManager.HOTKEY_DICTATE_ID,
         }
 
     def test_windows_tray_controller_graceful_fallback_when_pystray_missing(self, monkeypatch):

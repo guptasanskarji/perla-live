@@ -36,8 +36,8 @@ class PerlaHUD:
     Supports two-way JSON IPC:
     - stdin:  Python -> HUD state updates, live captions, real-time mic waveform level,
               latency summary, active voice, and dry-run status.
-    - stdout: HUD -> Python actions (`toggle_mute`, `push_to_talk`, `stop_now`,
-              `capture_screen`, `set_voice`, `toggle_dry_run`).
+    - stdout: HUD -> Python actions (`toggle_mute`, `push_to_talk`, `dictate_toggle`,
+              `stop_now`, `capture_screen`, `set_voice`, `toggle_dry_run`).
     """
 
     def __init__(
@@ -46,11 +46,13 @@ class PerlaHUD:
         enabled: bool = True,
         position: str = "top-right",
         on_action: Optional[Callable[..., None]] = None,
+        on_dictate_toggle: Optional[Callable[[], None]] = None,
     ) -> None:
         self.base_dir = base_dir
         self.enabled = enabled and sys.platform in ("darwin", "win32")
         self.position = position
         self.on_action = on_action
+        self.on_dictate_toggle = on_dictate_toggle
         self.binary_path = base_dir / "ui" / "perla-hud"
         self._proc: Optional[subprocess.Popen[str]] = None
         self._reader_thread: Optional[threading.Thread] = None
@@ -115,6 +117,11 @@ class PerlaHUD:
             return False
 
     def _invoke_action(self, action: str, value: Optional[str]) -> None:
+        if action == "dictate_toggle" and self.on_dictate_toggle is not None:
+            try:
+                self.on_dictate_toggle()
+            except Exception as e:
+                logger.debug("HUD dictate_toggle callback error: %s", e)
         if self.on_action is None:
             return
         try:
@@ -133,7 +140,7 @@ class PerlaHUD:
             logger.debug("HUD action handler error (%s): %s", action, e)
 
     def _read_actions(self) -> None:
-        """Read JSON action events emitted by hover buttons, menu bar, or global hotkeys."""
+        """Read JSON action/event payloads emitted by hover buttons, menu bar, or global hotkeys."""
         proc = self._proc
         if not proc or not proc.stdout:
             return
@@ -146,7 +153,9 @@ class PerlaHUD:
                     payload = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                action = payload.get("action")
+                if not isinstance(payload, dict):
+                    continue
+                action = payload.get("action") or payload.get("event")
                 value = payload.get("value")
                 if isinstance(action, str) and action:
                     self._invoke_action(action, value if isinstance(value, str) else None)

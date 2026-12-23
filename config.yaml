@@ -291,3 +291,14 @@ github_watchdog:
   # Optional GitHub CI Watchdog & PR Assistant (configure repos here or via PERLA_GITHUB_REPOS in ~/.perla/secrets.env).
   enabled: true
   repos: []
+
+dictation:
+  # Perla Flow — Universal AI Voice-to-Cursor Dictation (zero extra ML models, fail-closed on password fields).
+  enabled: true
+  hotkey_macos: "option+d"
+  hotkey_windows: "alt+shift+d"
+  use_llm_cleanup: true
+  llm_timeout_s: 2.5
+  dictionary_path: "~/.perla/dictionary.yaml"
+  preserve_clipboard: true
+  restore_clipboard_delay_ms: 180

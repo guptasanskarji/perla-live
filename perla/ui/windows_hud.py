@@ -34,6 +34,13 @@ STATE_PALETTES: dict[str, dict[str, str]] = {
         "accent": "#34D399",
         "badge": "🎙️",
     },
+    "dictating": {
+        "core": "#E0FFFC",
+        "ring": "#14B8A6",
+        "glow": "#0D9488",
+        "accent": "#2DD4BF",
+        "badge": "✍️",
+    },
     "processing": {
         "core": "#F3EEFF",
         "ring": "#A78BFA",
@@ -186,6 +193,8 @@ def resolve_orb_click_action(current_state: str) -> str:
     st = (current_state or "idle").strip().lower()
     if st in ("speaking", "processing"):
         return "stop_now"
+    if st == "dictating":
+        return "dictate_toggle"
     if st == "muted":
         return "toggle_mute"
     return "push_to_talk"
@@ -200,7 +209,7 @@ def format_action_event(action: str, value: Optional[str] = None) -> str:
 
 
 # Active animation states run smooth ~28 FPS; idle/muted throttle down to ~8 FPS for near-0% CPU.
-_ACTIVE_ANIMATION_STATES: frozenset[str] = frozenset({"listening", "speaking", "processing", "screen"})
+_ACTIVE_ANIMATION_STATES: frozenset[str] = frozenset({"listening", "dictating", "speaking", "processing", "screen"})
 ACTIVE_TICK_MS = 35   # ~28.5 FPS during active voice/thinking
 IDLE_TICK_MS = 125    # ~8 FPS during idle/muted/static states
 
@@ -224,7 +233,7 @@ def compute_orb_geometry(
     pal = get_state_palette(st)
 
     breathe = math.sin(phase) * (2.5 if st != "idle" else 1.2)
-    level_boost = max(0.0, min(1.0, float(level))) * 9.0 if st in ("listening", "speaking") else 0.0
+    level_boost = max(0.0, min(1.0, float(level))) * 9.0 if st in ("listening", "dictating", "speaking") else 0.0
 
     r_outer = min(cx - 2.0, 29.0 + breathe + level_boost)
     r_core = 23.0 + (breathe * 0.4) + (level_boost * 0.25)
@@ -232,7 +241,7 @@ def compute_orb_geometry(
     return {
         "outer_coords": (cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer),
         "outer_outline": pal["glow"],
-        "outer_width": 2.5 if st in ("listening", "speaking") else 1.5,
+        "outer_width": 2.5 if st in ("listening", "dictating", "speaking") else 1.5,
         "core_coords": (cx - r_core, cy - r_core, cx + r_core, cy + r_core),
         "core_fill": pal["core"],
         "core_outline": pal["ring"],
@@ -328,10 +337,12 @@ class OrbCanvasRenderer:
 
 
 # Win32 RegisterHotKey constants (zero external dependencies)
+MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 MOD_NOREPEAT = 0x4000
 VK_SPACE = 0x20
+VK_D = 0x44
 VK_M = 0x4D
 WM_HOTKEY = 0x0312
 PM_REMOVE = 0x0001
@@ -355,14 +366,17 @@ class WindowsHotkeyManager:
     Bindings:
       - ``Ctrl+Shift+Space`` (id=1) -> ``push_to_talk`` (toggle listen)
       - ``Ctrl+Shift+M``     (id=2) -> ``toggle_mute``
+      - ``Alt+Shift+D``      (id=3) -> ``dictate_toggle`` (Perla Flow dictation)
     """
 
     HOTKEY_LISTEN_ID = 1
     HOTKEY_MUTE_ID = 2
+    HOTKEY_DICTATE_ID = 3
 
     DEFAULT_BINDINGS: tuple[tuple[int, int, int, str], ...] = (
         (HOTKEY_LISTEN_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_SPACE, "push_to_talk"),
         (HOTKEY_MUTE_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_M, "toggle_mute"),
+        (HOTKEY_DICTATE_ID, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_D, "dictate_toggle"),
     )
 
     def __init__(
@@ -496,6 +510,7 @@ class WindowsTrayController:
             )
             menu = pystray.Menu(
                 pystray.MenuItem("Talk (Ctrl+Shift+Space)", lambda _i, _m: self.on_action("push_to_talk", None)),
+                pystray.MenuItem("Dictate to Cursor (Alt+Shift+D)", lambda _i, _m: self.on_action("dictate_toggle", None)),
                 pystray.MenuItem("Mute / Unmute (Ctrl+Shift+M)", lambda _i, _m: self.on_action("toggle_mute", None)),
                 pystray.MenuItem("Mode", mode_submenu),
                 pystray.MenuItem("Diagnostics", lambda _i, _m: self.on_action("run_diagnostics", None)),
@@ -638,6 +653,7 @@ class WindowsPerlaHUD:
         # Right-click context menu
         self._menu = tk.Menu(self.root, tearoff=0)
         self._menu.add_command(label="Talk (Push-to-Talk)", command=lambda: self._emit("push_to_talk"))
+        self._menu.add_command(label="Dictate to Cursor (Alt+Shift+D)", command=lambda: self._emit("dictate_toggle"))
         self._menu.add_command(label="Stop Speaking", command=lambda: self._emit("stop_now"))
         self._menu.add_command(label="Mute / Unmute", command=lambda: self._emit("toggle_mute"))
         self._menu.add_command(label="Check Screen", command=lambda: self._emit("capture_screen"))
@@ -763,7 +779,7 @@ class WindowsPerlaHUD:
             self.mode = msg["mode"]
 
         if any(k in msg for k in ("state", "title", "subtitle")):
-            if self.state in ("speaking", "processing", "screen", "listening"):
+            if self.state in ("speaking", "processing", "screen", "listening", "dictating"):
                 self._show_bubble(auto_hide_seconds=None)
             elif self.state in ("action", "error", "muted") and (self.title or self.subtitle):
                 self._show_bubble(auto_hide_seconds=4.0)

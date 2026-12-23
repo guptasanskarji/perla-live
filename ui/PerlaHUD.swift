@@ -3,7 +3,7 @@ import Cocoa
 import Foundation
 
 struct HUDUpdate: Decodable {
-    let state: String?          // idle, listening, processing, speaking, screen, action, muted, error
+    let state: String?          // idle, listening, dictating, processing, speaking, screen, action, muted, error
     let title: String?
     let subtitle: String?
     let backend: String?
@@ -52,6 +52,9 @@ enum HUDTheme: String, CaseIterable {
             case "listening":
                 return (NSColor(calibratedRed: 0.16, green: 0.86, blue: 1.0, alpha: 1.0),
                         NSColor(calibratedRed: 0.08, green: 0.52, blue: 0.98, alpha: 1.0))
+            case "dictating":
+                return (NSColor(calibratedRed: 0.08, green: 0.92, blue: 0.86, alpha: 1.0),
+                        NSColor(calibratedRed: 0.04, green: 0.60, blue: 0.72, alpha: 1.0))
             case "screen":
                 return (NSColor(calibratedRed: 0.30, green: 0.72, blue: 1.0, alpha: 1.0),
                         NSColor(calibratedRed: 0.55, green: 0.36, blue: 1.0, alpha: 1.0))
@@ -78,6 +81,9 @@ enum HUDTheme: String, CaseIterable {
             case "listening":
                 return (NSColor(calibratedRed: 0.24, green: 0.76, blue: 1.0, alpha: 1.0),
                         NSColor(calibratedRed: 0.14, green: 0.34, blue: 0.88, alpha: 1.0))
+            case "dictating":
+                return (NSColor(calibratedRed: 0.12, green: 0.88, blue: 0.84, alpha: 1.0),
+                        NSColor(calibratedRed: 0.06, green: 0.46, blue: 0.68, alpha: 1.0))
             case "screen":
                 return (NSColor(calibratedRed: 0.42, green: 0.66, blue: 1.0, alpha: 1.0),
                         NSColor(calibratedRed: 0.32, green: 0.24, blue: 0.86, alpha: 1.0))
@@ -104,6 +110,9 @@ enum HUDTheme: String, CaseIterable {
             case "listening":
                 return (NSColor(calibratedRed: 0.26, green: 0.92, blue: 0.98, alpha: 1.0),
                         NSColor(calibratedRed: 0.84, green: 0.42, blue: 0.98, alpha: 1.0))
+            case "dictating":
+                return (NSColor(calibratedRed: 0.14, green: 0.96, blue: 0.90, alpha: 1.0),
+                        NSColor(calibratedRed: 0.18, green: 0.70, blue: 0.96, alpha: 1.0))
             case "screen":
                 return (NSColor(calibratedRed: 0.48, green: 0.86, blue: 1.0, alpha: 1.0),
                         NSColor(calibratedRed: 0.92, green: 0.46, blue: 0.88, alpha: 1.0))
@@ -311,7 +320,7 @@ final class LivingPearlOrbView: NSView {
             animTimer?.invalidate()
             animTimer = nil
             renderOrb(coreScale: 0.86, auraScale: 0.88, r1Scale: 1.0, r1Alpha: 0.0, r2Scale: 1.0, r2Alpha: 0.0, rot: 0.0)
-        } else if state == "listening" || state == "speaking" || state == "processing" {
+        } else if state == "listening" || state == "dictating" || state == "speaking" || state == "processing" {
             startTimer(interval: 1.0 / 30.0)
         } else {
             startTimer(interval: 1.0 / 10.0)
@@ -356,6 +365,20 @@ final class LivingPearlOrbView: NSView {
             let r1Alpha = Float((1.0 - cycle) * (0.30 + 0.55 * amp))
             speechLevel *= 0.85
             renderOrb(coreScale: coreScale, auraScale: auraScale, r1Scale: r1Scale, r1Alpha: r1Alpha, r2Scale: 1.0, r2Alpha: 0.0, rot: CGFloat(phase * 0.25))
+
+        case "dictating":
+            phase += 0.20
+            let amp = max(0.14, speechLevel)
+            let coreScale = CGFloat(0.96 + 0.30 * amp + 0.05 * sin(phase * 1.2))
+            let auraScale = CGFloat(1.06 + 0.38 * amp)
+            let cycle1 = (phase * 0.26).truncatingRemainder(dividingBy: 1.0)
+            let cycle2 = (phase * 0.26 + 0.5).truncatingRemainder(dividingBy: 1.0)
+            let r1Scale = CGFloat(1.0 + cycle1 * (0.56 + 0.40 * amp))
+            let r1Alpha = Float((1.0 - cycle1) * (0.36 + 0.50 * amp))
+            let r2Scale = CGFloat(1.0 + cycle2 * (0.56 + 0.40 * amp))
+            let r2Alpha = Float((1.0 - cycle2) * (0.26 + 0.36 * amp))
+            speechLevel *= 0.85
+            renderOrb(coreScale: coreScale, auraScale: auraScale, r1Scale: r1Scale, r1Alpha: r1Alpha, r2Scale: r2Scale, r2Alpha: r2Alpha, rot: CGFloat(phase * 0.30))
 
         case "processing":
             phase += 0.20
@@ -601,6 +624,8 @@ private func hotKeyHandler(
                 gHotKeyDelegate?.emitAction("push_to_talk")
             case 3:
                 gHotKeyDelegate?.emitAction("stop_now")
+            case 4:
+                gHotKeyDelegate?.emitAction("dictate_toggle")
             default:
                 break
             }
@@ -1146,6 +1171,8 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func handleOrbClicked() {
         if currentState == "speaking" {
             emitAction("stop_now")
+        } else if currentState == "dictating" {
+            emitAction("dictate_toggle")
         } else if currentState == "muted" {
             emitAction("toggle_mute")
         } else {
@@ -1438,6 +1465,10 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         pttItem.target = self
         menu.addItem(pttItem)
 
+        let dictateItem = NSMenuItem(title: "Dictate to Cursor (⌥D)", action: #selector(onMenuDictateToggle), keyEquivalent: "")
+        dictateItem.target = self
+        menu.addItem(dictateItem)
+
         let muteItem = NSMenuItem(title: "Mute Perla (⌥⇧M)", action: #selector(onMenuToggleMute), keyEquivalent: "")
         muteItem.target = self
         self.muteMenuItem = muteItem
@@ -1553,6 +1584,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             (1, UInt32(kVK_ANSI_M), UInt32(optionKey | shiftKey)), // ⌥⇧M -> toggle_mute
             (2, UInt32(kVK_Space), UInt32(optionKey)),             // ⌥Space -> push_to_talk
             (3, UInt32(kVK_ANSI_S), UInt32(optionKey | shiftKey)), // ⌥⇧S -> stop_now
+            (4, UInt32(kVK_ANSI_D), UInt32(optionKey)),            // ⌥D -> dictate_toggle
         ]
         for (id, keyCode, mods) in bindings {
             var ref: EventHotKeyRef?
@@ -1573,6 +1605,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func onMenuToggleMute() { emitAction("toggle_mute") }
     @objc private func onMenuPushToTalk() { emitAction("push_to_talk") }
+    @objc private func onMenuDictateToggle() { emitAction("dictate_toggle") }
     @objc private func onMenuStopNow() { emitAction("stop_now") }
     @objc private func onMenuCaptureScreen() { emitAction("capture_screen") }
     @objc private func onMenuToggleDryRun() { emitAction("toggle_dry_run") }
@@ -1649,7 +1682,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if currentState == "speaking" || currentState == "processing" {
             return true
         }
-        return currentState == "listening" && isLiveListeningTranscript(bubbleBodyLabel.stringValue)
+        return (currentState == "listening" || currentState == "dictating") && isLiveListeningTranscript(bubbleBodyLabel.stringValue)
     }
 
     private func scheduleBubbleAutoTuck(after seconds: TimeInterval) {
@@ -1733,6 +1766,10 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             badgeEmoji = "🎙️"
             alpha = 1.0
             activeGlow = true
+        case "dictating":
+            badgeEmoji = "✍️"
+            alpha = 1.0
+            activeGlow = true
         case "screen":
             badgeEmoji = "💻"
             alpha = 1.0
@@ -1787,6 +1824,15 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             bubbleBodyLabel.stringValue = sub
             bubbleWaveView.configure(mode: .bars, color: primary)
             bubbleActive = true
+        } else if state == "dictating" && isLiveListeningTranscript(sub) {
+            bubbleHideWork?.cancel()
+            lastHeaderText = "Perla · Dictating"
+            bubbleHeaderLabel.stringValue = lastHeaderText
+            bubbleHeaderLabel.textColor = primary
+            bubbleView.layer?.borderColor = primary.withAlphaComponent(isBubbleHovered ? 0.88 : 0.55).cgColor
+            bubbleBodyLabel.stringValue = sub
+            bubbleWaveView.configure(mode: .bars, color: primary)
+            bubbleActive = true
         } else if state == "processing" && !sub.isEmpty {
             bubbleHideWork?.cancel()
             lastHeaderText = "Perla · Thinking"
@@ -1805,9 +1851,9 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             bubbleWaveView.configure(mode: .hidden, color: primary)
             bubbleActive = true
             scheduleBubbleAutoTuck(after: 2.8)
-        } else if (prevState == "speaking" || prevState == "processing" || prevState == "listening") && bubbleActive {
+        } else if (prevState == "speaking" || prevState == "processing" || prevState == "listening" || prevState == "dictating") && bubbleActive {
             bubbleWaveView.configure(mode: .hidden, color: primary)
-            scheduleBubbleAutoTuck(after: prevState == "listening" ? 0.9 : 2.5)
+            scheduleBubbleAutoTuck(after: (prevState == "listening" || prevState == "dictating") ? 0.9 : 2.5)
         } else if state == "muted" {
             bubbleHideWork?.cancel()
             bubbleWaveView.configure(mode: .hidden, color: primary)
@@ -1815,8 +1861,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let liveCaptionTextOnly = (
-            prevState == "listening"
-            && state == "listening"
+            ((prevState == "listening" && state == "listening") || (prevState == "dictating" && state == "dictating"))
             && wasBubbleActive
             && bubbleActive
             && !bubbleView.isHidden
@@ -1837,6 +1882,8 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         if state == "speaking" {
             glassView.toolTip = "Click to Stop · Drag to Move"
+        } else if state == "dictating" {
+            glassView.toolTip = "Click to Finish Dictation (⌥D) · Drag to Move"
         } else if state == "muted" {
             glassView.toolTip = "Click to Unmute · Drag to Move"
         } else {

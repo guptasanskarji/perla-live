@@ -65,9 +65,17 @@ from perla.audio.vad import SileroVAD
 from perla.audio.voiceprint import OwnerVoiceprintVerifier
 from perla.audio.wake_word import StreamingWakeWordDetector
 from perla.brain import StandaloneBrain, is_standalone_backend
-from perla.brain.providers import load_secrets_env
+from perla.brain.providers import load_secrets_env, resolve_provider_chain
+from perla.brain.streaming_client import OpenAICompatStreamingClient
 from perla.bridge import TelegramBridge, build_bridge_from_config, is_agy_failure_response
 from perla.config import PerlaConfig, load_config
+from perla.dictation import (
+    DictationController,
+    DictationFormatter,
+    PersonalDictionary,
+    TextInjector,
+    is_undo_dictation_command,
+)
 from perla.gateway.claude_watcher import ClaudeTranscriptWatcher
 from perla.gateway.multi_cli import MultiCLIGateway
 from perla.gateway.session_watcher import MultiSessionManager
@@ -1252,6 +1260,8 @@ class PerlaLivePTY:
         self._muted_event = threading.Event()
         self._capture_needs_restart = threading.Event()
         self._ptt_event = threading.Event()
+        self._dictate_event = threading.Event()
+        self._dictate_stop_event = threading.Event()
         self._follow_up_event = threading.Event()
         self._brain_cancel_event = threading.Event()
         self._stream_turn_active = threading.Event()
@@ -1300,6 +1310,22 @@ class PerlaLivePTY:
         self.notes_timers = NotesAndTimersManager(on_timer_fired=self._on_timer_fired)
         self.memory = PersonalMemoryManager()
         self.clipboard_memory = ClipboardMemoryManager()
+        self._dictation_http_client = OpenAICompatStreamingClient()
+        self.dictation = DictationController(
+            formatter=DictationFormatter(
+                dictionary=PersonalDictionary(config.dictation.dictionary_path),
+                polish_fn=self._dictation_polish_fn,
+                use_llm_cleanup=config.dictation.use_llm_cleanup,
+                llm_timeout_s=config.dictation.llm_timeout_s,
+            ),
+            injector=TextInjector(
+                preserve_clipboard=config.dictation.preserve_clipboard,
+                restore_clipboard_delay_ms=config.dictation.restore_clipboard_delay_ms,
+                suppress_clipboard_memory=self.clipboard_memory.suppress,
+            ),
+            enabled=config.dictation.enabled,
+            on_state_change=self._on_dictation_state_change,
+        )
         self.github_watchdog = GitHubWatchdog(
             enabled=config.github_watchdog.enabled,
             repos=config.github_watchdog.repos,
@@ -1791,6 +1817,22 @@ class PerlaLivePTY:
         self.commands.default_city = new_cfg.weather.default_city
         self.github_watchdog.enabled = bool(new_cfg.github_watchdog.enabled)
         self.github_watchdog._configured_repos = list(new_cfg.github_watchdog.repos)
+        if hasattr(self, "dictation") and self.dictation is not None:
+            self.dictation.enabled = bool(new_cfg.dictation.enabled)
+            self.dictation.formatter.use_llm_cleanup = bool(new_cfg.dictation.use_llm_cleanup)
+            self.dictation.formatter.llm_timeout_s = max(0.1, float(new_cfg.dictation.llm_timeout_s))
+            new_dict_path = Path(new_cfg.dictation.dictionary_path).expanduser()
+            if (
+                self.dictation.formatter.dictionary is None
+                or self.dictation.formatter.dictionary.path != new_dict_path
+            ):
+                self.dictation.formatter.dictionary = PersonalDictionary(new_dict_path)
+            else:
+                self.dictation.formatter.dictionary.reload()
+            self.dictation.injector.preserve_clipboard = bool(new_cfg.dictation.preserve_clipboard)
+            self.dictation.injector.restore_clipboard_delay_ms = int(
+                new_cfg.dictation.restore_clipboard_delay_ms
+            )
         if new_rag_index_sig != old_rag_index_sig:
             self.rag_index = SecondBrainIndex(
                 db_path=new_rag.db_path,
@@ -2352,6 +2394,100 @@ class PerlaLivePTY:
         self._ptt_event.set()
         self._hud("listening", "Perla · Push-to-Talk", "Bolna shuru karo...")
 
+    def _on_dictation_state_change(self, hud_state: str, title: str, subtitle: str) -> None:
+        if self._muted_event.is_set() or self._stop_event.is_set():
+            return
+        self._hud(hud_state, title, subtitle)
+
+    def _dictation_polish_fn(self, raw_text: str, system_prompt: str) -> str:
+        """Lightweight fast LLM polish reusing existing configured Brain / AppleFM (zero new ML models)."""
+        timeout_s = max(0.2, float(self.config.dictation.llm_timeout_s))
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": raw_text},
+        ]
+        try:
+            if self.brain is not None:
+                chain = self.brain.get_provider_chain()
+            else:
+                chain = resolve_provider_chain(
+                    self.config.brain,
+                    secrets_path=self.config.brain.secrets_file,
+                )
+        except Exception:
+            chain = []
+
+        if not chain:
+            return ""
+
+        # Try the first ready fast provider (prefer AppleFM only if already warm on brain)
+        for provider in chain:
+            if provider.name == "apple-fm":
+                if self.brain is not None and self.brain._apple_fm_client is not None:
+                    try:
+                        res = self.brain._apple_fm_client.stream_chat(
+                            messages,
+                            timeout=timeout_s,
+                        )
+                        if res.content and not res.cancelled:
+                            return res.content.strip()
+                    except Exception:
+                        continue
+                continue
+            try:
+                res = self._dictation_http_client.stream_chat(
+                    provider,
+                    messages,
+                    temperature=0.2,
+                    max_tokens=256,
+                    timeout=timeout_s,
+                )
+                if res.content and not res.cancelled:
+                    return res.content.strip()
+            except Exception:
+                continue
+        return ""
+
+    def trigger_dictation_toggle(self) -> None:
+        """Toggle Perla Flow universal voice-to-cursor dictation (⌥D on macOS / Alt+Shift+D on Windows)."""
+        if not self.config.dictation.enabled:
+            self._hud("action", "Perla · Dictation Off", "Enable dictation in config.yaml")
+            return
+
+        # Second press while dictating finishes recording immediately so text injects right away
+        if self._dictate_event.is_set() or self.dictation.state == "listening":
+            self._dictate_stop_event.set()
+            return
+
+        if self.dictation.is_active:
+            return
+
+        if self._muted_event.is_set():
+            self._reset_wake_detectors()
+            self._capture_needs_restart.set()
+            self._muted_event.clear()
+        if (
+            self._is_speaking.is_set()
+            and not bool(getattr(self.playback, "is_playing", False))
+            and not self._tts_fetching.is_set()
+        ):
+            self._is_speaking.clear()
+        self._disarm_barge_in()
+        self._reset_turn_timing()
+        self._consecutive_empty_follow_ups = 0
+        self._speech_gen += 1
+        self._barge_in_event.set()
+        self._brain_cancel_event.set()
+        self._cancel_backchannel()
+        self.playback.stop()
+        MacOSFallbackTTS.stop()
+        self._drain_speak_queue()
+        self._follow_up_event.clear()
+        self._ptt_event.clear()
+        self._dictate_stop_event.clear()
+        self._dictate_event.set()
+        self._hud("dictating", "Perla · Dictating", "Bolna shuru karo... (⌥D finish)")
+
     def trigger_stop_now(self) -> None:
         """Emergency stop (⌥⇧S): stop TTS immediately, drain queue, cancel pending action."""
         self._disarm_barge_in()
@@ -2364,6 +2500,10 @@ class PerlaLivePTY:
         self._cancel_backchannel()
         self._follow_up_event.clear()
         self._ptt_event.clear()
+        self._dictate_event.clear()
+        self._dictate_stop_event.set()
+        if hasattr(self, "dictation") and self.dictation is not None:
+            self.dictation.cancel()
         self.playback.stop()
         MacOSFallbackTTS.stop()
         self._drain_speak_queue()
@@ -2426,6 +2566,8 @@ class PerlaLivePTY:
             self.toggle_mute()
         elif action == "push_to_talk":
             self.trigger_push_to_talk()
+        elif action == "dictate_toggle":
+            self.trigger_dictation_toggle()
         elif action == "stop_now":
             self.trigger_stop_now()
         elif action == "set_voice" and value:
@@ -4216,6 +4358,17 @@ class PerlaLivePTY:
                     self._enqueue_speech(msg, record_latency=False)
                 return True
 
+        if is_undo_dictation_command(text):
+            undo_res = self.dictation.undo_last()
+            if undo_res.success:
+                msg = "Last dictation undo kar diya hai."
+            else:
+                msg = "Abhi undo karne ke liye koi recent dictation nahi hai."
+            self._hud("action", "Perla · Dictation Undo", msg)
+            if not self._muted_event.is_set():
+                self._enqueue_speech(msg, record_latency=False)
+            return True
+
         if is_diagnostics_request(text):
             self._handle_diagnostics_request()
             return True
@@ -4610,6 +4763,9 @@ class PerlaLivePTY:
         pre_roll_chunks: Optional[list[np.ndarray]] = None,
         *,
         patient_mode: bool = False,
+        stop_recording_event: Optional[threading.Event] = None,
+        hud_state: str = "listening",
+        hud_title: str = "Perla · Listening",
     ) -> Optional[np.ndarray]:
         """Record speech until user pauses; streams live partial words to HUD when enabled."""
         cfg = self.config
@@ -4652,7 +4808,7 @@ class PerlaLivePTY:
             ):
                 return
             last_partial_sent[0] = clean
-            self._hud("listening", "Perla · Listening", clean)
+            self._hud(hud_state, hud_title, clean)
 
         stream_session = None
         if hasattr(self.stt, "start_stream"):
@@ -4674,6 +4830,7 @@ class PerlaLivePTY:
             while (
                 not self._stop_event.is_set()
                 and not self._muted_event.is_set()
+                and not (stop_recording_event is not None and stop_recording_event.is_set())
                 and (speech_started or not self._is_speaking.is_set())
             ):
                 chunk = self.capture.read_chunk()
@@ -5069,6 +5226,67 @@ class PerlaLivePTY:
                     wake_pre_roll.clear()
                     idle_silence_chunks = 0
                     self._monitor_barge_in()
+                    continue
+
+                # 0a) Perla Flow universal voice-to-cursor dictation hotkey (⌥D / Alt+Shift+D)
+                if self._dictate_event.is_set():
+                    wake_pre_roll.clear()
+                    idle_silence_chunks = 0
+                    self._dictate_event.clear()
+                    self._dictate_stop_event.clear()
+                    self._barge_in_event.clear()
+                    if not restarted_this_iter and (
+                        self._capture_needs_restart.is_set()
+                        or (hasattr(self.capture, "is_running") and not self.capture.is_running)
+                    ):
+                        self._capture_needs_restart.clear()
+                        if self._restart_capture_safely(reason="dictation"):
+                            last_capture_restart_ts = time.monotonic()
+                            next_restart_retry_ts = 0.0
+                        else:
+                            self._capture_needs_restart.set()
+                            backoff = max(0.05, float(getattr(self, "_capture_restart_retry_backoff", 3.0)))
+                            next_restart_retry_ts = time.monotonic() + backoff
+                    if not self.dictation.begin_listening():
+                        continue
+                    if not is_using_builtin_speakers():
+                        self.cues.play_wake(blocking=False)
+                    self.capture.drain()
+                    audio = self._record_utterance(
+                        wait_timeout=conv_cfg.initial_timeout,
+                        silence_duration=max(conv_cfg.silence_duration, 1.5),
+                        patient_mode=True,
+                        stop_recording_event=self._dictate_stop_event,
+                        hud_state="dictating",
+                        hud_title="Perla · Dictating",
+                    )
+                    self._dictate_stop_event.clear()
+                    if audio is None:
+                        self.dictation.cancel()
+                        self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥D dictate')
+                        continue
+                    preview = self._last_stream_final
+                    self._hud("processing", "Perla · Polishing Dictation...", "Formatting for active app...")
+                    raw_text = self._transcribe_utterance(audio, sample_rate=sr, stream_final=preview)
+                    if not raw_text:
+                        self.dictation.cancel()
+                        self._hud("action", "Perla · Dictation Empty", "Kuch sunai nahi diya")
+                        continue
+                    res = self.dictation.process_and_inject(raw_text)
+                    if res.success and res.undone:
+                        self._hud("action", "Perla · Dictation Undone", f"Undid {res.char_count} chars")
+                    elif res.success:
+                        self._hud(
+                            "action",
+                            f"Perla · Dictated ({res.persona})",
+                            f"Injected {res.char_count} chars ({int(res.latency_ms)}ms)",
+                        )
+                    elif res.blocked_reason:
+                        self._hud(
+                            "action",
+                            "Perla · Dictation Blocked",
+                            f"Blocked ({res.blocked_reason})",
+                        )
                     continue
 
                 # 0) Push-to-Talk hotkey (⌥Space): listen directly without needing "Hey Perla"
@@ -5484,6 +5702,7 @@ class PerlaLivePTY:
                     not self._stop_event.is_set()
                     and not self._muted_event.is_set()
                     and not self._ptt_event.is_set()
+                    and not self._dictate_event.is_set()
                     and not self._is_speaking.is_set()
                     and speech_elapsed < 12.0
                 ):
@@ -5530,6 +5749,7 @@ class PerlaLivePTY:
                     self._stop_event.is_set()
                     or self._muted_event.is_set()
                     or self._ptt_event.is_set()
+                    or self._dictate_event.is_set()
                     or self._is_speaking.is_set()
                 ):
                     continue
@@ -5775,6 +5995,11 @@ class PerlaLivePTY:
         if hasattr(self, "clipboard_memory") and self.clipboard_memory is not None:
             try:
                 self.clipboard_memory.stop(timeout=2.0)
+            except Exception:
+                pass
+        if hasattr(self, "dictation") and self.dictation is not None:
+            try:
+                self.dictation.close()
             except Exception:
                 pass
         if self.rag_watcher is not None:

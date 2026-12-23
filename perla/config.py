@@ -311,6 +311,41 @@ class GitHubWatchdogConfig:
 
 
 @dataclass
+class DictationConfig:
+    enabled: bool = True
+    hotkey_macos: str = "option+d"
+    hotkey_windows: str = "alt+shift+d"
+    use_llm_cleanup: bool = True
+    llm_timeout_s: float = 2.5
+    dictionary_path: str = "~/.perla/dictionary.yaml"
+    preserve_clipboard: bool = True
+    restore_clipboard_delay_ms: int = 180
+
+    def __post_init__(self) -> None:
+        self.enabled = True if self.enabled is None else bool(self.enabled)
+        self.hotkey_macos = str(self.hotkey_macos or "option+d").strip() or "option+d"
+        self.hotkey_windows = str(self.hotkey_windows or "alt+shift+d").strip() or "alt+shift+d"
+        self.use_llm_cleanup = True if self.use_llm_cleanup is None else bool(self.use_llm_cleanup)
+        try:
+            self.llm_timeout_s = (
+                2.5 if self.llm_timeout_s is None else max(0.1, min(15.0, float(self.llm_timeout_s)))
+            )
+        except (TypeError, ValueError):
+            self.llm_timeout_s = 2.5
+        raw_dict = str(self.dictionary_path).strip() if self.dictionary_path else ""
+        self.dictionary_path = raw_dict if raw_dict else "~/.perla/dictionary.yaml"
+        self.preserve_clipboard = True if self.preserve_clipboard is None else bool(self.preserve_clipboard)
+        try:
+            self.restore_clipboard_delay_ms = (
+                180
+                if self.restore_clipboard_delay_ms is None
+                else max(20, min(2000, int(self.restore_clipboard_delay_ms)))
+            )
+        except (TypeError, ValueError):
+            self.restore_clipboard_delay_ms = 180
+
+
+@dataclass
 class PerlaConfig:
     wake: WakeConfig = field(default_factory=WakeConfig)
     stt: STTConfig = field(default_factory=STTConfig)
@@ -330,6 +365,7 @@ class PerlaConfig:
     dashboard: DashboardConfig = field(default_factory=DashboardConfig)
     rag: RagConfig = field(default_factory=RagConfig)
     github_watchdog: GitHubWatchdogConfig = field(default_factory=GitHubWatchdogConfig)
+    dictation: DictationConfig = field(default_factory=DictationConfig)
 
 
 def _build_section(cls: type[T], raw: Any) -> T:
@@ -408,5 +444,6 @@ def load_config(path: Optional[str | Path] = None) -> PerlaConfig:
         dashboard=_build_section(DashboardConfig, raw_data.get("dashboard")),
         rag=_build_section(RagConfig, raw_data.get("rag")),
         github_watchdog=_build_section(GitHubWatchdogConfig, raw_data.get("github_watchdog")),
+        dictation=_build_section(DictationConfig, raw_data.get("dictation")),
     )
     return _apply_env_overrides(cfg)

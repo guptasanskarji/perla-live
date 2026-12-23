@@ -19,6 +19,7 @@ Strict privacy guarantees:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -34,7 +35,7 @@ import urllib.parse
 import webbrowser
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from perla.utils.context import (
     get_active_browser_tab,
@@ -518,6 +519,9 @@ class ClipboardMemoryManager:
         self._stop_event = threading.Event()
         self._thread_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
+        self._suppress_lock = threading.Lock()
+        self._suppress_depth: int = 0
+        self._suppress_until: float = 0.0
 
         with self._lock:
             self._load_locked(force=True)
@@ -541,6 +545,36 @@ class ClipboardMemoryManager:
     def is_running(self) -> bool:
         with self._thread_lock:
             return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def is_suppressed(self) -> bool:
+        """Return True while transient clipboard mutations (e.g. Perla Flow dictation) are suppressed."""
+        with self._suppress_lock:
+            return self._suppress_depth > 0 or time.monotonic() < self._suppress_until
+
+    def begin_suppress(self) -> None:
+        """Temporarily pause background clipboard polling during synthetic paste operations."""
+        with self._suppress_lock:
+            self._suppress_depth += 1
+
+    def end_suppress(self, *, grace_seconds: float = 0.5) -> None:
+        """Resume clipboard polling after a short grace period so restored clipboard settles."""
+        with self._suppress_lock:
+            self._suppress_depth = max(0, self._suppress_depth - 1)
+            if grace_seconds > 0:
+                self._suppress_until = max(
+                    self._suppress_until,
+                    time.monotonic() + float(grace_seconds),
+                )
+
+    @contextlib.contextmanager
+    def suppress(self, grace_seconds: float = 0.5) -> Iterator[None]:
+        """Context manager suppressing clipboard polling during transient dictation paste/restore."""
+        self.begin_suppress()
+        try:
+            yield
+        finally:
+            self.end_suppress(grace_seconds=grace_seconds)
 
     def _now(self) -> float:
         return float(self._clock_fn())
@@ -708,6 +742,8 @@ class ClipboardMemoryManager:
 
     def poll_once(self) -> Optional[ClipboardEntry]:
         """Read current clipboard once; does zero disk I/O if unchanged (SHA-256 dedup)."""
+        if self.is_suppressed:
+            return None
         try:
             text = self._reader_fn() or ""
         except Exception as exc:
