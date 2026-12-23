@@ -449,7 +449,11 @@ class StandaloneBrain:
                 drill_completed = False
                 if strip_mentor_eval:
                     if full_text and "MENTOR_EVAL" in full_text.upper():
-                        if self.mentor is not None and hasattr(self.mentor, "apply_eval_trailer_if_active"):
+                        if (
+                            "mentor_record_review" not in tools_used
+                            and self.mentor is not None
+                            and hasattr(self.mentor, "apply_eval_trailer_if_active")
+                        ):
                             full_text, _eval_obj = self.mentor.apply_eval_trailer_if_active(full_text)
                         else:
                             full_text, _eval_obj = parse_and_strip_mentor_eval(full_text)

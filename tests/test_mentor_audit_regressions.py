@@ -647,3 +647,77 @@ class TestP2AndP3AuditFixes:
         # P3-16: ConversationConfig allows default_mode="drill"
         conv_cfg = ConversationConfig(default_mode="drill")
         assert conv_cfg.default_mode == "drill"
+
+    def test_final_signoff_p1_tool_plus_trailer_does_not_double_grade(
+        self, tmp_path: Path
+    ) -> None:
+        """If LLM calls mentor_record_review AND emits [MENTOR_EVAL] in the same turn, Card 2 is NOT double-graded or skipped."""
+        mentor = MentorManager(db_path=tmp_path / "mentor.db")
+        mentor.start_drill(limit=3)
+        card1 = mentor.current_drill_card()
+        assert card1 is not None
+        card1_id = card1["id"]
+
+        client = _ScriptedStreamingClient(
+            [
+                (
+                    [],
+                    [
+                        {
+                            "id": "tc_1",
+                            "type": "function",
+                            "function": {
+                                "name": "mentor_record_review",
+                                "arguments": f'{{"card_id": {card1_id}, "rating": 3}}',
+                            },
+                        }
+                    ],
+                ),
+                (
+                    [
+                        "Great explanation! ",
+                        '[MENTOR_EVAL: {"rating": 3, "missing": [], "weak_pattern": ""}]',
+                    ],
+                    [],
+                ),
+            ]
+        )
+        brain = _make_brain(tmp_path, client, mentor)
+        res = brain.respond("My explanation of card 1", mode="drill", allow_tools=True)
+        assert "MENTOR_EVAL" not in res.text
+        assert "mentor_record_review" in res.tool_calls_used
+        assert mentor.is_drill_active is True
+        assert mentor._drill is not None
+        # Exactly 1 card advanced (Card 2 is now active, NOT Card 3!)
+        assert mentor._drill.index == 1
+        assert mentor.store.get_stats()["reviews_7d"] == 1
+
+    def test_final_signoff_p2_disabled_telegram_gates_all_proactive_tg_callbacks(
+        self, tmp_path: Path
+    ) -> None:
+        """With Telegram disabled, scheduler has no TG push callbacks so daily/weekly mentor schedules stamp once without 30s spinning."""
+        mentor = MentorManager(db_path=tmp_path / "mentor.db")
+        sched = ProactiveScheduler(
+            enabled=True,
+            state_path=tmp_path / "proactive_state.json",
+            mentor_manager=mentor,
+            on_telegram_push=None,
+            on_mentor_telegram_push=None,
+            mentor_daily_quiz_time="09:00",
+            mentor_weekly_report_day="sun",
+        )
+        now_sun = datetime(2026, 12, 27, 10, 30, tzinfo=timezone.utc)
+        first = sched.check_mentor_schedules(now=now_sun)
+        assert len(first) == 2
+        # Both daily and weekly state stamped on first tick (zero 30s re-query spin!)
+        assert sched._state.get("last_mentor_daily_quiz_date") == "2026-12-27"
+        assert sched._state.get("last_mentor_weekly_radar_week") == "2026-W52"
+        second = sched.check_mentor_schedules(now=now_sun)
+        assert second == []
+
+        # Verify live_pty.py gates on_telegram_push / on_mentor_telegram_push via tg_ready
+        live_src = (
+            Path(__file__).resolve().parents[1] / "perla" / "live_pty.py"
+        ).read_text(encoding="utf-8")
+        assert "on_telegram_push=(self._push_proactive_telegram if tg_ready else None)" in live_src
+        assert "on_mentor_telegram_push=(self._push_mentor_telegram if tg_ready else None)" in live_src

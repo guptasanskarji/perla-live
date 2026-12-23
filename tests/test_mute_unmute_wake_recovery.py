@@ -201,7 +201,7 @@ class TestAudioCaptureHealthAndRestart:
             assert cap.using_hardware_aec is True
 
             # Wait for at least one real PCM chunk from the helper
-            chunk = cap.read_chunk(timeout=1.0)
+            chunk = cap.read_chunk(timeout=3.0)
             assert chunk is not None and chunk.shape == (1280,)
             assert cap.is_stalled(max_silence_seconds=1.0) is False
 

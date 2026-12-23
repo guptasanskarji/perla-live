@@ -1499,6 +1499,9 @@ class PerlaLivePTY:
                     else None
                 ),
             )
+        tg_ready: bool = bool(
+            self.telegram_bridge is not None and self.telegram_bridge.is_configured
+        )
         self.proactive: ProactiveScheduler = ProactiveScheduler(
             enabled=config.proactive.enabled,
             morning_briefing=config.proactive.morning_briefing,
@@ -1514,33 +1517,25 @@ class PerlaLivePTY:
             gate_context_fn=self._get_proactive_gate_context,
             on_tick=self._check_meeting_suggestion,
             automations=self.automations,
-            on_telegram_push=self._push_proactive_telegram,
-            on_telegram_alert=self._push_terminal_telegram_alert,
+            on_telegram_push=(self._push_proactive_telegram if tg_ready else None),
+            on_telegram_alert=(self._push_terminal_telegram_alert if tg_ready else None),
             shell_watcher=self.shell_watcher if config.shell_hook.enabled else None,
             event_triggers=self.event_triggers,
             watched_repos=[Path.cwd()],
             brain=proactive_brain,
             mentor_manager=self.mentor,
-            on_mentor_telegram_push=(
-                self._push_mentor_telegram
-                if self.telegram_bridge is not None
-                else None
-            ),
+            on_mentor_telegram_push=(self._push_mentor_telegram if tg_ready else None),
             mentor_vault_sync=self.mentor_vault_sync,
             mentor_daily_quiz_time=config.mentor.daily_quiz_time,
             mentor_weekly_report_day=config.mentor.weekly_report_day,
             mentor_passive_friction_enabled=config.mentor.passive_friction_enabled,
             mentor_broker=(
-                self.telegram_bridge.approval_broker
-                if self.telegram_bridge is not None
-                else None
+                self.telegram_bridge.approval_broker if tg_ready else None
             ),
             mentor_quiz_session=self.mentor_quiz_session,
             friction_watcher=self.mentor_friction_watcher,
             mentor_telegram_chat_id=(
-                self.telegram_bridge.allowed_chat_id
-                if self.telegram_bridge is not None
-                else ""
+                self.telegram_bridge.allowed_chat_id if tg_ready else ""
             ),
         )
         self.dashboard: Optional[DashboardServer] = (

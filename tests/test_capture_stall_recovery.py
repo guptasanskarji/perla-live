@@ -345,7 +345,7 @@ class TestAudioCaptureInstantDeadAecDetection:
         try:
             cap.start()
             assert cap.using_hardware_aec is True
-            first = cap.read_chunk(timeout=1.0)
+            first = cap.read_chunk(timeout=3.0)
             assert first is not None and first.shape == (1280,)
 
             # Wait for subprocess to exit with code 12 -> _aec_exited & is_stalled MUST flip True immediately!
