@@ -46,6 +46,7 @@ class BrainToolRegistry:
         brain_config: Optional[BrainConfig] = None,
         vision_client: Optional[Any] = None,
         rag_index: Optional[Any] = None,
+        shell_watcher: Optional[Any] = None,
         browser_guard: Optional[BrowserActionGuard] = None,
         allowed_tools: Optional[frozenset[str] | set[str] | tuple[str, ...]] = None,
     ) -> None:
@@ -55,6 +56,7 @@ class BrainToolRegistry:
         self.brain_config: Optional[BrainConfig] = brain_config
         self.vision_client: Optional[Any] = vision_client
         self.rag_index: Optional[Any] = rag_index
+        self.shell_watcher: Optional[Any] = shell_watcher
         self.allowed_tools: Optional[frozenset[str]] = (
             frozenset(allowed_tools) if allowed_tools is not None else None
         )
@@ -276,6 +278,32 @@ class BrainToolRegistry:
                     },
                 },
             },
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_last_terminal_event",
+                    "description": (
+                        "Read-only inspection of recent failed or completed terminal commands "
+                        "recorded by Perla's opt-in shell hook (returns redacted command, exit code, "
+                        "duration, git repo/branch, and stderr tail)."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "only_failed": {
+                                "type": "boolean",
+                                "description": "If true, return only non-zero exit commands (default true).",
+                                "default": True,
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "description": "Maximum recent terminal events to return (1-10, default 3).",
+                                "default": 3,
+                            },
+                        },
+                    },
+                },
+            },
         ]
         if self.mcp_manager is not None and self.allowed_tools is None:
             try:
@@ -483,6 +511,48 @@ class BrainToolRegistry:
             for h in hits:
                 loc = f"{h.filename} ({h.heading})" if h.heading else h.filename
                 lines.append(f"- [{loc}] {h.snippet} [path: {h.file_path}]")
+            return "\n".join(lines)
+
+        if name == "get_last_terminal_event":
+            from perla.actions.shell_hook import ShellEventWatcher
+
+            raw_only_failed = args.get("only_failed")
+            only_failed = True if raw_only_failed is None else bool(raw_only_failed)
+            try:
+                limit = max(1, min(10, int(args.get("limit") or 3)))
+            except (TypeError, ValueError):
+                limit = 3
+            watcher = (
+                self.shell_watcher
+                if self.shell_watcher is not None
+                else ShellEventWatcher()
+            )
+            events = watcher.get_recent_events(limit=limit, only_failed=only_failed)
+            if not events:
+                return (
+                    "No failed terminal events recorded yet."
+                    if only_failed
+                    else "No terminal events recorded yet. Install the opt-in hook via `perla-doctor --install-shell-hook`."
+                )
+            lines = [
+                f"Recent {'failed ' if only_failed else ''}terminal events ({len(events)}):"
+            ]
+            for idx, ev in enumerate(events, start=1):
+                loc = (
+                    f"{ev.repo}:{ev.branch}"
+                    if (ev.repo and ev.branch)
+                    else (ev.repo or ev.cwd or "unknown")
+                )
+                entry = (
+                    f"{idx}. [exit={ev.exit_code}, {ev.duration_s:.2f}s, {loc}] "
+                    f"{redact_secrets(ev.cmd)}"
+                )
+                if ev.stderr_tail:
+                    tail = redact_secrets(ev.stderr_tail)
+                    if len(tail) > 500:
+                        tail = "..." + tail[-497:]
+                    entry += f"\n   stderr_tail: {tail}"
+                lines.append(entry)
             return "\n".join(lines)
 
         if name.startswith("mcp__") and self.mcp_manager is not None:

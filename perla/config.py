@@ -362,6 +362,60 @@ class DictationConfig:
 
 
 @dataclass
+class ShellHookConfig:
+    enabled: bool = True
+    events_path: str = "~/.perla/shell_events.jsonl"
+    long_cmd_threshold_s: float = 20.0
+    min_fail_duration_s: float = 1.0
+    low_battery_percent: int = 20
+    eod_git_check_hour: int = 19
+    max_events: int = 200
+
+    def __post_init__(self) -> None:
+        self.enabled = True if self.enabled is None else bool(self.enabled)
+        raw_path = str(self.events_path).strip() if self.events_path else ""
+        self.events_path = raw_path if raw_path else "~/.perla/shell_events.jsonl"
+        try:
+            self.long_cmd_threshold_s = (
+                20.0
+                if self.long_cmd_threshold_s is None
+                else max(1.0, float(self.long_cmd_threshold_s))
+            )
+        except (TypeError, ValueError):
+            self.long_cmd_threshold_s = 20.0
+        try:
+            self.min_fail_duration_s = (
+                1.0
+                if self.min_fail_duration_s is None
+                else max(0.0, float(self.min_fail_duration_s))
+            )
+        except (TypeError, ValueError):
+            self.min_fail_duration_s = 1.0
+        try:
+            self.low_battery_percent = (
+                20
+                if self.low_battery_percent is None
+                else max(5, min(50, int(self.low_battery_percent)))
+            )
+        except (TypeError, ValueError):
+            self.low_battery_percent = 20
+        try:
+            self.eod_git_check_hour = (
+                19
+                if self.eod_git_check_hour is None
+                else max(0, min(23, int(self.eod_git_check_hour)))
+            )
+        except (TypeError, ValueError):
+            self.eod_git_check_hour = 19
+        try:
+            self.max_events = (
+                200 if self.max_events is None else max(10, min(5000, int(self.max_events)))
+            )
+        except (TypeError, ValueError):
+            self.max_events = 200
+
+
+@dataclass
 class PerlaConfig:
     wake: WakeConfig = field(default_factory=WakeConfig)
     stt: STTConfig = field(default_factory=STTConfig)
@@ -382,6 +436,7 @@ class PerlaConfig:
     rag: RagConfig = field(default_factory=RagConfig)
     github_watchdog: GitHubWatchdogConfig = field(default_factory=GitHubWatchdogConfig)
     dictation: DictationConfig = field(default_factory=DictationConfig)
+    shell_hook: ShellHookConfig = field(default_factory=ShellHookConfig)
 
 
 def _build_section(cls: type[T], raw: Any) -> T:
@@ -461,5 +516,6 @@ def load_config(path: Optional[str | Path] = None) -> PerlaConfig:
         rag=_build_section(RagConfig, raw_data.get("rag")),
         github_watchdog=_build_section(GitHubWatchdogConfig, raw_data.get("github_watchdog")),
         dictation=_build_section(DictationConfig, raw_data.get("dictation")),
+        shell_hook=_build_section(ShellHookConfig, raw_data.get("shell_hook")),
     )
     return _apply_env_overrides(cfg)

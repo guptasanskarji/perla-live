@@ -142,6 +142,7 @@ REMOTE_SAFE_BRAIN_TOOLS: frozenset[str] = frozenset(
         "set_timer",
         "get_weather",
         "get_current_time",
+        "get_last_terminal_event",
     }
 )
 
@@ -2363,13 +2364,22 @@ class TelegramBridge:
         """Push watched session updates to the whitelisted Telegram user."""
         self.send_proactive_message(summary)
 
-    def send_proactive_message(self, text: str) -> bool:
-        """Push a proactive/automation message to the whitelisted user and record in chat history."""
+    def send_proactive_message(
+        self,
+        text: str,
+        *,
+        reply_markup: Optional[dict[str, Any]] = None,
+    ) -> bool:
+        """Push a proactive/automation message (with optional inline keyboard) to the whitelisted user."""
         clean = redact_secrets((text or "").strip())[:4000]
         if not clean or not self.is_configured or self.api is None:
             return False
         try:
-            self.api.send_message(self.allowed_chat_id, clean)
+            self._send_api_message(
+                self.allowed_chat_id,
+                clean,
+                reply_markup=reply_markup if self.inline_controls else None,
+            )
             append_telegram_chat_message(
                 self.chat_log_path,
                 direction="out",
@@ -3463,6 +3473,7 @@ def build_bridge_from_config(
     automations: Optional[PersonalAutomationManager] = None,
     session_watcher: Optional[Any] = None,
     rag_index: Optional[Any] = None,
+    shell_watcher: Optional[Any] = None,
     vault_dir: Optional[str | Path] = None,
     transcriber: Optional[Callable[[np.ndarray], str]] = None,
     agy_responder: Optional[Callable[..., tuple[bool, str]]] = None,
@@ -3479,6 +3490,7 @@ def build_bridge_from_config(
             notes_timers=nt,
             default_city=config.weather.default_city,
             brain_config=config.brain,
+            shell_watcher=shell_watcher,
             allowed_tools=REMOTE_SAFE_BRAIN_TOOLS,
         )
         br: StandaloneBrain = StandaloneBrain(

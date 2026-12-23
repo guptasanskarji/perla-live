@@ -6,6 +6,13 @@ from perla.proactive.automations import (
     AutomationRule,
     PersonalAutomationManager,
 )
+from perla.proactive.event_triggers import (
+    LocalEventTriggerBus,
+    TriggerAlert,
+    build_shell_alert_card,
+    read_battery_status,
+    register_terminal_callbacks,
+)
 from perla.proactive.gates import (
     SILENT_PILL,
     SPEAK,
@@ -29,6 +36,7 @@ __all__ = [
     "DEFAULT_AUTOMATIONS_PATH",
     "DEFAULT_PROACTIVE_STATE_PATH",
     "DeliveryMode",
+    "LocalEventTriggerBus",
     "PersonalAutomationManager",
     "ProactiveNotification",
     "ProactiveScheduler",
@@ -36,8 +44,12 @@ __all__ = [
     "SILENT_PILL",
     "SPEAK",
     "SUPPRESS",
+    "TriggerAlert",
+    "build_shell_alert_card",
     "evaluate_proactive_gate",
     "fetch_important_gmail_summary",
     "is_dnd_active",
     "is_in_active_call",
+    "read_battery_status",
+    "register_terminal_callbacks",
 ]

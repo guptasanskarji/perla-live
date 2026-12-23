@@ -83,6 +83,7 @@ class StandaloneBrain:
         apple_fm_probe: Optional[Callable[[], bool]] = None,
         mcp_manager: Optional[MCPManager] = None,
         rag_index: Optional[Any] = None,
+        shell_watcher: Optional[Any] = None,
         browser_guard: Optional[BrowserActionGuard] = None,
     ) -> None:
         if config is None:
@@ -102,6 +103,7 @@ class StandaloneBrain:
             mcp_manager=mcp_manager,
             brain_config=self.config,
             rag_index=rag_index,
+            shell_watcher=shell_watcher,
             browser_guard=browser_guard,
         )
         self.session = session or BrainSession(

@@ -307,3 +307,15 @@ dictation:
   dictionary_path: "~/.perla/dictionary.yaml"
   preserve_clipboard: true
   restore_clipboard_delay_ms: 180
+
+shell_hook:
+  # Universal Terminal & Build Hook Copilot + Local Event Triggers ("Warp-in-Any-Terminal").
+  # Opt-in hook install via `perla-doctor --install-shell-hook` or `perla-setup --install-shell-hook`.
+  # Strictly read-only diagnosis (NEVER auto-re-runs shell commands).
+  enabled: true
+  events_path: "~/.perla/shell_events.jsonl"
+  long_cmd_threshold_s: 20.0
+  min_fail_duration_s: 1.0
+  low_battery_percent: 20
+  eod_git_check_hour: 19
+  max_events: 200

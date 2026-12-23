@@ -1193,9 +1193,34 @@ def main() -> None:
         action="store_true",
         help="Run the 60-second interactive setup wizard (API keys, wake phrase, default voice mode)",
     )
+    parser.add_argument(
+        "--install-shell-hook",
+        action="store_true",
+        help="Install opt-in Universal Terminal shell hook (zsh/bash/powershell)",
+    )
+    parser.add_argument(
+        "--uninstall-shell-hook",
+        action="store_true",
+        help="Remove opt-in Universal Terminal shell hook from your shell RC file",
+    )
+    parser.add_argument(
+        "--shell",
+        choices=("zsh", "bash", "powershell"),
+        default=None,
+        help="Target shell for --install-shell-hook / --uninstall-shell-hook (auto-detected if omitted)",
+    )
     args = parser.parse_args()
 
     cfg_path = Path(args.config)
+    if args.install_shell_hook or args.uninstall_shell_hook:
+        from perla.actions.shell_hook import install_shell_hook
+
+        res = install_shell_hook(
+            shell=args.shell,
+            uninstall=bool(args.uninstall_shell_hook),
+        )
+        print(res.get("message", ""))
+        sys.exit(0 if res.get("ok") else 1)
     if args.wizard:
         from perla.setup_wizard import run_setup_wizard
 

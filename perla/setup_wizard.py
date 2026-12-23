@@ -516,7 +516,32 @@ def main() -> None:
         default=str(DEFAULT_SECRETS_PATH),
         help="Path to ~/.perla/secrets.env",
     )
+    parser.add_argument(
+        "--install-shell-hook",
+        action="store_true",
+        help="Install opt-in Universal Terminal shell hook (zsh/bash/powershell)",
+    )
+    parser.add_argument(
+        "--uninstall-shell-hook",
+        action="store_true",
+        help="Remove opt-in Universal Terminal shell hook from your shell RC file",
+    )
+    parser.add_argument(
+        "--shell",
+        choices=("zsh", "bash", "powershell"),
+        default=None,
+        help="Target shell for --install-shell-hook / --uninstall-shell-hook (auto-detected if omitted)",
+    )
     args = parser.parse_args()
+    if args.install_shell_hook or args.uninstall_shell_hook:
+        from perla.actions.shell_hook import install_shell_hook
+
+        res = install_shell_hook(
+            shell=args.shell,
+            uninstall=bool(args.uninstall_shell_hook),
+        )
+        print(res.get("message", ""))
+        sys.exit(0 if res.get("ok") else 1)
     result = run_setup_wizard(config_path=args.config, secrets_path=args.secrets)
     sys.exit(0 if result.get("ok") else 1)
 

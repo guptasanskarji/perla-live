@@ -23,7 +23,9 @@ from typing import Any, Callable, Optional
 
 from perla.actions.calendar_sync import CalendarEvent, fetch_upcoming_google_calendar_events
 from perla.actions.commands import fetch_weather
+from perla.actions.shell_hook import ShellEventWatcher
 from perla.proactive.automations import PersonalAutomationManager
+from perla.proactive.event_triggers import LocalEventTriggerBus, TriggerAlert
 from perla.proactive.gates import (
     SILENT_PILL,
     SPEAK,
@@ -342,6 +344,10 @@ class ProactiveScheduler:
         on_tick: Optional[Callable[[], None]] = None,
         automations: Optional[PersonalAutomationManager] = None,
         on_telegram_push: Optional[Callable[[str], bool]] = None,
+        on_telegram_alert: Optional[Callable[[TriggerAlert], bool]] = None,
+        shell_watcher: Optional[ShellEventWatcher] = None,
+        event_triggers: Optional[LocalEventTriggerBus] = None,
+        watched_repos: Optional[list[Path | str]] = None,
         brain: Optional[Any] = None,
     ) -> None:
         self.enabled = bool(enabled)
@@ -366,6 +372,10 @@ class ProactiveScheduler:
         self._on_tick = on_tick
         self.automations = automations
         self._on_telegram_push = on_telegram_push
+        self._on_telegram_alert = on_telegram_alert
+        self.shell_watcher = shell_watcher
+        self.event_triggers = event_triggers
+        self._watched_repos: list[Path | str] = list(watched_repos or [])
         if brain is not None:
             from perla.bridge.telegram import _isolate_remote_brain
 
@@ -896,6 +906,49 @@ class ProactiveScheduler:
         return emitted
 
     # ------------------------------------------------------------------
+    # 6. Local Event Triggers (Shell Hook, Low Battery, EOD Git)
+    # ------------------------------------------------------------------
+
+    def check_event_triggers(self, *, now: Optional[datetime] = None) -> list[ProactiveNotification]:
+        """Evaluate local terminal/battery/git event triggers gated by proactive respect rules."""
+        if self.event_triggers is None:
+            return []
+        ref_now = now or self._now()
+        alerts: list[TriggerAlert] = []
+        if self.shell_watcher is not None:
+            try:
+                alerts.extend(self.event_triggers.check_shell_events(self.shell_watcher))
+            except Exception as exc:
+                logger.debug("Shell event trigger check skipped: %s", exc)
+        try:
+            bat_alert = self.event_triggers.check_low_battery()
+            if bat_alert is not None:
+                alerts.append(bat_alert)
+        except Exception as exc:
+            logger.debug("Low battery check skipped: %s", exc)
+        try:
+            repos: list[Path | str] = list(self._watched_repos)
+            for discovered in self.event_triggers.discovered_repos():
+                if discovered not in repos:
+                    repos.append(discovered)
+            if repos:
+                alerts.extend(self.event_triggers.check_eod_uncommitted_git(repos, now=ref_now))
+        except Exception as exc:
+            logger.debug("EOD git check skipped: %s", exc)
+
+        emitted: list[ProactiveNotification] = []
+        for alert in alerts:
+            note = self._dispatch(alert.kind, alert.title, alert.message)
+            if note is not None:
+                emitted.append(note)
+                if self._on_telegram_alert is not None:
+                    try:
+                        self._on_telegram_alert(alert)
+                    except Exception as exc:
+                        logger.debug("Event trigger Telegram alert failed: %s", exc)
+        return emitted
+
+    # ------------------------------------------------------------------
     # Tick & Background Daemon Lifecycle
     # ------------------------------------------------------------------
 
@@ -908,6 +961,7 @@ class ProactiveScheduler:
         emitted.extend(self.check_pre_meeting_nudges(now=ref_now))
         emitted.extend(self.check_follow_ups(now=ref_now))
         emitted.extend(self.check_personal_automations(now=ref_now))
+        emitted.extend(self.check_event_triggers(now=ref_now))
         brk = self.check_break_coach(now=ref_now)
         if brk is not None:
             emitted.append(brk)

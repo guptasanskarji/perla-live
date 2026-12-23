@@ -57,6 +57,7 @@ from perla.actions import (
     is_diagnostics_request,
     run_voice_diagnostics,
 )
+from perla.actions.shell_hook import ShellEventWatcher
 from perla.audio.barge_in import AdaptiveBargeInDetector, BargeInSettings
 from perla.audio.capture import AudioCapture
 from perla.audio.cues import AudioCues
@@ -84,11 +85,15 @@ from perla.memory import ClipboardMemoryManager, PersonalMemoryManager
 from perla.plugins import PluginManager
 from perla.proactive import SPEAK as PROACTIVE_SPEAK
 from perla.proactive import (
+    LocalEventTriggerBus,
     PersonalAutomationManager,
     ProactiveNotification,
     ProactiveScheduler,
+    TriggerAlert,
+    build_shell_alert_card,
     fetch_important_gmail_summary,
     is_dnd_active,
+    register_terminal_callbacks,
 )
 from perla.rag import (
     SecondBrainIndex,
@@ -1368,6 +1373,21 @@ class PerlaLivePTY:
             confirmation_gate=self.browser_gate,
             on_prompt=self._on_browser_confirmation_prompt,
         )
+        self.shell_watcher: ShellEventWatcher = ShellEventWatcher(
+            events_path=config.shell_hook.events_path,
+            max_events=config.shell_hook.max_events,
+            start_at_end=True,
+        )
+        self.event_triggers: Optional[LocalEventTriggerBus] = (
+            LocalEventTriggerBus(
+                long_cmd_threshold_s=config.shell_hook.long_cmd_threshold_s,
+                min_fail_duration_s=config.shell_hook.min_fail_duration_s,
+                low_battery_percent=config.shell_hook.low_battery_percent,
+                eod_git_check_hour=config.shell_hook.eod_git_check_hour,
+            )
+            if config.shell_hook.enabled
+            else None
+        )
         self.brain: Optional[StandaloneBrain] = (
             StandaloneBrain(
                 config=config.brain,
@@ -1378,6 +1398,7 @@ class PerlaLivePTY:
                 max_memory_items=config.memory.max_context_items,
                 max_memory_chars=config.memory.max_context_chars,
                 rag_index=self.rag_index,
+                shell_watcher=self.shell_watcher,
                 browser_guard=self.browser_guard,
             )
             if self.is_standalone
@@ -1416,6 +1437,7 @@ class PerlaLivePTY:
                 automations=self.automations,
                 session_watcher=self.session_watcher,
                 rag_index=self.rag_index,
+                shell_watcher=self.shell_watcher,
                 vault_dir=config.memory.vault_dir,
                 transcriber=self._transcribe_meeting_chunk,
                 agy_responder=(
@@ -1433,6 +1455,16 @@ class PerlaLivePTY:
             if self.brain is not None
             else (self.telegram_bridge.brain if self.telegram_bridge is not None else None)
         )
+        if self.telegram_bridge is not None:
+            register_terminal_callbacks(
+                self.telegram_bridge,
+                brain=proactive_brain,
+                agy_responder=(
+                    self.dispatch_remote_agy_query
+                    if (self.backend == "agy" and not self.is_standalone)
+                    else None
+                ),
+            )
         self.proactive: ProactiveScheduler = ProactiveScheduler(
             enabled=config.proactive.enabled,
             morning_briefing=config.proactive.morning_briefing,
@@ -1449,6 +1481,10 @@ class PerlaLivePTY:
             on_tick=self._check_meeting_suggestion,
             automations=self.automations,
             on_telegram_push=self._push_proactive_telegram,
+            on_telegram_alert=self._push_terminal_telegram_alert,
+            shell_watcher=self.shell_watcher if config.shell_hook.enabled else None,
+            event_triggers=self.event_triggers,
+            watched_repos=[Path.cwd()],
             brain=proactive_brain,
         )
         self.dashboard: Optional[DashboardServer] = (
@@ -4322,6 +4358,19 @@ class PerlaLivePTY:
         if bridge is None:
             return False
         return bridge.send_proactive_message(text)
+
+    def _push_terminal_telegram_alert(self, alert: TriggerAlert) -> bool:
+        """Push a local event trigger alert to Telegram (with inline Explain/agy buttons on build fail)."""
+        bridge = getattr(self, "telegram_bridge", None)
+        if bridge is None or not bridge.is_configured:
+            return False
+        if alert.event is not None and alert.kind == "on_build_fail" and bridge.inline_controls:
+            card_text, reply_markup = build_shell_alert_card(
+                alert.event,
+                bridge.approval_broker,
+            )
+            return bridge.send_proactive_message(card_text, reply_markup=reply_markup)
+        return bridge.send_proactive_message(f"{alert.title}\n{alert.message}")
 
     def _on_watched_session_update(self, session: Any, summary: str) -> None:
         """Show a subtle laptop HUD pill and push concise redacted updates to Telegram."""
