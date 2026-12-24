@@ -12,7 +12,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RepoDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-Set-Location $RepoDir
+Set-Location -LiteralPath $RepoDir
 
 function Find-CompatiblePython {
     $candidates = @(
@@ -57,15 +57,38 @@ Write-Host "==> Using Python $pyVer ($($py.Exe) $($py.Args -join ' '))"
 $venvPython = Join-Path $RepoDir ".venv\Scripts\python.exe"
 $venvSetup  = Join-Path $RepoDir ".venv\Scripts\perla-setup.exe"
 
-if (-not (Test-Path $venvPython)) {
+$recreateVenv = $false
+if (-not (Test-Path -LiteralPath $venvPython)) {
+    $recreateVenv = $true
+} else {
+    $venvOk = $false
+    try {
+        & $venvPython -c "import sys; sys.exit(0 if (3, 10) <= sys.version_info[:2] < (3, 14) else 1)" *> $null
+        if ($LASTEXITCODE -eq 0) {
+            $venvOk = $true
+        }
+    } catch {
+        $venvOk = $false
+    }
+    if (-not $venvOk) {
+        Write-Host "==> Existing .venv Python is incompatible or broken (requires Python 3.10-3.13); recreating .venv..."
+        $venvDir = Join-Path $RepoDir ".venv"
+        if (Test-Path -LiteralPath $venvDir) {
+            Remove-Item -LiteralPath $venvDir -Recurse -Force
+        }
+        $recreateVenv = $true
+    } else {
+        Write-Host "==> Reusing existing virtual environment (.venv)"
+    }
+}
+
+if ($recreateVenv) {
     Write-Host "==> Creating virtual environment (.venv)..."
     $venvArgs = @($py.Args) + @("-m", "venv", ".venv")
     & $py.Exe @venvArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to create .venv (exit code $LASTEXITCODE)"
     }
-} else {
-    Write-Host "==> Reusing existing virtual environment (.venv)"
 }
 
 Write-Host "==> Installing Perla dependencies into .venv..."
@@ -86,13 +109,13 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $globalBin = Join-Path $env:LOCALAPPDATA "Perla\bin"
-if ($env:Path -notlike "*$globalBin*") {
+if ((($env:Path -split ';') | Where-Object { $_ -ieq $globalBin }).Count -eq 0) {
     $env:Path = "$globalBin;$env:Path"
 }
 
 if (-not $NoWizard) {
     Write-Host "==> Launching 60-second Perla setup wizard..."
-    & $venvSetup
+    & $venvSetup --no-global
     if ($LASTEXITCODE -ne 0) {
         throw "perla-setup failed (exit code $LASTEXITCODE)"
     }

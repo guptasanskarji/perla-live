@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from perla.config import resolve_default_config_path
+from perla.config import resolve_base_dir, resolve_default_config_path
 from perla.setup_wizard import run_setup_wizard
 from perla.utils.global_cli import (
     GLOBAL_COMMANDS,
@@ -181,16 +181,137 @@ class TestPosixGlobalCliInstaller:
         assert res["installed"] == []
         assert not (tmp_path / ".zshrc").exists()
 
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics")
+    def test_posix_same_source_and_target_dir_avoids_self_symlink_loop(self, tmp_path: Path):
+        bin_dir = tmp_path / "local_bin"
+        bin_dir.mkdir(parents=True)
+        for cmd in GLOBAL_COMMANDS:
+            script = bin_dir / cmd
+            script.write_text(f"#!/usr/bin/env sh\n# perla entrypoint\necho {cmd}\n", encoding="utf-8")
+            os.chmod(script, 0o755)
+
+        zshrc = tmp_path / ".zshrc"
+        res = install_global_commands(
+            venv_bin_dir=bin_dir,
+            bin_dir=bin_dir,
+            rc_paths=[zshrc],
+            update_path=True,
+            platform_name="darwin",
+        )
+        assert res["ok"] is True
+        assert set(res["installed"]) == set(GLOBAL_COMMANDS)
+        assert set(res["already_installed"]) == set(GLOBAL_COMMANDS)
+        assert res["skipped_collisions"] == []
+
+        for cmd in GLOBAL_COMMANDS:
+            target = bin_dir / cmd
+            assert target.is_file()
+            assert not target.is_symlink()
+            # Must not raise ELOOP when reading/resolving
+            assert f"echo {cmd}" in target.read_text(encoding="utf-8")
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX file/symlink semantics")
+    def test_posix_refuses_to_clobber_unrelated_non_perla_binary(self, tmp_path: Path):
+        venv_bin = _make_fake_posix_venv_bin(tmp_path)
+        bin_dir = tmp_path / "local_bin"
+        bin_dir.mkdir(parents=True)
+
+        # Unrelated user binary named `perla` (does not mention perla)
+        unrelated = bin_dir / "perla"
+        unrelated_bytes = b"#!/bin/sh\necho custom-unrelated-binary\n"
+        unrelated.write_bytes(unrelated_bytes)
+        os.chmod(unrelated, 0o755)
+
+        # Existing Perla Python entrypoint script at `perla-doctor` (mentions perla -> safe to replace)
+        old_perla_script = bin_dir / "perla-doctor"
+        old_perla_script.write_text(
+            "#!/usr/bin/env python3\nfrom perla.doctor import main\nmain()\n",
+            encoding="utf-8",
+        )
+        os.chmod(old_perla_script, 0o755)
+
+        res = install_global_commands(
+            venv_bin_dir=venv_bin,
+            bin_dir=bin_dir,
+            rc_paths=[tmp_path / ".zshrc"],
+            update_path=True,
+            platform_name="linux",
+        )
+        assert res["ok"] is True
+        assert res["skipped_collisions"] == ["perla"]
+        assert "perla" not in res["installed"]
+        assert "perla-doctor" in res["installed"]
+        assert "Warning" in res["message"]
+        assert "perla" in res["message"]
+
+        # Unrelated binary MUST be completely untouched and NOT a symlink
+        assert not unrelated.is_symlink()
+        assert unrelated.read_bytes() == unrelated_bytes
+
+        # Old Perla script was cleanly replaced with symlink
+        assert (bin_dir / "perla-doctor").is_symlink()
+        assert (bin_dir / "perla-doctor").resolve() == (venv_bin / "perla-doctor").resolve()
+
 
 class TestWindowsGlobalCliShims:
-    def test_windows_cmd_shim_escaping_and_crlf(self):
-        shim = build_windows_cmd_shim(r"C:\Users\Dev%1\perla\.venv\Scripts\perla-live.exe")
-        assert shim == '@echo off\r\n"C:\\Users\\Dev%%1\\perla\\.venv\\Scripts\\perla-live.exe" %*\r\n'
+    def test_windows_cmd_shim_escaping_delayed_expansion_and_crlf(self):
+        shim = build_windows_cmd_shim(r"C:\Users\Dev%1!bang!\perla\.venv\Scripts\perla-live.exe")
+        assert shim == (
+            "@echo off\r\n"
+            "setlocal DisableDelayedExpansion\r\n"
+            '"C:\\Users\\Dev%%1!bang!\\perla\\.venv\\Scripts\\perla-live.exe" %*\r\n'
+        )
 
         with pytest.raises(ValueError):
             build_windows_cmd_shim('C:\\bad"path\\perla.exe')
         with pytest.raises(ValueError):
             build_windows_cmd_shim("C:\\bad\npath\\perla.exe")
+
+    def test_windows_same_dir_avoids_cmd_recursion_and_refuses_non_perla_collision(
+        self, tmp_path: Path
+    ):
+        # Case A: source_bin_dir == target_bin_dir with existing .cmd shims (no self-recursion)
+        same_dir = tmp_path / "same_win_bin"
+        same_dir.mkdir(parents=True)
+        for cmd in GLOBAL_COMMANDS:
+            (same_dir / f"{cmd}.cmd").write_bytes(
+                f"@echo off\r\necho original-{cmd}\r\n".encode("utf-8")
+            )
+
+        res_same = install_global_commands(
+            venv_bin_dir=same_dir,
+            bin_dir=same_dir,
+            update_path=False,
+            platform_name="win32",
+        )
+        assert res_same["ok"] is True
+        assert set(res_same["already_installed"]) == set(GLOBAL_COMMANDS)
+        assert res_same["skipped_collisions"] == []
+        # Original .cmd must NOT be overwritten to call itself
+        assert (same_dir / "perla-live.cmd").read_bytes() == (
+            b"@echo off\r\necho original-perla-live\r\n"
+        )
+
+        # Case B: unrelated non-Perla .cmd at destination is refused without clobbering
+        scripts_dir = _make_fake_windows_venv_scripts(tmp_path)
+        win_bin = tmp_path / "win_collision_bin"
+        win_bin.mkdir(parents=True)
+        unrelated_cmd = win_bin / "perla.cmd"
+        unrelated_bytes = b"@echo off\r\necho my unrelated batch tool\r\n"
+        unrelated_cmd.write_bytes(unrelated_bytes)
+
+        res_col = install_global_commands(
+            venv_bin_dir=scripts_dir,
+            bin_dir=win_bin,
+            update_path=False,
+            platform_name="win32",
+        )
+        assert res_col["ok"] is True
+        assert res_col["skipped_collisions"] == ["perla"]
+        assert "perla" not in res_col["installed"]
+        assert "perla-live" in res_col["installed"]
+        assert unrelated_cmd.read_bytes() == unrelated_bytes
+        assert b"setlocal DisableDelayedExpansion\r\n" in (win_bin / "perla-live.cmd").read_bytes()
 
     def test_windows_install_and_uninstall_with_injectable_path_updater(self, tmp_path: Path):
         scripts_dir = _make_fake_windows_venv_scripts(tmp_path)
@@ -311,6 +432,55 @@ class TestDefaultConfigResolution:
         pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         assert '"config.yaml" = "perla/_bundled/config.yaml"' in pyproject
 
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics")
+    def test_resolve_default_config_path_preserves_dangling_symlink(self, tmp_path: Path):
+        missing_repo = tmp_path / "no_repo"
+        dangling_target = tmp_path / "not_mounted_dotfiles" / "config.yaml"
+        user_cfg = tmp_path / "home" / ".perla" / "config.yaml"
+        user_cfg.parent.mkdir(parents=True)
+        os.symlink(dangling_target, user_cfg)
+
+        bundled_cfg = tmp_path / "pkg" / "_bundled" / "config.yaml"
+        bundled_cfg.parent.mkdir(parents=True)
+        bundled_cfg.write_text("gateway:\n  active_backend: auto\n", encoding="utf-8")
+
+        resolved = resolve_default_config_path(
+            repo_root=missing_repo,
+            user_config_path=user_cfg,
+            bundled_config_path=bundled_cfg,
+        )
+        assert resolved == user_cfg
+        assert user_cfg.is_symlink()
+        assert os.readlink(user_cfg) == str(dangling_target)
+        assert not dangling_target.exists()
+
+    def test_resolve_base_dir_falls_back_to_repo_root_and_bundled_dir(self, tmp_path: Path):
+        # Custom config outside repo -> falls back to repo root containing ui/ & assets/
+        custom_cfg = tmp_path / "custom" / "config.yaml"
+        custom_cfg.parent.mkdir(parents=True)
+        custom_cfg.write_text("gateway:\n  active_backend: agy\n", encoding="utf-8")
+
+        resolved = resolve_base_dir(custom_cfg)
+        assert resolved == REPO_ROOT
+        assert (resolved / "ui").is_dir()
+        assert (resolved / "assets").is_dir()
+
+        # Config directory that directly contains assets/ takes priority
+        local_assets_dir = tmp_path / "with_assets"
+        (local_assets_dir / "assets").mkdir(parents=True)
+        local_cfg = local_assets_dir / "config.yaml"
+        assert resolve_base_dir(local_cfg) == local_assets_dir
+
+        # Wheel/bundled fallback when neither config parent nor repo_root has ui/assets
+        empty_repo = tmp_path / "empty_repo"
+        empty_repo.mkdir()
+        fake_bundled = tmp_path / "pkg_bundled"
+        fake_bundled.mkdir()
+        assert (
+            resolve_base_dir(custom_cfg, repo_root=empty_repo, bundled_dir=fake_bundled)
+            == fake_bundled
+        )
+
 
 class TestInstallersAndCliWiring:
     def test_install_sh_is_executable_valid_bash_and_private(self):
@@ -329,21 +499,39 @@ class TestInstallersAndCliWiring:
         text = script.read_text(encoding="utf-8")
         assert "--no-wizard" in text
         assert "--install-global" in text
+        assert "--no-global" in text
         assert "perla-setup" in text
         assert "PerlaHUD.swift" in text
+        assert "(3, 10) <= sys.version_info[:2] < (3, 14)" in text
+        assert "recreating .venv" in text
         assert "/Users/" not in text
         assert "C:\\Users\\" not in text
 
-    def test_install_ps1_structure_and_privacy(self):
+    def test_install_ps1_structure_literal_path_venv_check_and_privacy(self):
         script = REPO_ROOT / "install.ps1"
         assert script.is_file()
         text = script.read_text(encoding="utf-8")
         assert "-NoWizard" in text or "$NoWizard" in text
         assert "--install-global" in text
+        assert "--no-global" in text
         assert "pip install -e ." in text
         assert "perla-setup.exe" in text
+        assert "Set-Location -LiteralPath $RepoDir" in text
+        assert "Test-Path -LiteralPath $venvPython" in text
+        assert "(3, 10) <= sys.version_info[:2] < (3, 14)" in text
+        assert "Where-Object { $_ -ieq $globalBin }" in text
+        assert "-notlike" not in text
         assert "/Users/" not in text
         assert "C:\\Users\\" not in text
+
+    def test_readme_has_updated_cli_and_doctor_counts(self):
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        assert "6 CLI scripts (perla, perla-live, perla-setup," in readme
+        assert "19-check diagnostics" in readme
+        assert "19/19" in readme
+        assert "5 CLI scripts" not in readme
+        assert "18-check" not in readme
+        assert "18/18" not in readme
 
     def test_setup_wizard_auto_install_global_wiring(self, tmp_path: Path):
         cfg_path = tmp_path / "config.yaml"

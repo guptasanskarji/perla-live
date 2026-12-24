@@ -22,7 +22,12 @@ from perla.audio.vad import find_silero_vad_model
 from perla.audio.voiceprint import OwnerVoiceprintVerifier
 from perla.brain.apple_fm import AppleFoundationModelsClient, format_apple_fm_hint
 from perla.bridge import resolve_telegram_credentials
-from perla.config import PerlaConfig, load_config, resolve_default_config_path
+from perla.config import (
+    PerlaConfig,
+    load_config,
+    resolve_base_dir,
+    resolve_default_config_path,
+)
 from perla.live_pty import is_using_builtin_speakers
 from perla.mcp import DEFAULT_MCP_CONFIG_PATH, load_mcp_server_configs, setup_mcp_config
 from perla.memory import PersonalMemoryManager
@@ -735,7 +740,7 @@ def _check_logging_and_cleanup(cfg: PerlaConfig) -> dict[str, Any]:
 
 def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
     """Run all readiness checks and return structured diagnostic results."""
-    base_dir = config_path.parent if config_path.exists() else Path.cwd()
+    base_dir = resolve_base_dir(config_path)
     cfg = load_config(str(config_path))
     checks: list[dict[str, Any]] = []
 

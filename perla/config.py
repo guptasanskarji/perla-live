@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import os
-import threading
+import tempfile
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Optional, TypeVar
@@ -11,6 +12,46 @@ from typing import Any, Optional, TypeVar
 import yaml
 
 T = TypeVar("T")
+
+
+def resolve_base_dir(
+    config_path: Path,
+    *,
+    repo_root: Optional[Path] = None,
+    bundled_dir: Optional[Path] = None,
+) -> Path:
+    """Resolve Perla's asset/helper base directory (`ui/`, `assets/`, `models/`).
+
+    Resolution order:
+      1. `config_path.parent` if `(config_path.parent / "ui").is_dir()` or
+         `(config_path.parent / "assets").is_dir()`.
+      2. Editable repository root (`Path(__file__).resolve().parent.parent`) if it
+         contains `ui/` or `assets/`.
+      3. Wheel-bundled `perla/_bundled` directory if it exists.
+      4. Fallback: `config_path.parent` if `config_path.exists()` else `Path.cwd()`.
+    """
+    cfg_path = Path(config_path).expanduser()
+    cfg_parent = cfg_path.parent
+    if (cfg_parent / "ui").is_dir() or (cfg_parent / "assets").is_dir():
+        return cfg_parent
+
+    effective_repo = (
+        Path(repo_root).expanduser()
+        if repo_root is not None
+        else Path(__file__).resolve().parent.parent
+    )
+    if (effective_repo / "ui").is_dir() or (effective_repo / "assets").is_dir():
+        return effective_repo
+
+    effective_bundled = (
+        Path(bundled_dir).expanduser()
+        if bundled_dir is not None
+        else (Path(__file__).resolve().parent / "_bundled")
+    )
+    if effective_bundled.exists():
+        return effective_bundled
+
+    return cfg_parent if cfg_path.exists() else Path.cwd()
 
 
 def resolve_default_config_path(
@@ -23,9 +64,9 @@ def resolve_default_config_path(
 
     Resolution order:
       1. Editable repo-root `<repo>/config.yaml` if present (preserves editable-install behavior).
-      2. Per-user `~/.perla/config.yaml` if already present.
-      3. Wheel-bundled `perla/_bundled/config.yaml` -> atomically copied (`0600` on POSIX)
-         to `~/.perla/config.yaml` and returned.
+      2. Per-user `~/.perla/config.yaml` if already present (including symlinks).
+      3. Wheel-bundled `perla/_bundled/config.yaml` -> atomically & non-clobberingly copied
+         (`0600` on POSIX) to `~/.perla/config.yaml` and returned.
       4. Fallback: `<repo>/config.yaml`.
     """
     repo_cfg = (
@@ -41,7 +82,7 @@ def resolve_default_config_path(
         if user_config_path is not None
         else (Path.home() / ".perla" / "config.yaml")
     )
-    if user_cfg.is_file():
+    if user_cfg.is_file() or user_cfg.is_symlink():
         return user_cfg
 
     bundled_cfg = (
@@ -57,30 +98,62 @@ def resolve_default_config_path(
                 os.chmod(user_cfg.parent, 0o700)
             except OSError:
                 pass
-        tmp = user_cfg.with_name(f".{user_cfg.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        try:
-            if os.name == "posix":
-                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(user_cfg.parent),
+                prefix=f".{user_cfg.name}.",
+            )
+            tmp_path = Path(tmp_name)
+            try:
                 try:
                     os.fchmod(fd, 0o600)
                 except OSError:
                     pass
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     fh.write(content)
-            else:
-                tmp.write_text(content, encoding="utf-8")
-            os.replace(tmp, user_cfg)
-            if os.name == "posix":
                 try:
-                    os.chmod(user_cfg, 0o600)
+                    os.link(str(tmp_path), str(user_cfg))
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    if exc.errno not in (
+                        errno.EPERM,
+                        errno.ENOTSUP,
+                        errno.EOPNOTSUPP,
+                        errno.EXDEV,
+                    ):
+                        raise
+                    try:
+                        excl_fd = os.open(
+                            str(user_cfg),
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                            0o600,
+                        )
+                    except FileExistsError:
+                        pass
+                    else:
+                        try:
+                            os.fchmod(excl_fd, 0o600)
+                        except OSError:
+                            pass
+                        with os.fdopen(excl_fd, "w", encoding="utf-8") as fh:
+                            fh.write(content)
+            finally:
+                try:
+                    tmp_path.unlink(missing_ok=True)
                 except OSError:
                     pass
-        except Exception:
+        else:
             try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
+                fd = os.open(
+                    str(user_cfg),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+            except FileExistsError:
                 pass
-            raise
+            else:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(content)
         return user_cfg
 
     return repo_cfg

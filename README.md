@@ -591,7 +591,7 @@ perla-doctor
 ```text
 perla-live/
 ├── config.yaml                       # Live hot-reloaded configuration
-├── pyproject.toml                    # Package metadata & 5 CLI scripts (perla, perla-live, perla-doctor, perla-bridge, perla-dashboard)
+├── pyproject.toml                    # Package metadata & 6 CLI scripts (perla, perla-live, perla-setup, perla-doctor, perla-bridge, perla-dashboard)
 ├── scripts/
 │   └── verify.sh                     # Fast regression guard (pytest + Swift UI smoke + ruff)
 ├── ui/
@@ -603,7 +603,7 @@ perla-live/
 │   ├── cli.py                        # CLI entrypoint wrapper forwarding to perla.live_pty.main
 │   ├── live_pty.py                   # Interactive PTY + Headless + Standalone Brain orchestrator + Mute/Stall recovery
 │   ├── config.py                     # Dataclass YAML + environment variable config loader
-│   ├── doctor.py                     # `perla-doctor` 18-check diagnostics, --enroll-voice, --index-folder, --setup-mcp, autostart
+│   ├── doctor.py                     # `perla-doctor` 19-check diagnostics, --enroll-voice, --index-folder, --setup-mcp, autostart
 │   ├── audio/
 │   │   ├── capture.py                # Native-rate capture + resampling + prefer_builtin_mic + stall detection + restart
 │   │   ├── barge_in.py               # Adaptive speaker & headphone voice barge-in detector
@@ -732,7 +732,7 @@ All runtime settings live in [`config.yaml`](config.yaml) and **hot-reload autom
 
 ## Testing & Verification
 
-Perla includes a comprehensive **320+ unit/UI + 2 live E2E** regression suite (covering V2-1..V2-4, mute/unmute recovery, QA hardening, cross-platform Windows parity, CI/CD contracts & compiled Swift UI smoke tests), **`18/18` `perla-doctor`** readiness checks, and `ruff` linting:
+Perla includes a comprehensive **320+ unit/UI + 2 live E2E** regression suite (covering V2-1..V2-4, mute/unmute recovery, QA hardening, cross-platform Windows parity, CI/CD contracts & compiled Swift UI smoke tests), **`19/19` `perla-doctor`** readiness checks, and `ruff` linting:
 
 ```bash
 # Fast full regression guard (320+ unit/UI tests + config contracts + compiled Swift HUD smoke + ruff lint)
@@ -750,7 +750,7 @@ Perla includes a comprehensive **320+ unit/UI + 2 live E2E** regression suite (c
 .venv/bin/pytest -v
 .venv/bin/ruff check --ignore E501 perla tests
 
-# Check all 18/18 OS permissions, audio, KWS/Voiceprint, Smart Turn, RAG, subsystems & latency summary
+# Check all 19/19 OS permissions, audio, KWS/Voiceprint, Smart Turn, RAG, subsystems & latency summary
 perla-doctor
 ```
 

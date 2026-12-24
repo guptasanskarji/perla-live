@@ -155,6 +155,62 @@ def save_secrets_env_atomic(
     return list(cleaned_updates.keys())
 
 
+def _find_flow_mapping_end(lines: list[str], start_idx: int) -> int:
+    """Locate the closing `}` line index of a single- or multi-line YAML flow mapping.
+
+    Quote-aware for YAML single quotes (`''` escape) and double quotes (`\\` escape),
+    tracking nested `{` / `}` depth and ignoring `#` comments outside quotes.
+    """
+    depth = 0
+    saw_open = False
+    in_single = False
+    in_double = False
+
+    for idx in range(start_idx, len(lines)):
+        line = lines[idx]
+        pos = (line.find(":") + 1) if idx == start_idx else 0
+        n = len(line)
+        while pos < n:
+            ch = line[pos]
+            if in_single:
+                if ch == "'":
+                    if pos + 1 < n and line[pos + 1] == "'":
+                        pos += 2
+                        continue
+                    in_single = False
+                pos += 1
+                continue
+            if in_double:
+                if ch == "\\":
+                    pos += 2
+                    continue
+                if ch == '"':
+                    in_double = False
+                pos += 1
+                continue
+
+            if ch == "#" and (pos == 0 or line[pos - 1].isspace()):
+                break
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "{":
+                depth += 1
+                saw_open = True
+            elif ch == "}":
+                if depth > 0:
+                    depth -= 1
+                    if saw_open and depth == 0:
+                        return idx
+            pos += 1
+
+        if not saw_open:
+            return start_idx
+
+    return len(lines) - 1
+
+
 def _upsert_yaml_section_scalar(
     lines: list[str],
     section: str,
@@ -196,59 +252,31 @@ def _upsert_yaml_section_scalar(
     is_block_header = (not rest_stripped) or rest_stripped.startswith("#")
 
     if not is_block_header:
-        # Handle inline empty/null (`section: {}`, `section: null`, `section: ~`) or flow mapping (`section: {a: 1}`)
+        # Handle inline empty/null (`section: {}`, `section: null`, `section: ~`) or single/multi-line flow mapping
         new_val = yaml.safe_load(yaml_value_literal)
-        try:
-            parsed_single = yaml.safe_load(lines[sec_idx])
-            single_ok = isinstance(parsed_single, dict) and section in parsed_single
-        except yaml.YAMLError:
-            parsed_single = None
-            single_ok = False
-
-        if single_ok:
-            existing_val = parsed_single[section]
-            if existing_val is None or existing_val == {}:
-                replacement = [f"{section}:", f"  {key}: {yaml_value_literal}"]
-            elif isinstance(existing_val, dict):
-                updated_map = dict(existing_val)
-                updated_map[key] = new_val
-                replacement = (
-                    yaml.safe_dump({section: updated_map}, sort_keys=False, allow_unicode=True)
-                    .rstrip("\n")
-                    .splitlines()
-                )
-            else:
-                raise ValueError(
-                    f"Expected YAML mapping for section '{section}', got {type(existing_val).__name__}"
-                )
-            out = list(lines)
-            out[sec_idx : sec_idx + 1] = replacement
-            return out
-
-        # Multi-line flow mapping spanning lines[sec_idx : flow_end + 1]
-        flow_end = sec_idx
-        for i in range(sec_idx + 1, sec_end):
-            st = lines[i].strip()
-            if st and not st.startswith("#"):
-                flow_end = i
+        flow_end = (
+            _find_flow_mapping_end(lines, sec_idx)
+            if rest_stripped.startswith("{")
+            else sec_idx
+        )
         parsed_chunk = yaml.safe_load("\n".join(lines[sec_idx : flow_end + 1]))
         if not isinstance(parsed_chunk, dict) or section not in parsed_chunk:
             raise ValueError(f"Could not parse YAML section '{section}'")
         existing_val = parsed_chunk[section]
-        if existing_val is None:
-            updated_map = {key: new_val}
+        if existing_val is None or existing_val == {}:
+            replacement = [f"{section}:", f"  {key}: {yaml_value_literal}"]
         elif isinstance(existing_val, dict):
             updated_map = dict(existing_val)
             updated_map[key] = new_val
+            replacement = (
+                yaml.safe_dump({section: updated_map}, sort_keys=False, allow_unicode=True)
+                .rstrip("\n")
+                .splitlines()
+            )
         else:
             raise ValueError(
                 f"Expected YAML mapping for section '{section}', got {type(existing_val).__name__}"
             )
-        replacement = (
-            yaml.safe_dump({section: updated_map}, sort_keys=False, allow_unicode=True)
-            .rstrip("\n")
-            .splitlines()
-        )
         out = list(lines)
         out[sec_idx : flow_end + 1] = replacement
         return out
@@ -335,11 +363,11 @@ def _upsert_yaml_nested_scalar(
     new_val = yaml.safe_load(yaml_value_literal)
 
     if not is_block_header:
-        flow_end = sec_idx
-        for i in range(sec_idx + 1, sec_end):
-            st = lines[i].strip()
-            if st and not st.startswith("#"):
-                flow_end = i
+        flow_end = (
+            _find_flow_mapping_end(lines, sec_idx)
+            if rest_stripped.startswith("{")
+            else sec_idx
+        )
         parsed_chunk = yaml.safe_load("\n".join(lines[sec_idx : flow_end + 1]))
         if not isinstance(parsed_chunk, dict) or section not in parsed_chunk:
             raise ValueError(f"Could not parse YAML section '{section}'")
@@ -418,11 +446,11 @@ def _upsert_yaml_nested_scalar(
     sub_rest_stripped = sub_rest.strip()
     sub_is_block = (not sub_rest_stripped) or sub_rest_stripped.startswith("#")
     if not sub_is_block:
-        flow_end = sub_idx
-        for i in range(sub_idx + 1, sub_end):
-            st = lines[i].strip()
-            if st and not st.startswith("#"):
-                flow_end = i
+        flow_end = (
+            _find_flow_mapping_end(lines, sub_idx)
+            if sub_rest_stripped.startswith("{")
+            else sub_idx
+        )
         dedented_chunk = "\n".join(
             ln[child_indent:] if ln.startswith(child_prefix) else ln
             for ln in lines[sub_idx : flow_end + 1]
@@ -953,17 +981,25 @@ def run_setup_wizard(
             print_fn(f"\n  Global CLI setup skipped ({exc})")
 
     # Step 3: Warm ready-to-help handoff
+    all_features_enabled = bool(chosen_mentor)
     start_cmd = (
         f"perla-live                  (ALL features ON by default · active backend: {chosen_backend})"
-        if chosen_backend in ("agy", "claude")
-        else f"perla-live --backend {chosen_backend}  (ALL features ON by default)"
+        if all_features_enabled
+        else f"perla-live                  (active backend: {chosen_backend})"
     )
     print_fn("\n[3/3] Ready!")
     print_fn(f"  {READY_HANDOFF_MESSAGE}")
-    print_fn(
-        f"  All Perla features are ON by default with your '{chosen_backend}' backend "
-        "(HUD, Memory, Proactive, Meetings, Second-Brain RAG, Dictation, Mentor & Local Dashboard)."
-    )
+    if chosen_mentor:
+        print_fn(
+            f"  All Perla features are ON by default with your '{chosen_backend}' backend "
+            "(HUD, Memory, Proactive, Meetings, Second-Brain RAG, Dictation, Mentor & Local Dashboard)."
+        )
+    else:
+        print_fn(
+            f"  Perla core features are ON with your '{chosen_backend}' backend "
+            "(HUD, Memory, Proactive, Meetings, Second-Brain RAG, Dictation & Local Dashboard; "
+            "Senior SWE Mentor disabled)."
+        )
     if telegram_enabled_final:
         print_fn("  Telegram Phone Bridge is also enabled (credentials detected in secrets.env).")
     print_fn("\nStart Perla (zero flags needed):")
@@ -981,7 +1017,7 @@ def run_setup_wizard(
         "secrets_path": str(sec_path),
         "environment": env_info,
         "active_backend": chosen_backend,
-        "all_features_enabled": True,
+        "all_features_enabled": all_features_enabled,
         "telegram_enabled": telegram_enabled_final,
         "saved_secrets": saved_secrets,
         "wake_phrase": chosen_phrase,

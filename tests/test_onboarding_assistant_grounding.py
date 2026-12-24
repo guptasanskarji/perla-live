@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import os
 import select
+import socket
+import sys
 import types
+import webbrowser
 from pathlib import Path
 
 import pytest
 
+from perla.brain import StandaloneBrain
 from perla.brain.session import build_system_prompt
 from perla.config import DashboardConfig, PerlaConfig, load_config
 from perla.live_pty import (
@@ -23,6 +27,8 @@ from perla.setup_wizard import (
     run_setup_wizard,
     update_config_yaml_safe,
 )
+from perla.web import dashboard as dashboard_mod
+from perla.web.dashboard import LOOPBACK_HOST, _PerlaHTTPServer
 
 
 def _read_pipe_all(read_fd: int, timeout: float = 0.25) -> bytes:
@@ -168,6 +174,75 @@ class TestConfigYamlSafeBackendAndMentor:
         # Unconfigured repo config keeps Telegram safely false until secrets exist
         assert repo_cfg.bridge.telegram.enabled is False
 
+    def test_update_multiline_flow_mappings_top_level_and_nested_with_quotes_and_comments(
+        self, tmp_path: Path
+    ):
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text(
+            "# Top comment\n"
+            "dashboard: {\n"
+            "  # comment containing } closing brace\n"
+            "  enabled: false,\n"
+            "  port: 7799\n"
+            "}\n"
+            "bridge:\n"
+            "  telegram: {\n"
+            "    # nested } comment\n"
+            "    enabled: false,\n"
+            "    poll_timeout: 30\n"
+            "  }\n"
+            "weather:\n"
+            '  default_city: "Pune"\n',
+            encoding="utf-8",
+        )
+
+        updated = update_config_yaml_safe(
+            cfg_path,
+            dashboard_enabled=True,
+            telegram_enabled=True,
+        )
+        assert updated is True
+
+        raw = cfg_path.read_text(encoding="utf-8")
+        assert "# Top comment" in raw
+        loaded = load_config(cfg_path)
+        assert loaded.dashboard.enabled is True
+        assert loaded.dashboard.port == 7799
+        assert loaded.bridge.telegram.enabled is True
+        assert loaded.bridge.telegram.poll_timeout == 30
+        assert loaded.weather.default_city == "Pune"
+
+    def test_update_multiline_flow_mapping_with_quoted_braces_in_top_level_and_nested(
+        self, tmp_path: Path
+    ):
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text(
+            'wake: {\n'
+            '  phrase: "hey } \\"perla\\"",\n'
+            "  aliases: ['hey }'' perla']\n"
+            "}\n"
+            "bridge: {\n"
+            "  telegram: {\n"
+            "    enabled: false,\n"
+            "    poll_timeout: 40\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        updated = update_config_yaml_safe(
+            cfg_path,
+            wake_phrase="hey perla",
+            telegram_enabled=True,
+        )
+        assert updated is True
+
+        loaded = load_config(cfg_path)
+        assert loaded.wake.phrase == "hey perla"
+        assert loaded.wake.aliases == ["hey }' perla"]
+        assert loaded.bridge.telegram.enabled is True
+        assert loaded.bridge.telegram.poll_timeout == 40
+
 
 class TestOnboardingWizardFlow:
     @pytest.mark.parametrize(
@@ -176,8 +251,8 @@ class TestOnboardingWizardFlow:
             ("1", "agy", "perla-live"),
             ("2", "claude", "perla-live"),
             ("claude", "claude", "perla-live"),
-            ("3", "auto", "perla-live --backend auto"),
-            ("auto", "auto", "perla-live --backend auto"),
+            ("3", "auto", "perla-live"),
+            ("auto", "auto", "perla-live"),
         ],
     )
     def test_wizard_backend_first_and_skip_optional_features(
@@ -468,6 +543,7 @@ class TestOnboardingWizardFlow:
         assert res["saved_secrets"] == ["GROQ_API_KEY"]
         assert res["default_mode"] == "study"
         assert res["mentor_enabled"] is False
+        assert res["all_features_enabled"] is False
         assert res["shell_hook_installed"] is True
         assert hook_called == [True]
 
@@ -478,6 +554,8 @@ class TestOnboardingWizardFlow:
 
         joined = "\n".join(printed)
         assert "Ab main ready hu aapki help ke liye" in joined
+        assert "Senior SWE Mentor disabled" in joined
+        assert "All Perla features are ON by default" not in joined
         assert "upgrade" not in joined.lower()
 
 
@@ -642,3 +720,58 @@ class TestLivePtyCliFeatureFlags:
         )
         assert cfg_both_off.dashboard.enabled is False
         assert cfg_both_off.bridge.telegram.enabled is False
+
+
+class TestRuntimeHardeningRegressions:
+    def test_switch_backend_from_pty_to_standalone_lazily_inits_brain(self, tmp_path: Path):
+        cfg = PerlaConfig()
+        cfg.ui.enabled = False
+        cfg.proactive.enabled = False
+        cfg.dashboard.enabled = False
+        cfg.bridge.telegram.enabled = False
+
+        app = PerlaLivePTY(cfg, tmp_path, backend="agy", headless=False)
+        try:
+            assert app.is_standalone is False
+            assert app.brain is None
+
+            changed = app.switch_backend("auto")
+            assert changed is True
+            assert app.backend == "auto"
+            assert app.is_standalone is True
+            assert isinstance(app.brain, StandaloneBrain)
+            assert app.meetings.brain is app.brain
+        finally:
+            app.notes_timers.shutdown()
+
+    def test_dashboard_http_server_reuse_address_and_port_in_use_clean_exit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ):
+        assert _PerlaHTTPServer.allow_reuse_address is (sys.platform != "win32")
+
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text("dashboard:\n  enabled: true\n", encoding="utf-8")
+
+        opened_urls: list[str] = []
+        monkeypatch.setattr(webbrowser, "open", lambda u: opened_urls.append(u) or True)
+
+        # Hold a real loopback TCP socket so dashboard.main() hits genuine EADDRINUSE
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            blocker.bind((LOOPBACK_HOST, 0))
+            blocker.listen(1)
+            busy_port = blocker.getsockname()[1]
+
+            with pytest.raises(SystemExit) as exc_info:
+                dashboard_mod.main(
+                    ["--config", str(cfg_path), "--port", str(busy_port), "--open"]
+                )
+
+            assert exc_info.value.code == 1
+            assert opened_urls == []
+            captured = capsys.readouterr()
+            assert f"Dashboard port {busy_port} is already in use" in captured.err
+            assert "Traceback" not in captured.err
+            assert "Traceback" not in captured.out
+        finally:
+            blocker.close()

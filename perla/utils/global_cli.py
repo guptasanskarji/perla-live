@@ -306,14 +306,50 @@ def _atomic_symlink(src: Path, dst: Path) -> None:
         raise
 
 
+def _paths_same_location(src: Path, dst: Path, *, windows: bool = False) -> bool:
+    """Return True if `src` and `dst` refer to the exact same filesystem path."""
+    if src == dst:
+        return True
+    try:
+        src_res = src.resolve(strict=False)
+        dst_res = dst.resolve(strict=False)
+    except OSError:
+        src_res, dst_res = src, dst
+    if src_res == dst_res:
+        return True
+    if windows:
+        if os.path.normcase(os.path.normpath(str(src))) == os.path.normcase(
+            os.path.normpath(str(dst))
+        ):
+            return True
+        if os.path.normcase(os.path.normpath(str(src_res))) == os.path.normcase(
+            os.path.normpath(str(dst_res))
+        ):
+            return True
+    return False
+
+
+def _looks_like_perla_file(path: Path) -> bool:
+    """Return True if a regular file looks like a Perla entrypoint script or `.cmd` shim."""
+    try:
+        if not path.is_file():
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(1024)
+        return b"perla" in head.lower()
+    except OSError:
+        return False
+
+
 def build_windows_cmd_shim(executable_path: Path | str) -> str:
     """Build a clean, safely escaped Windows `.cmd` launcher shim."""
     raw = str(executable_path).strip()
     if not raw or any(ch in raw for ch in ("\r", "\n", "\x00", '"')):
         raise ValueError(f"Unsafe Windows executable path for .cmd shim: {executable_path!r}")
-    # Escape `%` as `%%` so cmd.exe does not expand environment variables in paths
+    # Escape `%` as `%%` so cmd.exe does not expand environment variables in paths,
+    # and disable delayed expansion so paths containing `!` work even when enabled globally.
     escaped = raw.replace("%", "%%")
-    return f'@echo off\r\n"{escaped}" %*\r\n'
+    return f'@echo off\r\nsetlocal DisableDelayedExpansion\r\n"{escaped}" %*\r\n'
 
 
 def _update_windows_user_path(target_dir: Path, remove: bool = False) -> bool:
@@ -416,6 +452,8 @@ def install_global_commands(
     bin_dir_resolved = target_bin_dir.resolve()
 
     installed: list[str] = []
+    already_installed: list[str] = []
+    skipped_collisions: list[str] = []
     updated_rc_files: list[str] = []
     path_updated = False
 
@@ -425,14 +463,41 @@ def install_global_commands(
             if src is None:
                 continue
             dst = _validate_child_target(bin_dir_resolved, f"{cmd}.cmd")
+            if _paths_same_location(src, dst, windows=True) or (
+                src.suffix.lower() in (".exe", ".cmd", ".bat")
+                and _paths_same_location(src.parent, dst.parent, windows=True)
+            ):
+                already_installed.append(cmd)
+                installed.append(cmd)
+                continue
+            if dst.exists() or dst.is_symlink():
+                if not dst.is_file() or not _looks_like_perla_file(dst):
+                    skipped_collisions.append(cmd)
+                    continue
             shim = build_windows_cmd_shim(src)
             _atomic_write_bytes(dst, shim.encode("utf-8"))
             installed.append(cmd)
 
         if not installed:
+            if skipped_collisions:
+                return {
+                    "ok": False,
+                    "installed": [],
+                    "already_installed": [],
+                    "skipped_collisions": skipped_collisions,
+                    "bin_dir": str(bin_dir_resolved),
+                    "path_updated": False,
+                    "rc_files": [],
+                    "message": (
+                        f"Refused to overwrite existing non-Perla file(s) in {bin_dir_resolved}: "
+                        f"{', '.join(skipped_collisions)}."
+                    ),
+                }
             return {
                 "ok": False,
                 "installed": [],
+                "already_installed": [],
+                "skipped_collisions": [],
                 "bin_dir": str(bin_dir_resolved),
                 "path_updated": False,
                 "rc_files": [],
@@ -446,10 +511,28 @@ def install_global_commands(
             updater = win_path_updater or _update_windows_user_path
             path_updated = bool(updater(bin_dir_resolved, False))
 
-        msg = (
-            f"Installed {len(installed)} global Perla command shim(s) in {bin_dir_resolved} "
-            f"({', '.join(installed)})."
-        )
+        newly_shimmed = [c for c in installed if c not in already_installed]
+        if newly_shimmed and already_installed:
+            msg = (
+                f"Installed {len(newly_shimmed)} global Perla command shim(s) in {bin_dir_resolved} "
+                f"({', '.join(newly_shimmed)}); {len(already_installed)} already in place "
+                f"({', '.join(already_installed)})."
+            )
+        elif already_installed:
+            msg = (
+                f"{len(already_installed)} Perla command(s) already globally installed in place in "
+                f"{bin_dir_resolved} ({', '.join(already_installed)})."
+            )
+        else:
+            msg = (
+                f"Installed {len(installed)} global Perla command shim(s) in {bin_dir_resolved} "
+                f"({', '.join(installed)})."
+            )
+        if skipped_collisions:
+            msg += (
+                f" Warning: skipped existing non-Perla file(s) without overwriting: "
+                f"{', '.join(skipped_collisions)}."
+            )
         if update_path:
             if path_updated:
                 msg += " Added to User PATH — open a new terminal to run `perla-live` from any folder."
@@ -458,6 +541,8 @@ def install_global_commands(
         return {
             "ok": True,
             "installed": installed,
+            "already_installed": already_installed,
+            "skipped_collisions": skipped_collisions,
             "bin_dir": str(bin_dir_resolved),
             "path_updated": path_updated,
             "rc_files": updated_rc_files,
@@ -471,13 +556,37 @@ def install_global_commands(
             continue
         src = src_cand.parent.resolve(strict=False) / src_cand.name
         dst = _validate_child_target(bin_dir_resolved, cmd)
+        if _paths_same_location(src, dst, windows=False):
+            already_installed.append(cmd)
+            installed.append(cmd)
+            continue
+        if dst.exists() and not dst.is_symlink():
+            if not dst.is_file() or not _looks_like_perla_file(dst):
+                skipped_collisions.append(cmd)
+                continue
         _atomic_symlink(src, dst)
         installed.append(cmd)
 
     if not installed:
+        if skipped_collisions:
+            return {
+                "ok": False,
+                "installed": [],
+                "already_installed": [],
+                "skipped_collisions": skipped_collisions,
+                "bin_dir": str(bin_dir_resolved),
+                "path_updated": False,
+                "rc_files": [],
+                "message": (
+                    f"Refused to overwrite existing non-Perla binary(ies) in {bin_dir_resolved}: "
+                    f"{', '.join(skipped_collisions)}."
+                ),
+            }
         return {
             "ok": False,
             "installed": [],
+            "already_installed": [],
+            "skipped_collisions": [],
             "bin_dir": str(bin_dir_resolved),
             "path_updated": False,
             "rc_files": [],
@@ -500,10 +609,28 @@ def install_global_commands(
             if changed:
                 path_updated = True
 
-    msg = (
-        f"Linked {len(installed)} global Perla command(s) into {bin_dir_resolved} "
-        f"({', '.join(installed)})."
-    )
+    newly_linked = [c for c in installed if c not in already_installed]
+    if newly_linked and already_installed:
+        msg = (
+            f"Linked {len(newly_linked)} global Perla command(s) into {bin_dir_resolved} "
+            f"({', '.join(newly_linked)}); {len(already_installed)} already in place "
+            f"({', '.join(already_installed)})."
+        )
+    elif already_installed:
+        msg = (
+            f"{len(already_installed)} Perla command(s) already globally installed in place in "
+            f"{bin_dir_resolved} ({', '.join(already_installed)})."
+        )
+    else:
+        msg = (
+            f"Linked {len(installed)} global Perla command(s) into {bin_dir_resolved} "
+            f"({', '.join(installed)})."
+        )
+    if skipped_collisions:
+        msg += (
+            f" Warning: skipped existing non-Perla file(s) without overwriting: "
+            f"{', '.join(skipped_collisions)}."
+        )
     if updated_rc_files:
         if path_updated:
             msg += (
@@ -515,6 +642,8 @@ def install_global_commands(
     return {
         "ok": True,
         "installed": installed,
+        "already_installed": already_installed,
+        "skipped_collisions": skipped_collisions,
         "bin_dir": str(bin_dir_resolved),
         "path_updated": path_updated,
         "rc_files": updated_rc_files,

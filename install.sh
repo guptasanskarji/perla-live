@@ -66,8 +66,12 @@ echo "==> Using Python ${PY_VER} (${PYTHON_BIN})"
 if [[ ! -x "${REPO_DIR}/.venv/bin/python" ]]; then
     echo "==> Creating virtual environment (.venv)..."
     "${PYTHON_BIN}" -m venv "${REPO_DIR}/.venv"
-else
+elif "${REPO_DIR}/.venv/bin/python" -c 'import sys; sys.exit(0 if (3, 10) <= sys.version_info[:2] < (3, 14) else 1)' >/dev/null 2>&1; then
     echo "==> Reusing existing virtual environment (.venv)"
+else
+    echo "==> Existing .venv Python is incompatible or broken (requires Python 3.10-3.13); recreating .venv with ${PYTHON_BIN}..."
+    rm -rf "${REPO_DIR}/.venv"
+    "${PYTHON_BIN}" -m venv "${REPO_DIR}/.venv"
 fi
 
 echo "==> Installing Perla dependencies into .venv..."
@@ -110,7 +114,7 @@ export PATH="${HOME}/.local/bin:${PATH}"
 
 if [[ "${NO_WIZARD}" -eq 0 ]]; then
     echo "==> Launching 60-second Perla setup wizard..."
-    "${REPO_DIR}/.venv/bin/perla-setup"
+    "${REPO_DIR}/.venv/bin/perla-setup" --no-global
 else
     echo "==> Skipped setup wizard (--no-wizard). Run 'perla-setup' anytime to configure Perla."
 fi

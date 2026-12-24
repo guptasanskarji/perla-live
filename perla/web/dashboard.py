@@ -296,7 +296,7 @@ def _write_tasks_state(path: Path, state: dict[str, Any]) -> None:
 
 
 class _PerlaHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    allow_reuse_address = sys.platform != "win32"
     daemon_threads = True
 
 
@@ -1624,7 +1624,7 @@ class DashboardServer:
         self._thread = None
 
 
-def main() -> None:
+def main(argv: Optional[list[str]] = None) -> None:
     parser = argparse.ArgumentParser(
         description="perla-dashboard — Zero-dependency localhost Control Center for Perla (127.0.0.1)",
         prog="perla-dashboard",
@@ -1646,18 +1646,34 @@ def main() -> None:
         dest="open_browser",
         help="Open the dashboard URL in your default web browser",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     cfg_path = Path(args.config).expanduser() if args.config else resolve_default_config_path()
     cfg = load_config(str(cfg_path))
     port = int(args.port) if args.port is not None else int(cfg.dashboard.port)
 
     server = DashboardServer(config_path=cfg_path, config=cfg, port=port)
-    url = f"http://{LOOPBACK_HOST}:{port}"
+    try:
+        url = server.start(background=True)
+    except OSError as exc:
+        print(
+            f"Dashboard port {port} is already in use "
+            f"(Perla may already be running it at http://{LOOPBACK_HOST}:{port}, "
+            f"or pass --port <other>). ({exc})",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     print(f"Perla Control Center running locally at {url} (127.0.0.1 only, Ctrl+C to stop)")
     if args.open_browser:
-        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
-    server.start(background=False)
+        webbrowser.open(url)
+    try:
+        while server.is_running:
+            time.sleep(0.25)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.stop()
 
 
 if __name__ == "__main__":

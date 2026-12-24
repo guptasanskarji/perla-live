@@ -69,7 +69,12 @@ from perla.brain import StandaloneBrain, is_standalone_backend
 from perla.brain.providers import load_secrets_env, resolve_provider_chain
 from perla.brain.streaming_client import OpenAICompatStreamingClient
 from perla.bridge import TelegramBridge, build_bridge_from_config, is_agy_failure_response
-from perla.config import PerlaConfig, load_config, resolve_default_config_path
+from perla.config import (
+    PerlaConfig,
+    load_config,
+    resolve_base_dir,
+    resolve_default_config_path,
+)
 from perla.dictation import (
     DictationController,
     DictationFormatter,
@@ -1438,21 +1443,7 @@ class PerlaLivePTY:
             else None
         )
         self.brain: Optional[StandaloneBrain] = (
-            StandaloneBrain(
-                config=config.brain,
-                memory=self.memory,
-                notes_timers=self.notes_timers,
-                default_city=config.weather.default_city,
-                memory_enabled=config.memory.enabled and config.memory.auto_inject,
-                max_memory_items=config.memory.max_context_items,
-                max_memory_chars=config.memory.max_context_chars,
-                rag_index=self.rag_index,
-                shell_watcher=self.shell_watcher,
-                mentor=self.mentor,
-                browser_guard=self.browser_guard,
-            )
-            if self.is_standalone
-            else None
+            self._create_standalone_brain() if self.is_standalone else None
         )
         self.vision: VisionClient = VisionClient(config=config.brain)
         self.automations: PersonalAutomationManager = PersonalAutomationManager()
@@ -3570,6 +3561,22 @@ class PerlaLivePTY:
         finally:
             self._remote_agy_lock.release()
 
+    def _create_standalone_brain(self) -> StandaloneBrain:
+        """Instantiate `StandaloneBrain` using the current config and initialized managers."""
+        return StandaloneBrain(
+            config=self.config.brain,
+            memory=self.memory,
+            notes_timers=self.notes_timers,
+            default_city=self.config.weather.default_city,
+            memory_enabled=self.config.memory.enabled and self.config.memory.auto_inject,
+            max_memory_items=self.config.memory.max_context_items,
+            max_memory_chars=self.config.memory.max_context_chars,
+            rag_index=self.rag_index,
+            shell_watcher=self.shell_watcher,
+            mentor=self.mentor,
+            browser_guard=self.browser_guard,
+        )
+
     def switch_backend(self, new_backend: str) -> bool:
         """Switch active backend and reset one-time PTY assistant grounding state."""
         target = (new_backend or "").strip().lower()
@@ -3579,6 +3586,10 @@ class PerlaLivePTY:
             changed = target != self.backend
             self.backend = target
             self.is_standalone = True if self.headless else is_standalone_backend(target)
+            if self.is_standalone and self.brain is None:
+                self.brain = self._create_standalone_brain()
+                if getattr(self, "meetings", None) is not None and self.meetings.brain is None:
+                    self.meetings.brain = self.brain
             self.conversation_id = (
                 _extract_agy_conversation_id(self.config) if target == "agy" else None
             )
@@ -6773,7 +6784,7 @@ def main() -> None:
     config_path = (
         Path(args.config).expanduser() if args.config else resolve_default_config_path()
     )
-    base_dir = config_path.parent if config_path.exists() else Path.cwd()
+    base_dir = resolve_base_dir(config_path)
     config = apply_cli_overrides(load_config(str(config_path)), args)
 
     backend = resolve_launch_backend(args.backend, config, headless=bool(args.headless))
