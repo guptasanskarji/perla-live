@@ -11,7 +11,7 @@ import shutil
 import sys
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import yaml
 
@@ -19,7 +19,7 @@ from perla.actions.commands import has_accessibility_permission
 from perla.actions.routines import RoutineManager
 from perla.audio.capture import AudioCapture
 from perla.audio.vad import find_silero_vad_model
-from perla.audio.voiceprint import OwnerVoiceprintVerifier
+from perla.audio.voiceprint import VoiceprintRegistry, normalize_speaker_name, resolve_voiceprints_dir
 from perla.brain.apple_fm import AppleFoundationModelsClient, format_apple_fm_hint
 from perla.bridge import resolve_telegram_credentials
 from perla.config import (
@@ -129,16 +129,11 @@ def _check_kws_and_voiceprint(cfg: PerlaConfig) -> dict[str, Any]:
         else discover_voiceprint_model_path()
     )
     vp_model_ready = bool(vp_model_path is not None and vp_model_path.is_file())
-    vp = OwnerVoiceprintVerifier(
-        voiceprint_path=cfg.wake.voiceprint_path,
-        enabled=cfg.wake.voiceprint_enabled,
-        threshold=cfg.wake.voiceprint_threshold,
-        sherpa_model_path=cfg.wake.voiceprint_model_path,
-        sample_rate=cfg.audio.sample_rate,
-    )
+    vp = _voiceprint_registry(cfg)
     status = vp.status_summary()
+    people = ", ".join(sp["name"] for sp in status["speakers"])
     if status["active"]:
-        vp_str = f"active ({status['engine']}, {status['sample_count']} sample(s), thresh={status['threshold']:.2f})"
+        vp_str = f"active ({status['engine']}, speakers: {people}, thresh={status['threshold']:.2f})"
     elif status["enrolled"]:
         vp_str = f"enrolled ({status['engine']}, set wake.voiceprint_enabled=true to enforce)"
     else:
@@ -214,28 +209,43 @@ def _setup_models_cli(
     return all_ok, "\n".join(lines)
 
 
-def _enroll_voice_cli(
-    cfg: PerlaConfig,
-    *,
-    num_samples: int = 3,
-    sample_seconds: float = 2.8,
-) -> tuple[bool, str]:
-    """Record short mic samples and enroll the owner's local voiceprint."""
-    import time
-
-    import numpy as np
-
-    vp = OwnerVoiceprintVerifier(
-        voiceprint_path=cfg.wake.voiceprint_path,
+def _voiceprint_registry(cfg: PerlaConfig) -> VoiceprintRegistry:
+    return VoiceprintRegistry(
+        resolve_voiceprints_dir(cfg.wake.voiceprints_dir, cfg.wake.voiceprint_path),
+        legacy_path=cfg.wake.voiceprint_path,
+        legacy_name=cfg.wake.voiceprint_owner_name,
         enabled=cfg.wake.voiceprint_enabled,
         threshold=cfg.wake.voiceprint_threshold,
         sherpa_model_path=cfg.wake.voiceprint_model_path,
         sample_rate=cfg.audio.sample_rate,
     )
+
+
+def _enroll_voice_cli(
+    cfg: PerlaConfig,
+    *,
+    name: Optional[str] = None,
+    num_samples: int = 6,
+    sample_seconds: float = 5.0,
+) -> tuple[bool, str]:
+    """Record short mic samples and enroll one named person's local voiceprint."""
+    import time
+
+    import numpy as np
+
+    try:
+        speaker = normalize_speaker_name(name or cfg.wake.voiceprint_owner_name)
+    except ValueError as exc:
+        return False, str(exc)
+    vp = _voiceprint_registry(cfg)
+    print(f"Enrolling voiceprint for: {speaker}")
     prompts = [
         "Hey Perla, check my code and summarize the status.",
         "Hey Perla, aaj ka schedule aur battery check kar do.",
         "Hey Perla, go to sleep and stay quiet until I call you.",
+        "Hey Perla, mera last commit kya tha aur kaunse tests fail hue?",
+        "Hey Perla, open the dashboard and read my notes for today.",
+        "Hey Perla, thoda music laga do aur ek timer set karo.",
     ]
     sr = cfg.audio.sample_rate
     cap = AudioCapture(
@@ -244,7 +254,10 @@ def _enroll_voice_cli(
         chunk_size=cfg.audio.chunk_size,
         device=cfg.audio.device,
         prefer_builtin_mic=cfg.audio.prefer_builtin_mic,
-        hardware_aec=False,
+        # Enroll through the same capture path as live Perla (VoiceProcessingIO AEC alters the
+        # voice timbre), otherwise the stored voiceprint never matches live audio.
+        hardware_aec=cfg.audio.hardware_aec,
+        aec_binary=Path(__file__).resolve().parent.parent / "ui" / "perla-aec",
     )
     samples: list[np.ndarray] = []
     try:
@@ -276,16 +289,17 @@ def _enroll_voice_cli(
         return False, "No audio captured from microphone during enrollment."
 
     try:
-        meta = vp.enroll_from_samples(samples, sr=sr)
+        meta = vp.enroll(speaker, samples, sr=sr)
     except ValueError as exc:
         return False, f"Voiceprint enrollment failed: {exc}"
 
     return (
         True,
         (
-            f"Owner voiceprint enrolled ({meta['engine']}, {meta['sample_count']} sample(s)) -> "
-            f"{vp.voiceprint_path}\n"
-            "Set `wake.voiceprint_enabled: true` in config.yaml to activate owner-only gating."
+            f"Voiceprint enrolled for '{speaker}' ({meta['engine']}, {meta['sample_count']} sample(s)) -> "
+            f"{vp.voiceprints_dir}\n"
+            f"Enrolled people: {', '.join(vp.speakers())}\n"
+            "Set `wake.voiceprint_enabled: true` in config.yaml to activate voiceprint gating."
         ),
     )
 
@@ -1202,12 +1216,23 @@ def main() -> None:
     parser.add_argument(
         "--enroll-voice",
         action="store_true",
-        help="Record 3 short voice samples locally and save owner voiceprint (~/.perla/voiceprint.npy)",
+        help="Record 6 short voice samples locally and save a voiceprint (~/.perla/voiceprints/<name>.npy)",
     )
     parser.add_argument(
         "--clear-voiceprint",
         action="store_true",
-        help="Delete the stored local owner voiceprint (~/.perla/voiceprint.npy)",
+        help="Delete one person's voiceprint (with --name) or ALL stored voiceprints",
+    )
+    parser.add_argument(
+        "--name",
+        metavar="NAME",
+        default=None,
+        help="Person for --enroll-voice / --clear-voiceprint (default: wake.voiceprint_owner_name)",
+    )
+    parser.add_argument(
+        "--list-voiceprints",
+        action="store_true",
+        help="List everyone enrolled in the multi-user voiceprint lock",
     )
     parser.add_argument(
         "--index-folder",
@@ -1293,24 +1318,33 @@ def main() -> None:
         sys.exit(0 if ok else 1)
     if args.enroll_voice:
         cfg = load_config(str(cfg_path))
-        ok, msg = _enroll_voice_cli(cfg)
+        ok, msg = _enroll_voice_cli(cfg, name=args.name)
         print(msg)
         sys.exit(0 if ok else 1)
     if args.clear_voiceprint:
         cfg = load_config(str(cfg_path))
-        vp = OwnerVoiceprintVerifier(
-            voiceprint_path=cfg.wake.voiceprint_path,
-            enabled=cfg.wake.voiceprint_enabled,
-            threshold=cfg.wake.voiceprint_threshold,
-            sherpa_model_path=cfg.wake.voiceprint_model_path,
-            sample_rate=cfg.audio.sample_rate,
-        )
-        removed = vp.clear_voiceprint()
+        vp = _voiceprint_registry(cfg)
+        try:
+            removed = vp.clear(args.name)
+        except ValueError as exc:
+            print(exc)
+            sys.exit(1)
         print(
-            f"Cleared owner voiceprint at {vp.voiceprint_path}"
+            f"Cleared voiceprint(s): {', '.join(removed)}"
             if removed
-            else f"No owner voiceprint found at {vp.voiceprint_path}"
+            else f"No matching voiceprint found in {vp.voiceprints_dir}"
         )
+        sys.exit(0)
+    if args.list_voiceprints:
+        cfg = load_config(str(cfg_path))
+        st = _voiceprint_registry(cfg).status_summary()
+        if not st["speakers"]:
+            print("No voiceprints enrolled. Run `perla-doctor --enroll-voice --name <name>`.")
+        for sp in st["speakers"]:
+            print(
+                f"- {sp['name']}: {sp['sample_count']} samples, auto-learned {sp['adapted_count']}x, "
+                f"enrolled {sp['enrolled_at']} ({sp['engine']})"
+            )
         sys.exit(0)
     if args.setup_mcp is not None:
         ok, target, msg = setup_mcp_config(args.setup_mcp, config_path=Path(args.mcp_config))

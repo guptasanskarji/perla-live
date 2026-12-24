@@ -81,6 +81,39 @@ def extract_claude_assistant_text(entry: dict[str, Any]) -> tuple[str, str]:
     return dedupe_id, combined
 
 
+def extract_claude_user_prompt(entry: dict[str, Any]) -> str:
+    """Return the raw human prompt text of a Claude Code `user` record (`""` for tool results/meta/sidechains)."""
+    if not isinstance(entry, dict) or str(entry.get("type") or "").lower() != "user":
+        return ""
+    if entry.get("isSidechain") is True or entry.get("isMeta") is True:
+        return ""
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else entry.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        texts = [
+            str(block.get("text") or "").strip()
+            for block in content
+            if isinstance(block, dict) and str(block.get("type") or "").lower() == "text"
+        ]
+        return "\n".join(t for t in texts if t).strip()
+    return ""
+
+
+def is_claude_turn_end(entry: dict[str, Any]) -> bool:
+    """True for records that close a Claude Code turn (final assistant text or `turn_duration` marker)."""
+    if not isinstance(entry, dict):
+        return False
+    rec_type = str(entry.get("type") or "").lower()
+    if rec_type == "system":
+        return str(entry.get("subtype") or "") == "turn_duration"
+    message = entry.get("message")
+    if rec_type == "assistant" and isinstance(message, dict):
+        return message.get("stop_reason") in ("end_turn", "stop_sequence")
+    return False
+
+
 class ClaudeTranscriptWatcher:
     """
     Tails `~/.claude/projects/**/*.jsonl` from EOF and emits new assistant replies cleanly
@@ -92,6 +125,8 @@ class ClaudeTranscriptWatcher:
         projects_dir: Optional[str | Path] = None,
         *,
         max_seen_ids: int = 1000,
+        session_id: Optional[str] = None,
+        new_sessions_only: bool = False,
     ) -> None:
         self.projects_dir = (
             Path(projects_dir).expanduser()
@@ -102,7 +137,13 @@ class ClaudeTranscriptWatcher:
         self._seen_order: deque[str] = deque()
         self._seen_set: set[str] = set()
         self._max_seen = max(50, int(max_seen_ids))
+        # Scope: a pinned `--resume <id>` session file, or (new_sessions_only) the first
+        # top-level session file created after startup. Neither set = every session file.
+        self.session_id = (session_id or "").strip() or None
+        self.new_sessions_only = bool(new_sessions_only)
+        self._locked_file: Optional[Path] = None
         self.seed_existing()
+        self._preexisting: frozenset[Path] = frozenset(self._offsets)
 
     def seed_existing(self) -> None:
         """Record EOF offsets for all existing JSONL files so old conversation history is skipped."""
@@ -118,6 +159,22 @@ class ClaudeTranscriptWatcher:
         except OSError:
             pass
 
+    def _accepts(self, fp: Path) -> bool:
+        """Return True if `fp` belongs to the session(s) this watcher is scoped to."""
+        if self.session_id is None and not self.new_sessions_only:
+            return True
+        # Only top-level `<project>/<session>.jsonl` files; skip subagent transcripts
+        if fp.parent.parent != self.projects_dir:
+            return False
+        if self.session_id is not None:
+            return fp.stem == self.session_id
+        if self._locked_file is not None:
+            return fp == self._locked_file
+        if fp in self._preexisting:
+            return False
+        self._locked_file = fp
+        return True
+
     def _remember_seen(self, key: str) -> bool:
         """Return True if `key` is new (and record it), False if already seen."""
         if key in self._seen_set:
@@ -131,15 +188,25 @@ class ClaudeTranscriptWatcher:
 
     def poll(self) -> list[str]:
         """Check all project JSONL files for newly appended assistant text responses."""
+        return [text for _fp, _entry, text in self.poll_records() if text]
+
+    def poll_records(self) -> list[tuple[Path, dict[str, Any], str]]:
+        """
+        Return every newly appended `(session_file, record, assistant_text)` triple.
+
+        `assistant_text` is `""` for non-assistant records and already-seen duplicates, so callers
+        can track user turns / `turn_duration` markers per session while still getting deduped replies.
+        """
         if not self.projects_dir.is_dir():
             return []
 
-        results: list[str] = []
+        results: list[tuple[Path, dict[str, Any], str]] = []
         try:
             candidates = list(self.projects_dir.rglob("*.jsonl"))
         except OSError:
             return []
 
+        candidates = [fp for fp in candidates if self._accepts(fp)]
         candidates_set = {fp for fp in candidates if fp.is_file()}
         # Prune deleted session files so _offsets never grows unboundedly over long uptime
         for stale in [p for p in self._offsets if p not in candidates_set]:
@@ -179,9 +246,12 @@ class ClaudeTranscriptWatcher:
                             entry = json.loads(line)
                         except json.JSONDecodeError:
                             continue
+                        if not isinstance(entry, dict):
+                            continue
                         dedupe_id, text = extract_claude_assistant_text(entry)
-                        if text and dedupe_id and self._remember_seen(dedupe_id):
-                            results.append(text)
+                        if not (text and dedupe_id and self._remember_seen(dedupe_id)):
+                            text = ""
+                        results.append((fp, entry, text))
                     self._offsets[fp] = pos
             except OSError as exc:
                 logger.debug("Claude JSONL read error (%s): %s", fp, exc)

@@ -63,7 +63,7 @@ from perla.audio.capture import AudioCapture
 from perla.audio.cues import AudioCues
 from perla.audio.playback import AudioPlayback
 from perla.audio.vad import SileroVAD
-from perla.audio.voiceprint import OwnerVoiceprintVerifier
+from perla.audio.voiceprint import VoiceprintRegistry, resolve_voiceprints_dir
 from perla.audio.wake_word import StreamingWakeWordDetector
 from perla.brain import StandaloneBrain, is_standalone_backend
 from perla.brain.providers import load_secrets_env, resolve_provider_chain
@@ -82,9 +82,14 @@ from perla.dictation import (
     TextInjector,
     is_undo_dictation_command,
 )
-from perla.gateway.claude_watcher import ClaudeTranscriptWatcher
+from perla.gateway.claude_watcher import (
+    ClaudeTranscriptWatcher,
+    extract_claude_user_prompt,
+    is_claude_turn_end,
+)
 from perla.gateway.multi_cli import MultiCLIGateway
 from perla.gateway.session_watcher import MultiSessionManager
+from perla.proactive.focus_guardian import FocusGuardian
 from perla.meetings import MeetingCopilot
 from perla.memory import ClipboardMemoryManager, PersonalMemoryManager
 from perla.mentor import (
@@ -226,6 +231,17 @@ def _discover_latest_agy_transcript(since_epoch: float = 0.0) -> Optional[Path]:
     except OSError:
         return None
     return best_path
+
+
+def _claude_resume_session_id(config: PerlaConfig) -> Optional[str]:
+    """Return the `--resume <id>` / `-r <id>` session pinned in the claude backend's extra_args."""
+    extra = list((config.gateway.backends.get("claude") or {}).get("extra_args") or [])
+    for i, arg in enumerate(extra):
+        if arg in ("--resume", "-r") and i + 1 < len(extra):
+            return str(extra[i + 1]).strip() or None
+        if isinstance(arg, str) and arg.startswith("--resume="):
+            return arg.split("=", 1)[1].strip() or None
+    return None
 
 
 def _build_interactive_cmd(config: PerlaConfig, backend: str) -> list[str]:
@@ -1483,7 +1499,7 @@ class PerlaLivePTY:
                 transcriber=self._transcribe_meeting_chunk,
                 agy_responder=(
                     self.dispatch_remote_agy_query
-                    if (self.backend == "agy" and not self.is_standalone)
+                    if (self.backend in ("agy", "claude") and not self.is_standalone)
                     else None
                 ),
                 allow_headless_agy=False,
@@ -1505,12 +1521,20 @@ class PerlaLivePTY:
                 brain=proactive_brain,
                 agy_responder=(
                     self.dispatch_remote_agy_query
-                    if (self.backend == "agy" and not self.is_standalone)
+                    if (self.backend in ("agy", "claude") and not self.is_standalone)
                     else None
                 ),
             )
         tg_ready: bool = bool(
             self.telegram_bridge is not None and self.telegram_bridge.is_configured
+        )
+        fg_cfg = config.focus_guardian
+        self.focus_guardian: FocusGuardian = FocusGuardian(
+            enabled=fg_cfg.enabled,
+            distracting_sites=fg_cfg.distracting_sites,
+            nudge_after_seconds=fg_cfg.nudge_after_seconds,
+            nudge_cooldown_seconds=fg_cfg.nudge_cooldown_seconds,
+            stats_path=fg_cfg.stats_path,
         )
         self.proactive: ProactiveScheduler = ProactiveScheduler(
             enabled=config.proactive.enabled,
@@ -1525,7 +1549,7 @@ class PerlaLivePTY:
             mcp_mail_summary_fn=fetch_important_gmail_summary,
             mcp_github_summary_fn=self.github_watchdog.build_briefing_summary,
             gate_context_fn=self._get_proactive_gate_context,
-            on_tick=self._check_meeting_suggestion,
+            on_tick=self._on_proactive_tick,
             automations=self.automations,
             on_telegram_push=(self._push_proactive_telegram if tg_ready else None),
             on_telegram_alert=(self._push_terminal_telegram_alert if tg_ready else None),
@@ -1603,13 +1627,19 @@ class PerlaLivePTY:
             keywords_file=config.wake.keywords_file,
             sherpa_model_dir=config.wake.sherpa_kws_model_dir,
         )
-        self.voiceprint = OwnerVoiceprintVerifier(
-            voiceprint_path=config.wake.voiceprint_path,
+        self.voiceprint = VoiceprintRegistry(
+            resolve_voiceprints_dir(config.wake.voiceprints_dir, config.wake.voiceprint_path),
+            legacy_path=config.wake.voiceprint_path,
+            legacy_name=config.wake.voiceprint_owner_name,
             enabled=config.wake.voiceprint_enabled,
             threshold=config.wake.voiceprint_threshold,
             sherpa_model_path=config.wake.voiceprint_model_path,
             sample_rate=config.audio.sample_rate,
         )
+        # (embedding, speaker, monotonic ts) of the last clearly-verified clip, learned once it becomes a command
+        self._pending_voiceprint_sample: Optional[tuple[np.ndarray, str, float]] = None
+        # Name of the last voiceprint-verified speaker ("Hey Perla, main kaun hoon?")
+        self._last_speaker: str = ""
         self.smart_turn = SmartTurnDetector(
             enabled=config.stt.smart_turn_enabled,
             model_path=config.stt.smart_turn_model_path,
@@ -3012,8 +3042,24 @@ class PerlaLivePTY:
         self._register_worker_thread(t)
         t.start()
 
+    def _learn_pending_voiceprint(self) -> None:
+        """Auto-learn: fold the last verified owner clip into the voiceprint once it became a command."""
+        pending, self._pending_voiceprint_sample = self._pending_voiceprint_sample, None
+        if pending is None:
+            return
+        embedding, speaker, captured_at = pending
+        if time.monotonic() - captured_at > 30.0:
+            return
+        try:
+            if self.voiceprint.adapt(embedding, speaker):
+                logger.info("Voiceprint auto-learned from %s's command", speaker)
+                log_event("voiceprint_auto_learned", speaker=speaker)
+        except Exception as exc:
+            logger.debug("Voiceprint auto-learn skipped: %s", exc)
+
     def _dispatch_user_query(self, text: str, stt_ms: Optional[float] = None) -> None:
         """Route user speech: instant local commands (~1ms) -> screen -> fast context -> live LLM PTY."""
+        self._learn_pending_voiceprint()
         try:
             if self.proactive.is_running:
                 self.proactive.record_user_activity(trigger_briefing=False)
@@ -3447,7 +3493,7 @@ class PerlaLivePTY:
         return discovered
 
     def _is_agy_pty_active(self) -> bool:
-        if self.is_standalone or self.backend != "agy" or self._stop_event.is_set():
+        if self.is_standalone or self.backend not in ("agy", "claude") or self._stop_event.is_set():
             return False
         if self._master_fd is None and self._win_pty is None:
             return False
@@ -3484,7 +3530,7 @@ class PerlaLivePTY:
             return (False, "agy query cancelled")
         if not self._is_agy_pty_active():
             return (False, "agy PTY not active")
-        if self._resolve_agy_transcript_path() is None:
+        if self.backend == "agy" and self._resolve_agy_transcript_path() is None:
             return (False, "agy transcript path not configured")
 
         eff_timeout = max(0.1, float(timeout))
@@ -3516,7 +3562,7 @@ class PerlaLivePTY:
             cancelled = False
             try:
                 # Subtle non-intrusive HUD indicator (no laptop speaker audio!)
-                self._hud("thinking", "Perla · Telegram → agy", clean[:80])
+                self._hud("thinking", f"Perla · Telegram → {self.backend}", clean[:80])
                 self._inject_prompt(f"[Telegram] {clean}")
 
                 got_reply = False
@@ -4422,9 +4468,35 @@ class PerlaLivePTY:
             return
 
         if self.backend == "claude":
-            watcher = ClaudeTranscriptWatcher()
+            # Only follow Perla's own Claude session, never other open Claude Code sessions
+            pinned_id = _claude_resume_session_id(self.config)
+            watcher = ClaudeTranscriptWatcher(session_id=pinned_id, new_sessions_only=pinned_id is None)
+            # Per session file: whether the latest user turn is a remote [Telegram] turn,
+            # and the newest assistant text seen in that remote turn.
+            turn_is_remote: dict[Path, bool] = {}
+            remote_reply_text: dict[Path, str] = {}
             while not self._stop_event.is_set():
-                for content in watcher.poll():
+                for fp, entry, content in watcher.poll_records():
+                    prompt = extract_claude_user_prompt(entry)
+                    if prompt:
+                        turn_is_remote[fp] = "[Telegram]" in prompt
+                        remote_reply_text.pop(fp, None)
+                        if not turn_is_remote[fp]:
+                            with self._inflight_lock:
+                                self._pty_cancel_grace_until = 0.0
+                        continue
+                    if turn_is_remote.get(fp):
+                        # Never leak remote Telegram replies to laptop speakers; hand the final one back
+                        if content:
+                            remote_reply_text[fp] = content
+                        if is_claude_turn_end(entry) and remote_reply_text.get(fp):
+                            reply = remote_reply_text.pop(fp)
+                            with self._remote_reply_lock:
+                                if self._remote_reply_active:
+                                    self._remote_reply_text = reply
+                                    self._remote_reply_active = False
+                                    self._remote_reply_event.set()
+                        continue
                     if not content:
                         continue
                     with self._inflight_lock:
@@ -4537,6 +4609,33 @@ class PerlaLivePTY:
                 or self.meetings.is_recording
             ),
         }
+
+    def _on_proactive_tick(self) -> None:
+        """Background proactive tick hooks: meeting suggestion pill + Focus Guardian."""
+        self._check_meeting_suggestion()
+        self._check_focus_guardian()
+
+    def _check_focus_guardian(self) -> None:
+        """Track focus vs distraction and speak a short nudge when a distraction streak runs long."""
+        if not self.focus_guardian.enabled:
+            return
+        active_app = get_frontmost_app()
+        title = ""
+        try:
+            # Only the frontmost browser counts — a YouTube tab behind the editor is not a distraction
+            _browser, tab_title, tab_url = get_active_browser_tab(active_app, only_if_frontmost=True)
+            title = f"{tab_title} {tab_url}".strip()
+        except Exception as exc:
+            logger.debug("Focus Guardian tab lookup skipped: %s", exc)
+        nudge = self.focus_guardian.tick(active_app, title)
+        if not nudge:
+            return
+        log_event("focus_guardian_nudge", app=active_app)
+        self._hud("action", "Perla · Focus Guardian", nudge)
+        ctx = self._get_proactive_gate_context()
+        if ctx.get("is_muted") or ctx.get("dnd_active") or ctx.get("mic_busy"):
+            return
+        self._enqueue_speech(nudge, record_latency=False)
 
     def _check_meeting_suggestion(self) -> None:
         """30s background tick: show a subtle HUD pill when a meeting app is open (NEVER auto-records)."""
@@ -4792,14 +4891,19 @@ class PerlaLivePTY:
             "owner voiceprint status",
         ):
             vp = self.voiceprint.status_summary()
+            people = ", ".join(
+                sp["name"].title()
+                + (f" ({sp['adapted_count']} baar auto-learn)" if sp.get("adapted_count") else "")
+                for sp in vp.get("speakers", [])
+            )
             if vp["active"]:
                 msg = (
-                    f"Owner voiceprint active hai ({vp['engine']}, threshold {vp['threshold']:.2f}, "
-                    f"{vp['sample_count']} sample enrolled)."
+                    f"Voiceprint lock active hai, threshold {vp['threshold']:.2f}. "
+                    f"{len(vp['speakers'])} log enrolled hain: {people}."
                 )
             elif vp["enrolled"]:
                 msg = (
-                    f"Voiceprint enrolled hai ({vp['sample_count']} samples), par abhi config mein "
+                    f"Voiceprint enrolled hai ({people}), par abhi config mein "
                     "voiceprint_enabled false hai."
                 )
             else:
@@ -4808,6 +4912,38 @@ class PerlaLivePTY:
                     "run karke enroll kar sakte ho."
                 )
             self._hud("action", "Perla · Voiceprint", msg)
+            if not self._muted_event.is_set():
+                self._enqueue_speech(msg, record_latency=False)
+            return True
+        if lower in (
+            "main kaun hoon",
+            "main kon hoon",
+            "mai kaun hu",
+            "main kaun hu",
+            "who am i",
+            "kaun bol raha hai",
+        ):
+            if self._last_speaker:
+                msg = f"Aap {self._last_speaker.title()} ho, maine aapki awaaz pehchaan li."
+            elif self.voiceprint.enabled and self.voiceprint.is_enrolled():
+                msg = "Abhi tak aapki awaaz kisi enrolled voiceprint se match nahi hui."
+            else:
+                msg = "Voiceprint lock band hai, isliye main awaaz se pehchaan nahi kar rahi."
+            self._hud("action", "Perla · Voiceprint", msg)
+            if not self._muted_event.is_set():
+                self._enqueue_speech(msg, record_latency=False)
+            return True
+        if lower in (
+            "focus score",
+            "focus report",
+            "mera focus score",
+            "aaj ka focus",
+            "aaj ka focus score",
+            "focus score batao",
+            "today's focus score",
+        ):
+            msg = self.focus_guardian.report()
+            self._hud("action", "Perla · Focus Guardian", msg)
             if not self._muted_event.is_set():
                 self._enqueue_speech(msg, record_latency=False)
             return True
@@ -4976,18 +5112,44 @@ class PerlaLivePTY:
         if not self.voiceprint.enabled or not self.voiceprint.is_enrolled():
             return True
         res = self.voiceprint.verify(audio, sr=sample_rate)
-        if res.matched or res.reason in ("too_short", "not_enrolled", "disabled"):
+        if res.matched:
+            wake_cfg = self.config.wake
+            if (
+                wake_cfg.voiceprint_auto_learn
+                and res.embedding is not None
+                and res.score >= float(wake_cfg.voiceprint_learn_min_score)
+            ):
+                self._pending_voiceprint_sample = (res.embedding, res.speaker, time.monotonic())
+            self._last_speaker = res.speaker
+            logger.info(
+                "Voiceprint gate accepted %s (context=%s, score=%.3f, engine=%s)",
+                res.speaker or "owner",
+                context,
+                res.score,
+                res.engine,
+            )
+            log_event(
+                "voiceprint_accepted",
+                context=context,
+                speaker=res.speaker,
+                score=round(res.score, 3),
+                engine=res.engine,
+            )
+            return True
+        if res.reason in ("too_short", "not_enrolled", "disabled"):
             return True
         logger.info(
-            "Voiceprint gate ignored non-owner audio (context=%s, score=%.3f, reason=%s, engine=%s)",
+            "Voiceprint gate ignored non-owner audio (context=%s, score=%.3f, closest=%s, reason=%s, engine=%s)",
             context,
             res.score,
+            res.speaker or "-",
             res.reason,
             res.engine,
         )
         log_event(
             "voiceprint_rejected",
             context=context,
+            closest=res.speaker,
             score=round(res.score, 3),
             reason=res.reason,
             engine=res.engine,

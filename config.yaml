@@ -37,8 +37,17 @@ wake:
   # Kept disabled until enrolled via `perla-doctor --enroll-voice` so users are never locked out.
   voiceprint_enabled: false
   voiceprint_path: "~/.perla/voiceprint.npy"
+  # Multi-user voiceprints: `perla-doctor --enroll-voice --name <name>` adds a person; anyone enrolled
+  # passes the lock. Empty dir = "<voiceprint_path folder>/voiceprints"; the old single voiceprint
+  # above is imported once as `voiceprint_owner_name`.
+  voiceprints_dir: ""
+  voiceprint_owner_name: "owner"
   voiceprint_threshold: 0.72
   voiceprint_model_path: null
+  # Auto-learn: when an enrolled voice passes with score >= voiceprint_learn_min_score AND the clip
+  # becomes a real command, that person's voiceprint is nudged 5% toward it (anchored to enrollment).
+  voiceprint_auto_learn: true
+  voiceprint_learn_min_score: 0.45
 
 stt:
   # Engine options:
@@ -246,6 +255,17 @@ proactive:
   pre_meeting_minutes: 5
   break_interval_minutes: 90
   tick_seconds: 30
+
+focus_guardian:
+  # Opt-in: nudges you off distracting sites/apps (frontmost app + active browser tab, checked every
+  # proactive tick) and keeps a daily local focus score (~/.perla/focus_stats.json).
+  # Ask "focus score" / "aaj ka focus".
+  enabled: false
+  # Empty = built-in list: youtube, instagram, netflix, reddit, facebook, twitter, x.com, tiktok,
+  # snapchat, hotstar, primevideo
+  distracting_sites: []
+  nudge_after_seconds: 60
+  nudge_cooldown_seconds: 300
 
 meetings:
   # Consent-first local Meeting Copilot (NEVER auto-records; only on explicit voice command)

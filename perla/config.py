@@ -189,8 +189,14 @@ class WakeConfig:
     skip_wake_model_when_kws_ready: bool = True
     voiceprint_enabled: bool = False
     voiceprint_path: str = "~/.perla/voiceprint.npy"
+    # Multi-user lock: one `<name>.npy` per person; the legacy voiceprint_path is imported as owner_name
+    voiceprints_dir: str = ""  # empty = "<voiceprint_path folder>/voiceprints"
+    voiceprint_owner_name: str = "owner"
     voiceprint_threshold: float = 0.72
     voiceprint_model_path: Optional[str] = None
+    # Owner auto-learn: refine the voiceprint from clips that pass the gate AND lead to a real command
+    voiceprint_auto_learn: bool = False
+    voiceprint_learn_min_score: float = 0.45
 
 
 @dataclass
@@ -361,6 +367,15 @@ class ProactiveConfig:
     pre_meeting_minutes: int = 5
     break_interval_minutes: int = 90
     tick_seconds: int = 30
+
+
+@dataclass
+class FocusGuardianConfig:
+    enabled: bool = False
+    distracting_sites: list[str] = field(default_factory=list)
+    nudge_after_seconds: int = 60
+    nudge_cooldown_seconds: int = 300
+    stats_path: str = "~/.perla/focus_stats.json"
 
 
 @dataclass
@@ -612,6 +627,7 @@ class PerlaConfig:
     weather: WeatherConfig = field(default_factory=WeatherConfig)
     brain: BrainConfig = field(default_factory=BrainConfig)
     proactive: ProactiveConfig = field(default_factory=ProactiveConfig)
+    focus_guardian: FocusGuardianConfig = field(default_factory=FocusGuardianConfig)
     meetings: MeetingsConfig = field(default_factory=MeetingsConfig)
     bridge: BridgeConfig = field(default_factory=BridgeConfig)
     dashboard: DashboardConfig = field(default_factory=DashboardConfig)
@@ -693,6 +709,7 @@ def load_config(path: Optional[str | Path] = None) -> PerlaConfig:
         weather=_build_section(WeatherConfig, raw_data.get("weather")),
         brain=_build_section(BrainConfig, raw_data.get("brain")),
         proactive=_build_section(ProactiveConfig, raw_data.get("proactive")),
+        focus_guardian=_build_section(FocusGuardianConfig, raw_data.get("focus_guardian")),
         meetings=_build_section(MeetingsConfig, raw_data.get("meetings")),
         bridge=bridge_cfg,
         dashboard=_build_section(DashboardConfig, raw_data.get("dashboard")),

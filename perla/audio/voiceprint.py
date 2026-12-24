@@ -11,8 +11,10 @@ import json
 import logging
 import math
 import os
+import re
+import shutil
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -23,6 +25,8 @@ from perla.utils.model_provisioner import discover_voiceprint_model_path
 logger = logging.getLogger(__name__)
 
 DEFAULT_VOICEPRINT_PATH = Path.home() / ".perla" / "voiceprint.npy"
+DEFAULT_VOICEPRINTS_DIR = Path.home() / ".perla" / "voiceprints"
+_SPEAKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 
 @dataclass(frozen=True)
@@ -33,6 +37,10 @@ class VoiceprintResult:
     score: float
     reason: str
     engine: str = "dsp_mfcc"
+    # Embedding of the verified clip (for owner auto-learn); excluded from equality/repr
+    embedding: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
+    # Best-matching enrolled speaker name (multi-user registry); "" for single-owner verification
+    speaker: str = ""
 
 
 def _to_float32_mono(audio: np.ndarray) -> np.ndarray:
@@ -246,6 +254,14 @@ def extract_dsp_speaker_embedding(audio: np.ndarray, sr: int = 16000) -> Optiona
     return vec / norm
 
 
+def _chmod_dir_private(path: Path) -> None:
+    if os.name == "posix":
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+
+
 def _chmod_private(path: Path) -> None:
     if os.name == "posix":
         try:
@@ -269,6 +285,8 @@ class OwnerVoiceprintVerifier:
     ) -> None:
         self.voiceprint_path = Path(voiceprint_path).expanduser()
         self.meta_path = self.voiceprint_path.with_suffix(".json")
+        # Original enrollment centroid; auto-learn may never drift too far away from it
+        self.anchor_path = self.voiceprint_path.with_name(self.voiceprint_path.stem + "_anchor.npy")
         self.enabled = bool(enabled)
         self.threshold = float(threshold)
         self.sherpa_model_path = str(sherpa_model_path).strip() if sherpa_model_path else None
@@ -428,6 +446,9 @@ class OwnerVoiceprintVerifier:
         self.voiceprint_path.parent.mkdir(parents=True, exist_ok=True)
         np.save(self.voiceprint_path, centroid)
         _chmod_private(self.voiceprint_path)
+        # A fresh enrollment becomes the new auto-learn anchor
+        np.save(self.anchor_path, centroid)
+        _chmod_private(self.anchor_path)
 
         meta: dict[str, Any] = {
             "engine": used_engine,
@@ -485,12 +506,66 @@ class OwnerVoiceprintVerifier:
             score=score,
             reason="owner_verified" if matched else "speaker_mismatch",
             engine=eng,
+            embedding=vec,
         )
+
+    def adapt(self, embedding: np.ndarray, *, rate: float = 0.05, min_anchor_similarity: float = 0.80) -> bool:
+        """
+        Nudge the stored owner centroid toward a newly verified owner embedding (EMA auto-learn).
+
+        Refuses updates that would move the centroid below `min_anchor_similarity` (cosine) from
+        the original enrollment anchor, so a borderline impostor can never slowly take over.
+        """
+        if not self.is_enrolled() or self._centroid is None:
+            return False
+        vec = np.asarray(embedding, dtype=np.float32).reshape(-1)
+        if vec.shape != self._centroid.shape or not np.all(np.isfinite(vec)):
+            return False
+        norm = float(np.linalg.norm(vec))
+        if norm < 1e-8:
+            return False
+        vec = vec / norm
+
+        anchor = self._centroid
+        try:
+            if self.anchor_path.is_file():
+                loaded = np.asarray(np.load(self.anchor_path), dtype=np.float32).reshape(-1)
+                if loaded.shape == self._centroid.shape:
+                    anchor = loaded / max(float(np.linalg.norm(loaded)), 1e-8)
+            else:
+                np.save(self.anchor_path, self._centroid)
+                _chmod_private(self.anchor_path)
+        except Exception as exc:
+            logger.debug("Voiceprint anchor load failed: %s", exc)
+
+        alpha = float(np.clip(rate, 0.0, 1.0))
+        updated = (1.0 - alpha) * self._centroid + alpha * vec
+        upd_norm = float(np.linalg.norm(updated))
+        if upd_norm < 1e-8:
+            return False
+        updated = (updated / upd_norm).astype(np.float32)
+        if float(np.dot(updated, anchor)) < float(min_anchor_similarity):
+            return False
+
+        try:
+            np.save(self.voiceprint_path, updated)
+            _chmod_private(self.voiceprint_path)
+            meta = dict(self._meta)
+            meta["adapted_count"] = int(meta.get("adapted_count", 0)) + 1
+            meta["adapted_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            self.meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+            _chmod_private(self.meta_path)
+        except OSError as exc:
+            logger.warning("Voiceprint auto-learn save failed: %s", exc)
+            return False
+        self._centroid = updated
+        self._meta = meta
+        return True
 
     def clear_voiceprint(self) -> bool:
         """Delete stored owner voiceprint files from disk."""
         removed = False
-        for target in (self.voiceprint_path, self.meta_path):
+        for target in (self.voiceprint_path, self.meta_path, self.anchor_path):
             if target.exists():
                 try:
                     target.unlink()
@@ -524,5 +599,243 @@ class OwnerVoiceprintVerifier:
             "threshold": round(float(self.threshold), 3),
             "sample_count": int(self._meta.get("sample_count", 0)) if enrolled else 0,
             "enrolled_at": str(self._meta.get("enrolled_at", "")) if enrolled else "",
+            "adapted_count": int(self._meta.get("adapted_count", 0)) if enrolled else 0,
             "path": str(self.voiceprint_path),
+        }
+
+
+def resolve_voiceprints_dir(voiceprints_dir: Optional[str], voiceprint_path: str | Path) -> Path:
+    """Configured multi-user profile dir, or `voiceprints/` next to the legacy single voiceprint."""
+    if voiceprints_dir and str(voiceprints_dir).strip():
+        return Path(str(voiceprints_dir).strip()).expanduser()
+    return Path(voiceprint_path).expanduser().parent / "voiceprints"
+
+
+def normalize_speaker_name(name: str) -> str:
+    """Lowercase + validate a speaker profile name (`a-z0-9_-`, max 32 chars)."""
+    clean = (name or "").strip().lower().replace(" ", "_")
+    if not _SPEAKER_NAME_RE.match(clean):
+        raise ValueError(f"Invalid voiceprint name {name!r}: use letters, digits, '_' or '-' (max 32).")
+    return clean
+
+
+class VoiceprintRegistry:
+    """
+    Multi-user voiceprint lock: one `<name>.npy` profile per person in `~/.perla/voiceprints/`.
+
+    Each clip's speaker embedding is extracted ONCE and scored against every enrolled profile; the
+    best match above `threshold` passes and is reported as `VoiceprintResult.speaker`. A legacy
+    single-owner `~/.perla/voiceprint.npy` is copied in as `legacy_name` on first use.
+    """
+
+    def __init__(
+        self,
+        voiceprints_dir: str | Path = DEFAULT_VOICEPRINTS_DIR,
+        *,
+        legacy_path: Optional[str | Path] = DEFAULT_VOICEPRINT_PATH,
+        legacy_name: str = "owner",
+        enabled: bool = False,
+        threshold: float = 0.72,
+        sherpa_model_path: Optional[str | Path] = None,
+        sample_rate: int = 16000,
+        extractor_factory: Optional[Callable[[Path], Any]] = None,
+    ) -> None:
+        self.voiceprints_dir = Path(voiceprints_dir).expanduser()
+        self.legacy_path = Path(legacy_path).expanduser() if legacy_path else None
+        self.legacy_name = normalize_speaker_name(legacy_name or "owner")
+        self.enabled = bool(enabled)
+        self.threshold = float(threshold)
+        self.sherpa_model_path = sherpa_model_path
+        self.sample_rate = int(sample_rate)
+        self._extractor_factory = extractor_factory
+        self._profiles: dict[str, OwnerVoiceprintVerifier] = {}
+        self._listing: Optional[tuple[tuple[str, int], ...]] = None
+        # Embedding-only helper (its own path never exists) so the ONNX model loads once for everyone
+        self._extractor = self._make_verifier(self.voiceprints_dir / ".extractor.npy")
+        self._migrate_legacy()
+        self._refresh()
+
+    def _make_verifier(self, path: Path) -> OwnerVoiceprintVerifier:
+        return OwnerVoiceprintVerifier(
+            voiceprint_path=path,
+            enabled=self.enabled,
+            threshold=self.threshold,
+            sherpa_model_path=self.sherpa_model_path,
+            sample_rate=self.sample_rate,
+            extractor_factory=self._extractor_factory,
+        )
+
+    def _profile_path(self, name: str) -> Path:
+        return self.voiceprints_dir / f"{normalize_speaker_name(name)}.npy"
+
+    def _migrate_legacy(self) -> None:
+        """Copy a pre-existing single-owner voiceprint into the registry once (never deletes it)."""
+        if self.legacy_path is None or not self.legacy_path.is_file():
+            return
+        if any(self.voiceprints_dir.glob("*.npy")):
+            return
+        try:
+            self.voiceprints_dir.mkdir(parents=True, exist_ok=True)
+            _chmod_dir_private(self.voiceprints_dir)
+            dest = self._profile_path(self.legacy_name)
+            legacy = OwnerVoiceprintVerifier(voiceprint_path=self.legacy_path)
+            for src, dst in (
+                (legacy.voiceprint_path, dest),
+                (legacy.meta_path, dest.with_suffix(".json")),
+                (legacy.anchor_path, dest.with_name(dest.stem + "_anchor.npy")),
+            ):
+                if src.is_file():
+                    shutil.copy2(src, dst)
+                    _chmod_private(dst)
+            logger.info("Migrated legacy owner voiceprint %s -> %s", self.legacy_path, dest)
+        except OSError as exc:
+            logger.warning("Legacy voiceprint migration failed: %s", exc)
+
+    def _refresh(self) -> None:
+        """Reload profiles when files are added/removed/changed on disk (e.g. enrolled via perla-doctor)."""
+        try:
+            files = sorted(
+                fp
+                for fp in self.voiceprints_dir.glob("*.npy")
+                if not fp.stem.endswith("_anchor") and not fp.name.startswith(".")
+            )
+            listing = tuple((fp.stem, fp.stat().st_mtime_ns) for fp in files)
+        except OSError:
+            files, listing = [], ()
+        if listing == self._listing:
+            return
+        self._listing = listing
+        profiles: dict[str, OwnerVoiceprintVerifier] = {}
+        for fp in files:
+            vp = self._profiles.get(fp.stem)
+            if vp is None or vp.voiceprint_path != fp:
+                vp = self._make_verifier(fp)
+            else:
+                vp._load_cached_voiceprint()
+            if vp.is_enrolled():
+                profiles[fp.stem] = vp
+        self._profiles = profiles
+
+    def speakers(self) -> list[str]:
+        self._refresh()
+        return sorted(self._profiles)
+
+    def is_enrolled(self) -> bool:
+        return bool(self.speakers())
+
+    @property
+    def active_engine(self) -> str:
+        return self._extractor.active_engine
+
+    def enroll(self, name: str, samples: list[np.ndarray], sr: int = 16000) -> dict[str, Any]:
+        """Enroll (or re-enroll) one named speaker profile."""
+        path = self._profile_path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _chmod_dir_private(path.parent)
+        meta = self._make_verifier(path).enroll_from_samples(samples, sr=sr)
+        self._listing = None  # force a rescan
+        self._refresh()
+        return {**meta, "speaker": path.stem}
+
+    def enroll_from_samples(self, samples: list[np.ndarray], sr: int = 16000) -> dict[str, Any]:
+        """Single-owner compatible enrollment (enrolls the default owner profile)."""
+        return self.enroll(self.legacy_name, samples, sr=sr)
+
+    def clear_voiceprint(self) -> bool:
+        """Single-owner compatible clear (removes every profile)."""
+        return bool(self.clear())
+
+    def clear(self, name: Optional[str] = None) -> list[str]:
+        """Remove one speaker profile (or all when `name` is None); returns removed names."""
+        self._refresh()
+        targets = [normalize_speaker_name(name)] if name else list(self._profiles)
+        removed: list[str] = []
+        for target in targets:
+            vp = self._profiles.get(target) or self._make_verifier(self._profile_path(target))
+            if vp.clear_voiceprint():
+                removed.append(target)
+        if name is None and self.legacy_path is not None:
+            # Also drop the legacy file so it is not migrated back in on next start
+            OwnerVoiceprintVerifier(voiceprint_path=self.legacy_path).clear_voiceprint()
+        self._listing = None  # force a rescan
+        self._refresh()
+        return removed
+
+    def verify(self, audio: np.ndarray, sr: int = 16000) -> VoiceprintResult:
+        """Score one clip against every enrolled speaker and return the best match."""
+        self._refresh()
+        engine = self._extractor.active_engine
+        if not self._profiles:
+            return VoiceprintResult(matched=False, score=0.0, reason="not_enrolled", engine=engine)
+        if _to_float32_mono(audio).size < int(0.20 * sr):
+            return VoiceprintResult(matched=False, score=0.0, reason="too_short", engine=engine)
+
+        # Prefer the engine most profiles were enrolled with (CAM++ vs DSP embeddings differ in dim)
+        engines = [str(vp._meta.get("engine") or "") for vp in self._profiles.values()]
+        preferred = max(set(engines), key=engines.count) if engines else None
+        preferred = preferred if preferred in ("dsp_mfcc", "sherpa_campplus") else None
+        vec, eng = self._extractor.extract_embedding(audio, sr=sr, preferred_engine=preferred)
+        if vec is None:
+            return VoiceprintResult(matched=False, score=0.0, reason="silent", engine=eng)
+
+        best_name, best_score = "", -1.0
+        for name, vp in self._profiles.items():
+            centroid = vp._centroid
+            if centroid is None or centroid.shape != vec.shape:
+                continue
+            score = float(np.clip(np.dot(vec, centroid), -1.0, 1.0))
+            if score > best_score:
+                best_name, best_score = name, score
+        if not best_name:
+            return VoiceprintResult(matched=False, score=0.0, reason="engine_mismatch", engine=eng)
+        matched = best_score >= self.threshold
+        return VoiceprintResult(
+            matched=matched,
+            score=best_score,
+            reason="owner_verified" if matched else "speaker_mismatch",
+            engine=eng,
+            embedding=vec,
+            speaker=best_name,
+        )
+
+    def adapt(self, embedding: np.ndarray, speaker: str, **kwargs: Any) -> bool:
+        """Auto-learn for one speaker only (never mixes voices across profiles)."""
+        self._refresh()
+        vp = self._profiles.get(speaker)
+        if vp is None:
+            return False
+        ok = vp.adapt(embedding, **kwargs)
+        if ok:
+            # Our own write changed the file mtime; keep the in-memory profile instead of reloading
+            self._listing = tuple(
+                (n, self._profile_path(n).stat().st_mtime_ns) for n, _m in (self._listing or ())
+            )
+        return ok
+
+    def status_summary(self) -> dict[str, Any]:
+        self._refresh()
+        speakers = []
+        for name in sorted(self._profiles):
+            st = self._profiles[name].status_summary()
+            speakers.append(
+                {
+                    "name": name,
+                    "sample_count": st["sample_count"],
+                    "adapted_count": st["adapted_count"],
+                    "enrolled_at": st["enrolled_at"],
+                    "engine": st["engine"],
+                }
+            )
+        enrolled = bool(speakers)
+        return {
+            "enrolled": enrolled,
+            "enabled": bool(self.enabled),
+            "active": bool(self.enabled and enrolled),
+            "engine": speakers[0]["engine"] if speakers else self._extractor._probe_available_engine(),
+            "threshold": round(float(self.threshold), 3),
+            "speakers": speakers,
+            "sample_count": sum(sp["sample_count"] for sp in speakers),
+            "adapted_count": sum(sp["adapted_count"] for sp in speakers),
+            "enrolled_at": max((sp["enrolled_at"] for sp in speakers), default=""),
+            "path": str(self.voiceprints_dir),
         }

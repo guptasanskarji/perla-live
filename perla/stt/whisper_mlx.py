@@ -347,6 +347,10 @@ def is_hallucination(
     if lowered in _SILENCE_PHANTOMS:
         return True
 
+    # Punctuation-only output ("!", "...", "?") is a silence/noise phantom, never real speech
+    if not any(ch.isalnum() for ch in cleaned):
+        return True
+
     if _STRAY_SCRIPT_RE.search(cleaned):
         return True
 

@@ -37,7 +37,7 @@ except ImportError:  # pragma: no cover - Windows fallback
     resource = None  # type: ignore[assignment]
 
 from perla.actions.routines import RoutineManager
-from perla.audio.voiceprint import DEFAULT_VOICEPRINT_PATH, OwnerVoiceprintVerifier
+from perla.audio.voiceprint import DEFAULT_VOICEPRINT_PATH, VoiceprintRegistry
 from perla.brain.providers import DEFAULT_SECRETS_PATH, load_secrets_env
 from perla.bridge import (
     clear_telegram_chat_history,
@@ -414,12 +414,7 @@ class DashboardServer:
             )
         profiler = LatencyProfiler(log_path=self.paths.latency_path)
         lat = profiler.summarize(limit=30)
-        vp = OwnerVoiceprintVerifier(
-            voiceprint_path=self.paths.voiceprint_path,
-            enabled=self.config.wake.voiceprint_enabled,
-            threshold=self.config.wake.voiceprint_threshold,
-            sherpa_model_path=self.config.wake.voiceprint_model_path,
-        )
+        vp = self._voiceprint_registry()
         return {
             "ts": datetime.now(timezone.utc).isoformat(),
             "backend": self.config.gateway.active_backend,
@@ -716,24 +711,25 @@ class DashboardServer:
             _update_secrets_env_file(self.paths.secrets_path, key, value)
         return HTTPStatus.OK, {"ok": True, "key": key, "configured": True}
 
-    def _get_voiceprint(self) -> dict[str, Any]:
-        vp = OwnerVoiceprintVerifier(
-            voiceprint_path=self.paths.voiceprint_path,
+    def _voiceprint_registry(self) -> VoiceprintRegistry:
+        legacy = Path(self.paths.voiceprint_path)
+        return VoiceprintRegistry(
+            legacy.parent / "voiceprints",
+            legacy_path=legacy,
+            legacy_name=self.config.wake.voiceprint_owner_name,
             enabled=self.config.wake.voiceprint_enabled,
             threshold=self.config.wake.voiceprint_threshold,
             sherpa_model_path=self.config.wake.voiceprint_model_path,
         )
+
+    def _get_voiceprint(self) -> dict[str, Any]:
+        vp = self._voiceprint_registry()
         return vp.status_summary()
 
     def _clear_voiceprint(self) -> dict[str, Any]:
-        vp = OwnerVoiceprintVerifier(
-            voiceprint_path=self.paths.voiceprint_path,
-            enabled=self.config.wake.voiceprint_enabled,
-            threshold=self.config.wake.voiceprint_threshold,
-            sherpa_model_path=self.config.wake.voiceprint_model_path,
-        )
-        removed = vp.clear_voiceprint()
-        return {"ok": True, "removed": removed}
+        vp = self._voiceprint_registry()
+        removed = vp.clear()
+        return {"ok": True, "removed": bool(removed), "removed_speakers": removed}
 
     def _get_routines(self) -> dict[str, Any]:
         rm = RoutineManager(routines_path=self.paths.routines_path)
