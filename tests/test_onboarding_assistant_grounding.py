@@ -10,10 +10,12 @@ from pathlib import Path
 import pytest
 
 from perla.brain.session import build_system_prompt
-from perla.config import PerlaConfig, load_config
+from perla.config import DashboardConfig, PerlaConfig, load_config
 from perla.live_pty import (
     STARTUP_READY_MESSAGE,
     PerlaLivePTY,
+    _build_arg_parser,
+    apply_cli_overrides,
     build_pty_first_turn_grounding,
 )
 from perla.setup_wizard import (
@@ -84,6 +86,88 @@ class TestConfigYamlSafeBackendAndMentor:
         # Original file must remain intact
         assert load_config(cfg_path).gateway.active_backend == "agy"
 
+    def test_update_all_local_features_dashboard_and_nested_telegram_preserves_comments(
+        self, tmp_path: Path
+    ):
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text(
+            "# Root comment\n"
+            "gateway:\n"
+            '  active_backend: "agy"\n'
+            "dashboard:\n"
+            "  # Dashboard comment\n"
+            "  enabled: false\n"
+            "  port: 7799\n"
+            "dictation:\n"
+            "  enabled: false\n"
+            '  hotkey_macos: "option+d"\n'
+            "bridge:\n"
+            "  # Bridge comment\n"
+            "  telegram:\n"
+            "    # Telegram comment\n"
+            "    enabled: false\n"
+            "    voice_replies: true\n"
+            "    poll_timeout: 30\n"
+            "    send_file_allowed_dirs:\n"
+            '      - "~/Documents"\n',
+            encoding="utf-8",
+        )
+
+        updated = update_config_yaml_safe(
+            cfg_path,
+            active_backend="claude",
+            dashboard_enabled=True,
+            telegram_enabled=True,
+            mentor_enabled=False,
+            enable_all_local_features=True,
+        )
+        assert updated is True
+
+        raw = cfg_path.read_text(encoding="utf-8")
+        assert "# Root comment" in raw
+        assert "# Dashboard comment" in raw
+        assert "# Bridge comment" in raw
+        assert "# Telegram comment" in raw
+
+        loaded = load_config(cfg_path)
+        assert loaded.gateway.active_backend == "claude"
+        assert loaded.dashboard.enabled is True
+        assert loaded.dashboard.port == 7799
+        assert loaded.ui.enabled is True
+        assert loaded.memory.enabled is True
+        assert loaded.proactive.enabled is True
+        assert loaded.meetings.enabled is True
+        assert loaded.rag.enabled is True
+        assert loaded.github_watchdog.enabled is True
+        assert loaded.dictation.enabled is True
+        assert loaded.dictation.hotkey_macos == "option+d"
+        assert loaded.shell_hook.enabled is True
+        # Explicit mentor_enabled=False overrides enable_all_local_features=True
+        assert loaded.mentor.enabled is False
+        # Nested bridge.telegram.enabled updated without touching sibling keys
+        assert loaded.bridge.telegram.enabled is True
+        assert loaded.bridge.telegram.voice_replies is True
+        assert loaded.bridge.telegram.poll_timeout == 30
+        assert loaded.bridge.telegram.send_file_allowed_dirs == ["~/Documents"]
+
+    def test_repo_default_config_has_all_local_features_on_and_telegram_opt_in_false(self):
+        repo_cfg = load_config(Path(__file__).resolve().parent.parent / "config.yaml")
+        assert DashboardConfig().enabled is True
+        assert repo_cfg.ui.enabled is True
+        assert repo_cfg.cues.enabled is True
+        assert repo_cfg.memory.enabled is True
+        assert repo_cfg.logging.enabled is True
+        assert repo_cfg.proactive.enabled is True
+        assert repo_cfg.meetings.enabled is True
+        assert repo_cfg.dashboard.enabled is True
+        assert repo_cfg.rag.enabled is True
+        assert repo_cfg.github_watchdog.enabled is True
+        assert repo_cfg.dictation.enabled is True
+        assert repo_cfg.shell_hook.enabled is True
+        assert repo_cfg.mentor.enabled is True
+        # Unconfigured repo config keeps Telegram safely false until secrets exist
+        assert repo_cfg.bridge.telegram.enabled is False
+
 
 class TestOnboardingWizardFlow:
     @pytest.mark.parametrize(
@@ -135,6 +219,8 @@ class TestOnboardingWizardFlow:
 
         assert res["ok"] is True
         assert res["active_backend"] == expected_backend
+        assert res["all_features_enabled"] is True
+        assert res["telegram_enabled"] is False
         assert res["optional_configured"] is False
         assert res["saved_secrets"] == []
         assert res["config_updated"] is True
@@ -145,9 +231,21 @@ class TestOnboardingWizardFlow:
         assert "1=agy, 2=claude, 3=auto" in prompts_seen[0]
         assert "optional features" in prompts_seen[1].lower()
 
-        # Config persisted cleanly with comments intact
+        # Config persisted cleanly with comments intact AND all local features ON right after Step 1
         assert "# Keep me" in cfg_path.read_text(encoding="utf-8")
-        assert load_config(cfg_path).gateway.active_backend == expected_backend
+        loaded = load_config(cfg_path)
+        assert loaded.gateway.active_backend == expected_backend
+        assert loaded.dashboard.enabled is True
+        assert loaded.mentor.enabled is True
+        assert loaded.dictation.enabled is True
+        assert loaded.shell_hook.enabled is True
+        assert loaded.proactive.enabled is True
+        assert loaded.memory.enabled is True
+        assert loaded.rag.enabled is True
+        assert loaded.meetings.enabled is True
+        assert loaded.ui.enabled is True
+        assert loaded.github_watchdog.enabled is True
+        assert loaded.bridge.telegram.enabled is False
 
         joined = "\n".join(printed)
         assert READY_HANDOFF_MESSAGE in joined
@@ -155,6 +253,164 @@ class TestOnboardingWizardFlow:
         assert expected_cmd_fragment in joined
         assert "optional — only if you want" in joined.lower()
         assert "upgrade" not in joined.lower()
+
+    def test_wizard_enables_all_features_even_when_pressing_enter_to_skip_step_2(
+        self, tmp_path: Path
+    ):
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text(
+            "# User config header\n"
+            "gateway:\n"
+            '  active_backend: "agy"\n'
+            "dashboard:\n"
+            "  enabled: false\n"
+            "  port: 7788\n"
+            "mentor:\n"
+            "  enabled: false\n"
+            "dictation:\n"
+            "  enabled: false\n"
+            "shell_hook:\n"
+            "  enabled: false\n"
+            "proactive:\n"
+            "  enabled: false\n"
+            "memory:\n"
+            "  enabled: false\n"
+            "rag:\n"
+            "  enabled: false\n"
+            "meetings:\n"
+            "  enabled: false\n"
+            "bridge:\n"
+            "  telegram:\n"
+            "    enabled: false\n",
+            encoding="utf-8",
+        )
+        secrets_path = tmp_path / "secrets.env"
+        # Pick claude ("2"), then press Enter ("") to skip Step 2
+        answers = iter(["2", ""])
+        res = run_setup_wizard(
+            config_path=cfg_path,
+            secrets_path=secrets_path,
+            input_fn=lambda _p: next(answers),
+            print_fn=lambda *_a, **_kw: None,
+            doctor_fn=lambda _p, _cs: {"ok": True, "checks": []},
+        )
+
+        assert res["ok"] is True
+        assert res["active_backend"] == "claude"
+        assert res["all_features_enabled"] is True
+        assert res["telegram_enabled"] is False
+        assert res["optional_configured"] is False
+
+        assert "# User config header" in cfg_path.read_text(encoding="utf-8")
+        loaded = load_config(cfg_path)
+        assert loaded.gateway.active_backend == "claude"
+        assert loaded.dashboard.enabled is True
+        assert loaded.dashboard.port == 7788
+        assert loaded.mentor.enabled is True
+        assert loaded.dictation.enabled is True
+        assert loaded.shell_hook.enabled is True
+        assert loaded.proactive.enabled is True
+        assert loaded.memory.enabled is True
+        assert loaded.rag.enabled is True
+        assert loaded.meetings.enabled is True
+        # No Telegram creds exist -> stays safely false
+        assert loaded.bridge.telegram.enabled is False
+
+    def test_wizard_auto_enables_telegram_when_creds_present_or_saved(self, tmp_path: Path):
+        # Case A: Telegram credentials ALREADY exist in secrets.env -> auto-enabled even when skipping Step 2
+        cfg_pre = tmp_path / "config_pre.yaml"
+        cfg_pre.write_text(
+            "gateway:\n"
+            '  active_backend: "agy"\n'
+            "bridge:\n"
+            "  # Keep telegram comment\n"
+            "  telegram:\n"
+            "    enabled: false\n"
+            "    voice_replies: true\n",
+            encoding="utf-8",
+        )
+        sec_pre = tmp_path / "secrets_pre.env"
+        sec_pre.write_text(
+            'TELEGRAM_BOT_TOKEN="123456:EXISTING_TOKEN"\n'
+            'TELEGRAM_ALLOWED_CHAT_ID="987654321"\n',
+            encoding="utf-8",
+        )
+        answers_a = iter(["1", ""])
+        res_a = run_setup_wizard(
+            config_path=cfg_pre,
+            secrets_path=sec_pre,
+            input_fn=lambda _p: next(answers_a),
+            print_fn=lambda *_a, **_kw: None,
+            doctor_fn=lambda _p, _cs: {"ok": True, "checks": []},
+        )
+        assert res_a["ok"] is True
+        assert res_a["all_features_enabled"] is True
+        assert res_a["telegram_enabled"] is True
+        assert "# Keep telegram comment" in cfg_pre.read_text(encoding="utf-8")
+        loaded_a = load_config(cfg_pre)
+        assert loaded_a.bridge.telegram.enabled is True
+        assert loaded_a.bridge.telegram.voice_replies is True
+
+        # Case B: Telegram credentials entered during Step 2 -> auto-enabled
+        cfg_step2 = tmp_path / "config_step2.yaml"
+        cfg_step2.write_text(
+            "gateway:\n"
+            '  active_backend: "agy"\n'
+            "bridge:\n"
+            "  telegram:\n"
+            "    enabled: false\n"
+            "    poll_timeout: 25\n",
+            encoding="utf-8",
+        )
+        sec_step2 = tmp_path / "secrets_step2.env"
+        answers_b = iter(
+            [
+                "2",  # claude
+                "y",  # opt-in step 2
+                "",   # GROQ
+                "",   # GEMINI
+                "",   # NVIDIA
+                "555555:STEP2_BOT_TOKEN",
+                "11223344",
+                "",   # wake phrase
+                "",   # voice mode
+                "",   # mentor
+                "",   # shell hook
+            ]
+        )
+        res_b = run_setup_wizard(
+            config_path=cfg_step2,
+            secrets_path=sec_step2,
+            input_fn=lambda _p: next(answers_b),
+            print_fn=lambda *_a, **_kw: None,
+            doctor_fn=lambda _p, _cs: {"ok": True, "checks": []},
+        )
+        assert res_b["ok"] is True
+        assert res_b["active_backend"] == "claude"
+        assert res_b["all_features_enabled"] is True
+        assert res_b["telegram_enabled"] is True
+        loaded_b = load_config(cfg_step2)
+        assert loaded_b.bridge.telegram.enabled is True
+        assert loaded_b.bridge.telegram.poll_timeout == 25
+
+        # Case C: Only TELEGRAM_BOT_TOKEN (missing chat ID) -> stays safely false
+        cfg_partial = tmp_path / "config_partial.yaml"
+        cfg_partial.write_text(
+            "bridge:\n  telegram:\n    enabled: false\n",
+            encoding="utf-8",
+        )
+        sec_partial = tmp_path / "secrets_partial.env"
+        sec_partial.write_text('TELEGRAM_BOT_TOKEN="555555:ONLY_TOKEN"\n', encoding="utf-8")
+        answers_c = iter(["1", ""])
+        res_c = run_setup_wizard(
+            config_path=cfg_partial,
+            secrets_path=sec_partial,
+            input_fn=lambda _p: next(answers_c),
+            print_fn=lambda *_a, **_kw: None,
+            doctor_fn=lambda _p, _cs: {"ok": True, "checks": []},
+        )
+        assert res_c["telegram_enabled"] is False
+        assert load_config(cfg_partial).bridge.telegram.enabled is False
 
     def test_wizard_opt_in_optional_features_updates_secrets_mode_mentor_and_hook(
         self, tmp_path: Path
@@ -340,3 +596,49 @@ class TestAntiSelfUpgradePersonalAssistantGrounding:
     def test_startup_ready_message_warm_and_no_upgrade_nag(self):
         assert STARTUP_READY_MESSAGE == "Ab main ready hu aapki help ke liye"
         assert "upgrade" not in STARTUP_READY_MESSAGE.lower()
+
+
+class TestLivePtyCliFeatureFlags:
+    def test_no_dashboard_and_no_telegram_bridge_cli_opt_out_flags(self):
+        parser = _build_arg_parser()
+
+        # Default (no flags): preserves config.yaml defaults (dashboard=True, telegram=False)
+        cfg_default = PerlaConfig()
+        assert cfg_default.dashboard.enabled is True
+        assert cfg_default.bridge.telegram.enabled is False
+        apply_cli_overrides(cfg_default, parser.parse_args([]))
+        assert cfg_default.dashboard.enabled is True
+        assert cfg_default.bridge.telegram.enabled is False
+
+        # --no-dashboard turns off dashboard even when enabled by default
+        cfg_no_dash = PerlaConfig()
+        apply_cli_overrides(cfg_no_dash, parser.parse_args(["--no-dashboard"]))
+        assert cfg_no_dash.dashboard.enabled is False
+
+        # --dashboard turns on dashboard when disabled in config
+        cfg_force_dash = PerlaConfig()
+        cfg_force_dash.dashboard.enabled = False
+        apply_cli_overrides(cfg_force_dash, parser.parse_args(["--dashboard"]))
+        assert cfg_force_dash.dashboard.enabled is True
+
+        # --telegram-bridge enables Telegram bridge
+        cfg_force_tg = PerlaConfig()
+        cfg_force_tg.bridge.telegram.enabled = False
+        apply_cli_overrides(cfg_force_tg, parser.parse_args(["--telegram-bridge"]))
+        assert cfg_force_tg.bridge.telegram.enabled is True
+
+        # --no-telegram-bridge disables Telegram bridge even when enabled in config
+        cfg_no_tg = PerlaConfig()
+        cfg_no_tg.bridge.telegram.enabled = True
+        apply_cli_overrides(cfg_no_tg, parser.parse_args(["--no-telegram-bridge"]))
+        assert cfg_no_tg.bridge.telegram.enabled is False
+
+        # Combined opt-outs work together
+        cfg_both_off = PerlaConfig()
+        cfg_both_off.dashboard.enabled = True
+        cfg_both_off.bridge.telegram.enabled = True
+        apply_cli_overrides(
+            cfg_both_off, parser.parse_args(["--no-dashboard", "--no-telegram-bridge"])
+        )
+        assert cfg_both_off.dashboard.enabled is False
+        assert cfg_both_off.bridge.telegram.enabled is False

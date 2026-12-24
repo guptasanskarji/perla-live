@@ -276,8 +276,9 @@ bridge:
 
 dashboard:
   # Zero-dependency localhost-only Visual Control Center (strictly 127.0.0.1, never 0.0.0.0).
-  # Launch standalone via `perla-dashboard` or opt-in via `perla-live --dashboard`.
-  enabled: false
+  # Enabled by default with `perla-live` (disable for a one-off run via `perla-live --no-dashboard`,
+  # or launch standalone via `perla-dashboard`).
+  enabled: true
   port: 7788
 
 rag:

@@ -56,6 +56,8 @@ Run Perla with its built-in **Standalone Streaming Brain** (free tiers on Groq, 
 
 Perla installs six global CLI commands (`perla-live`, `perla`, `perla-setup`, `perla-doctor`, `perla-bridge`, `perla-dashboard`) on your `PATH`, so you can run **`perla-live` from ANY directory** on macOS, Linux, or Windows without manually activating `.venv`.
 
+After `./install.sh` (or `.\install.ps1` / `perla-setup`) asks your preferred AI backend (**`agy`** or **`claude`**, or `auto`), **all Perla features are ON by default** (HUD, Memory, Proactive Companion, Meetings, Second-Brain RAG, Dictation, Senior SWE Mentor, Local Visual Control Center Dashboard, plus Telegram Bridge automatically when Telegram credentials are present in `~/.perla/secrets.env`). Simply run **`perla-live`** from any folder to launch everything!
+
 #### macOS (Apple Silicon) & Linux
 
 ```bash
@@ -207,21 +209,26 @@ Perla installs six CLI entrypoints (`perla`, `perla-setup`, `perla-live`, `perla
 ### `perla-live` (alias: `perla`)
 
 ```bash
+# Launch with ALL features ON by default using your configured backend (agy / claude)
+perla-live
+
+# Live Interactive PTY Wrapper (explicit backend override)
+perla-live --backend agy        # Default from config.yaml
+perla-live --backend claude     # Wraps Claude Code + native JSONL session watcher
+
 # Standalone Streaming Brain (auto-failover or pinned provider)
 perla-live --backend auto
 perla-live --backend groq       # or: gemini | nvidia | ollama | apple-fm | openai-compat
-
-# Live Interactive PTY Wrapper (type or speak directly in real CLI TUI)
-perla-live --backend agy        # Default from config.yaml
-perla-live --backend claude     # Wraps Claude Code + native JSONL session watcher
 
 # Headless Menu-Bar / System-Tray Mode (no terminal PTY attached; uses Standalone Brain)
 perla-live --headless
 perla-live --headless --backend auto
 
-# Enable the Local Pearl Control Center Dashboard (127.0.0.1:7788) and/or Telegram phone bridge
-perla-live --backend auto --dashboard
-perla-live --backend auto --telegram-bridge
+# Local Pearl Control Center Dashboard (ON by default) & Telegram phone bridge overrides
+perla-live --no-dashboard            # Disable localhost dashboard for a one-off run
+perla-live --dashboard               # Explicitly enable localhost dashboard (127.0.0.1:7788)
+perla-live --telegram-bridge         # Explicitly enable Telegram phone bridge
+perla-live --no-telegram-bridge      # Disable Telegram phone bridge for a one-off run
 
 # HUD position, disable HUD, or custom config path
 perla-live --position bottom-right   # top-right | right-center | bottom-right | top-left | left-center | bottom-left

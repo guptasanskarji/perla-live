@@ -343,7 +343,7 @@ class BridgeConfig:
 
 @dataclass
 class DashboardConfig:
-    enabled: bool = False
+    enabled: bool = True
     port: int = 7788
 
 

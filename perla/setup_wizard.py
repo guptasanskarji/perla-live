@@ -2,12 +2,14 @@
 
 Guides new users step-by-step:
   1. Environment readiness check + AI backend choice (`agy`, `claude`, or `auto` free cloud/Ollama)
-     saved safely to `config.yaml` (`gateway.active_backend`) while preserving all comments & settings.
-  2. Optional features (opt-in `[y/N]` — Enter to skip): free LLM & Telegram API keys saved atomically
-     into `~/.perla/secrets.env` (`0600`, preserving existing keys), wake phrase & default voice mode,
-     optional Senior SWE Mentor toggle, and optional Universal Terminal hook install.
+     saved safely to `config.yaml` (`gateway.active_backend`) with ALL core/local features enabled
+     by default while preserving all comments & sibling settings.
+  2. Optional personal customization (opt-in `[y/N]` — Enter to skip): free LLM & Telegram API keys
+     saved atomically into `~/.perla/secrets.env` (`0600`, preserving existing keys; automatically
+     enables `bridge.telegram.enabled: true` when Telegram credentials are present), wake phrase &
+     default voice mode, optional Senior SWE Mentor toggle, and optional Universal Terminal hook.
   3. Warm ready-to-help handoff ("Setup complete! Ab main ready hu aapki help ke liye.") with crisp
-     start command and clearly labeled optional extras.
+     zero-flag `perla-live` start command and clearly labeled optional extras.
 """
 
 from __future__ import annotations
@@ -54,6 +56,20 @@ _BACKEND_MENU_CHOICES: dict[str, str] = {
     "2": "claude",
     "3": "auto",
 }
+ALL_LOCAL_FEATURE_SECTIONS: tuple[str, ...] = (
+    "ui",
+    "cues",
+    "memory",
+    "logging",
+    "proactive",
+    "meetings",
+    "dashboard",
+    "rag",
+    "github_watchdog",
+    "dictation",
+    "shell_hook",
+    "mentor",
+)
 READY_HANDOFF_MESSAGE = "Setup complete! Ab main ready hu aapki help ke liye."
 _SECRET_LINEBREAK_RE = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029\x00]+")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -276,6 +292,199 @@ def _upsert_yaml_section_scalar(
     return out
 
 
+def _upsert_yaml_nested_scalar(
+    lines: list[str],
+    section: str,
+    subsection: str,
+    key: str,
+    yaml_value_literal: str,
+) -> list[str]:
+    """Update or insert `    key: value` inside a 2-level YAML mapping (`section.subsection.key`), preserving comments."""
+    sec_re = re.compile(rf"^{re.escape(section)}\s*:(?P<rest>.*)$")
+
+    sec_idx: Optional[int] = None
+    sec_rest = ""
+    for i, line in enumerate(lines):
+        m = sec_re.match(line)
+        if m:
+            sec_idx = i
+            sec_rest = m.group("rest")
+            break
+
+    if sec_idx is None:
+        out = list(lines)
+        if out and out[-1].strip():
+            out.append("")
+        out.append(f"{section}:")
+        out.append(f"  {subsection}:")
+        out.append(f"    {key}: {yaml_value_literal}")
+        return out
+
+    sec_end = len(lines)
+    for i in range(sec_idx + 1, len(lines)):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not line[0].isspace():
+            sec_end = i
+            break
+
+    rest_stripped = sec_rest.strip()
+    is_block_header = (not rest_stripped) or rest_stripped.startswith("#")
+    new_val = yaml.safe_load(yaml_value_literal)
+
+    if not is_block_header:
+        flow_end = sec_idx
+        for i in range(sec_idx + 1, sec_end):
+            st = lines[i].strip()
+            if st and not st.startswith("#"):
+                flow_end = i
+        parsed_chunk = yaml.safe_load("\n".join(lines[sec_idx : flow_end + 1]))
+        if not isinstance(parsed_chunk, dict) or section not in parsed_chunk:
+            raise ValueError(f"Could not parse YAML section '{section}'")
+        existing_val = parsed_chunk[section]
+        if existing_val is None:
+            updated_sec: dict[str, Any] = {}
+        elif isinstance(existing_val, dict):
+            updated_sec = dict(existing_val)
+        else:
+            raise ValueError(
+                f"Expected YAML mapping for section '{section}', got {type(existing_val).__name__}"
+            )
+        existing_sub = updated_sec.get(subsection)
+        if existing_sub is None:
+            updated_sub: dict[str, Any] = {}
+        elif isinstance(existing_sub, dict):
+            updated_sub = dict(existing_sub)
+        else:
+            raise ValueError(
+                f"Expected YAML mapping for '{section}.{subsection}', got {type(existing_sub).__name__}"
+            )
+        updated_sub[key] = new_val
+        updated_sec[subsection] = updated_sub
+        replacement = (
+            yaml.safe_dump({section: updated_sec}, sort_keys=False, allow_unicode=True)
+            .rstrip("\n")
+            .splitlines()
+        )
+        out = list(lines)
+        out[sec_idx : flow_end + 1] = replacement
+        return out
+
+    child_indent: Optional[int] = None
+    for i in range(sec_idx + 1, sec_end):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent_len = len(line) - len(line.lstrip(" "))
+        if indent_len > 0 and (child_indent is None or indent_len < child_indent):
+            child_indent = indent_len
+    if child_indent is None:
+        child_indent = 2
+
+    child_prefix = " " * child_indent
+    sub_re = re.compile(rf"^{re.escape(child_prefix)}{re.escape(subsection)}\s*:(?P<rest>.*)$")
+    sub_idx: Optional[int] = None
+    sub_rest = ""
+    for i in range(sec_idx + 1, sec_end):
+        m = sub_re.match(lines[i])
+        if m:
+            sub_idx = i
+            sub_rest = m.group("rest")
+            break
+
+    if sub_idx is None:
+        out = list(lines)
+        grand_prefix = " " * (child_indent + 2)
+        out[sec_idx + 1 : sec_idx + 1] = [
+            f"{child_prefix}{subsection}:",
+            f"{grand_prefix}{key}: {yaml_value_literal}",
+        ]
+        return out
+
+    sub_end = sec_end
+    for i in range(sub_idx + 1, sec_end):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent_len = len(line) - len(line.lstrip(" "))
+        if indent_len <= child_indent:
+            sub_end = i
+            break
+
+    sub_rest_stripped = sub_rest.strip()
+    sub_is_block = (not sub_rest_stripped) or sub_rest_stripped.startswith("#")
+    if not sub_is_block:
+        flow_end = sub_idx
+        for i in range(sub_idx + 1, sub_end):
+            st = lines[i].strip()
+            if st and not st.startswith("#"):
+                flow_end = i
+        dedented_chunk = "\n".join(
+            ln[child_indent:] if ln.startswith(child_prefix) else ln
+            for ln in lines[sub_idx : flow_end + 1]
+        )
+        parsed_sub = yaml.safe_load(dedented_chunk)
+        if not isinstance(parsed_sub, dict) or subsection not in parsed_sub:
+            raise ValueError(f"Could not parse YAML subsection '{section}.{subsection}'")
+        existing_sub = parsed_sub[subsection]
+        if existing_sub is None:
+            updated_sub = {}
+        elif isinstance(existing_sub, dict):
+            updated_sub = dict(existing_sub)
+        else:
+            raise ValueError(
+                f"Expected YAML mapping for '{section}.{subsection}', got {type(existing_sub).__name__}"
+            )
+        updated_sub[key] = new_val
+        dumped = (
+            yaml.safe_dump({subsection: updated_sub}, sort_keys=False, allow_unicode=True)
+            .rstrip("\n")
+            .splitlines()
+        )
+        replacement = [f"{child_prefix}{ln}" for ln in dumped]
+        out = list(lines)
+        out[sub_idx : flow_end + 1] = replacement
+        return out
+
+    grand_indent: Optional[int] = None
+    for i in range(sub_idx + 1, sub_end):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent_len = len(line) - len(line.lstrip(" "))
+        if indent_len > child_indent and (grand_indent is None or indent_len < grand_indent):
+            grand_indent = indent_len
+    if grand_indent is None:
+        grand_indent = child_indent + 2
+
+    grand_prefix = " " * grand_indent
+    key_re = re.compile(rf"^{re.escape(grand_prefix)}{re.escape(key)}\s*:.*$")
+    for i in range(sub_idx + 1, sub_end):
+        if key_re.match(lines[i]):
+            last_cont = i
+            for j in range(i + 1, sub_end):
+                cand = lines[j]
+                if not cand.strip():
+                    continue
+                cand_indent = len(cand) - len(cand.lstrip(" \t"))
+                if cand_indent > grand_indent:
+                    last_cont = j
+                else:
+                    break
+            out = list(lines)
+            out[i : last_cont + 1] = [f"{grand_prefix}{key}: {yaml_value_literal}"]
+            return out
+
+    out = list(lines)
+    out.insert(sub_idx + 1, f"{grand_prefix}{key}: {yaml_value_literal}")
+    return out
+
+
 def update_config_yaml_safe(
     config_path: Path,
     *,
@@ -283,9 +492,12 @@ def update_config_yaml_safe(
     default_mode: Optional[str] = None,
     active_backend: Optional[str] = None,
     mentor_enabled: Optional[bool] = None,
+    dashboard_enabled: Optional[bool] = None,
+    telegram_enabled: Optional[bool] = None,
+    enable_all_local_features: bool = False,
 ) -> bool:
-    """Safely update `wake.phrase`, `conversation.default_mode`, `gateway.active_backend`,
-    and `mentor.enabled` while preserving comments, sibling keys, and all other sections."""
+    """Safely update `config.yaml` settings (backend, local feature toggles, dashboard,
+    Telegram bridge, wake phrase, default mode) while preserving comments & sibling keys."""
     clean_phrase = (wake_phrase or "").strip() if wake_phrase is not None else None
     clean_mode = (default_mode or "").strip().lower() if default_mode is not None else None
     clean_backend = (active_backend or "").strip().lower() if active_backend is not None else None
@@ -295,8 +507,35 @@ def update_config_yaml_safe(
         raise ValueError(f"Unsupported backend: {clean_backend!r}. Expected one of {VALID_BACKENDS}.")
     if mentor_enabled is not None and not isinstance(mentor_enabled, bool):
         raise ValueError(f"mentor_enabled must be bool or None, got {type(mentor_enabled).__name__}.")
+    if dashboard_enabled is not None and not isinstance(dashboard_enabled, bool):
+        raise ValueError(
+            f"dashboard_enabled must be bool or None, got {type(dashboard_enabled).__name__}."
+        )
+    if telegram_enabled is not None and not isinstance(telegram_enabled, bool):
+        raise ValueError(
+            f"telegram_enabled must be bool or None, got {type(telegram_enabled).__name__}."
+        )
+    if not isinstance(enable_all_local_features, bool):
+        raise ValueError(
+            f"enable_all_local_features must be bool, got {type(enable_all_local_features).__name__}."
+        )
 
-    if not clean_phrase and not clean_mode and not clean_backend and mentor_enabled is None:
+    feature_toggles: dict[str, bool] = {}
+    if enable_all_local_features:
+        for sec in ALL_LOCAL_FEATURE_SECTIONS:
+            feature_toggles[sec] = True
+    if dashboard_enabled is not None:
+        feature_toggles["dashboard"] = dashboard_enabled
+    if mentor_enabled is not None:
+        feature_toggles["mentor"] = mentor_enabled
+
+    if (
+        not clean_phrase
+        and not clean_mode
+        and not clean_backend
+        and not feature_toggles
+        and telegram_enabled is None
+    ):
         return False
 
     existing_text = config_path.read_text(encoding="utf-8") if config_path.is_file() else ""
@@ -308,6 +547,8 @@ def update_config_yaml_safe(
 
     lines = existing_text.splitlines()
     allowed_changes: dict[str, set[str]] = {}
+    allowed_nested_changes: dict[tuple[str, str], set[str]] = {}
+
     if clean_phrase:
         lines = _upsert_yaml_section_scalar(lines, "wake", "phrase", json.dumps(clean_phrase))
         allowed_changes.setdefault("wake", set()).add("phrase")
@@ -317,9 +558,14 @@ def update_config_yaml_safe(
     if clean_backend:
         lines = _upsert_yaml_section_scalar(lines, "gateway", "active_backend", json.dumps(clean_backend))
         allowed_changes.setdefault("gateway", set()).add("active_backend")
-    if mentor_enabled is not None:
-        lines = _upsert_yaml_section_scalar(lines, "mentor", "enabled", json.dumps(mentor_enabled))
-        allowed_changes.setdefault("mentor", set()).add("enabled")
+    for sec, enabled_val in feature_toggles.items():
+        lines = _upsert_yaml_section_scalar(lines, sec, "enabled", json.dumps(enabled_val))
+        allowed_changes.setdefault(sec, set()).add("enabled")
+    if telegram_enabled is not None:
+        lines = _upsert_yaml_nested_scalar(
+            lines, "bridge", "telegram", "enabled", json.dumps(telegram_enabled)
+        )
+        allowed_nested_changes.setdefault(("bridge", "telegram"), set()).add("enabled")
 
     new_text = "\n".join(lines) + "\n"
     parsed_after = yaml.safe_load(new_text)
@@ -341,33 +587,61 @@ def update_config_yaml_safe(
             or parsed_after["gateway"].get("active_backend") != clean_backend
         ):
             raise ValueError("Refused to save config.yaml: gateway.active_backend failed post-update validation.")
-    if mentor_enabled is not None:
+    for sec, enabled_val in feature_toggles.items():
         if (
-            not isinstance(parsed_after.get("mentor"), dict)
-            or parsed_after["mentor"].get("enabled") is not mentor_enabled
+            not isinstance(parsed_after.get(sec), dict)
+            or parsed_after[sec].get("enabled") is not enabled_val
         ):
-            raise ValueError("Refused to save config.yaml: mentor.enabled failed post-update validation.")
+            raise ValueError(f"Refused to save config.yaml: {sec}.enabled failed post-update validation.")
+    if telegram_enabled is not None:
+        after_bridge = parsed_after.get("bridge")
+        after_tg = after_bridge.get("telegram") if isinstance(after_bridge, dict) else None
+        if not isinstance(after_tg, dict) or after_tg.get("enabled") is not telegram_enabled:
+            raise ValueError(
+                "Refused to save config.yaml: bridge.telegram.enabled failed post-update validation."
+            )
+
+    nested_top_sections = {sec for sec, _sub in allowed_nested_changes}
 
     # Verify unrelated top-level sections AND sibling keys inside modified sections were not corrupted
     for k, v in parsed_before.items():
-        if k in allowed_changes:
-            allowed_keys = allowed_changes[k]
+        if k in allowed_changes or k in nested_top_sections:
+            allowed_keys = set(allowed_changes.get(k, set()))
             before_sec = v if isinstance(v, dict) else {}
             after_sec = parsed_after.get(k)
             if not isinstance(after_sec, dict):
                 raise ValueError(f"Refused to save config.yaml: {k} section is not a mapping.")
+            nested_subs = {sub: keys for (sec, sub), keys in allowed_nested_changes.items() if sec == k}
             for sk, sv in before_sec.items():
-                if sk not in allowed_keys and after_sec.get(sk) != sv:
+                if sk in nested_subs:
+                    sub_allowed = nested_subs[sk]
+                    before_sub = sv if isinstance(sv, dict) else {}
+                    after_sub = after_sec.get(sk)
+                    if not isinstance(after_sub, dict):
+                        raise ValueError(
+                            f"Refused to save config.yaml: {k}.{sk} subsection is not a mapping."
+                        )
+                    for gsk, gsv in before_sub.items():
+                        if gsk not in sub_allowed and after_sub.get(gsk) != gsv:
+                            raise ValueError(
+                                f"Refused to save config.yaml: sibling key '{k}.{sk}.{gsk}' was altered."
+                            )
+                    for gsk in after_sub:
+                        if gsk not in sub_allowed and gsk not in before_sub:
+                            raise ValueError(
+                                f"Refused to save config.yaml: unexpected key '{k}.{sk}.{gsk}' introduced."
+                            )
+                elif sk not in allowed_keys and after_sec.get(sk) != sv:
                     raise ValueError(f"Refused to save config.yaml: sibling key '{k}.{sk}' was altered.")
             for sk in after_sec:
-                if sk not in allowed_keys and sk not in before_sec:
+                if sk not in allowed_keys and sk not in nested_subs and sk not in before_sec:
                     raise ValueError(f"Refused to save config.yaml: unexpected key '{k}.{sk}' introduced.")
         else:
             if parsed_after.get(k) != v:
                 raise ValueError(f"Refused to save config.yaml: unrelated section '{k}' was altered.")
 
     for k in parsed_after:
-        if k not in parsed_before and k not in allowed_changes:
+        if k not in parsed_before and k not in allowed_changes and k not in nested_top_sections:
             raise ValueError(f"Refused to save config.yaml: unexpected top-level section '{k}' introduced.")
 
     config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -457,6 +731,13 @@ def _is_yes(raw: str, *, default: bool = False) -> bool:
     return default
 
 
+def _has_telegram_credentials(secrets_map: dict[str, str]) -> bool:
+    return bool(
+        (secrets_map.get("TELEGRAM_BOT_TOKEN") or "").strip()
+        and (secrets_map.get("TELEGRAM_ALLOWED_CHAT_ID") or "").strip()
+    )
+
+
 def run_setup_wizard(
     *,
     config_path: Optional[str | Path] = None,
@@ -514,16 +795,31 @@ def run_setup_wizard(
     if not backend_valid:
         print_fn(f"  Unknown backend '{(backend_raw or '').strip()}', keeping '{current_backend}'.")
 
+    # Right after choosing agy / claude / auto: enable ALL core/local features by default,
+    # and auto-enable Telegram bridge if both credentials are already present in secrets.env.
+    existing_secrets_initial = load_secrets_env(sec_path)
+    telegram_creds_present = _has_telegram_credentials(existing_secrets_initial)
     config_updated = False
-    if cfg_path.is_file() or chosen_backend != current_backend:
-        if update_config_yaml_safe(cfg_path, active_backend=chosen_backend):
-            config_updated = True
-            print_fn(f"  Saved active backend -> gateway.active_backend='{chosen_backend}' in {cfg_path}")
+    if update_config_yaml_safe(
+        cfg_path,
+        active_backend=chosen_backend,
+        dashboard_enabled=True,
+        mentor_enabled=True,
+        telegram_enabled=True if telegram_creds_present else None,
+        enable_all_local_features=True,
+    ):
+        config_updated = True
+        print_fn(
+            f"  Saved active backend -> gateway.active_backend='{chosen_backend}' "
+            f"with ALL Perla features ON by default in {cfg_path}"
+        )
+        if telegram_creds_present:
+            print_fn("  Detected existing Telegram credentials -> bridge.telegram.enabled=true")
 
-    # Step 2: Optional features (opt-in — press Enter to skip!)
+    # Step 2: Optional personal customization (opt-in — press Enter to skip!)
     current_phrase = cfg.wake.phrase or "hey perla"
     current_mode = getattr(cfg.conversation, "default_mode", "normal") or "normal"
-    current_mentor = bool(getattr(cfg.mentor, "enabled", True))
+    current_mentor = True  # Enabled by default right after Step 1
     chosen_phrase = current_phrase
     chosen_mode = current_mode
     chosen_mentor = current_mentor
@@ -561,6 +857,9 @@ def run_setup_wizard(
             print_fn(f"  Saved {len(saved_secrets)} key(s) securely (0600) to {sec_path}: {', '.join(saved_secrets)}")
         else:
             print_fn("  No new secrets entered; existing secrets preserved.")
+
+        effective_secrets = load_secrets_env(sec_path)
+        telegram_creds_present = _has_telegram_credentials(effective_secrets)
 
         # 2b. Wake phrase & default voice mode -> config.yaml (comment-preserving)
         print_fn(f"\n  Voice Preferences ({cfg_path})")
@@ -610,25 +909,32 @@ def run_setup_wizard(
             if msg:
                 print_fn(f"  {msg}")
 
+        tg_enable_update = True if telegram_creds_present else None
         if (
             cfg_path.is_file()
             or chosen_phrase != current_phrase
             or chosen_mode != current_mode
             or chosen_mentor != current_mentor
+            or tg_enable_update is not None
         ):
             opt_updated = update_config_yaml_safe(
                 cfg_path,
                 wake_phrase=chosen_phrase,
                 default_mode=chosen_mode,
                 mentor_enabled=chosen_mentor if chosen_mentor != current_mentor else None,
+                telegram_enabled=tg_enable_update,
             )
             config_updated = config_updated or opt_updated
+            tg_note = ", bridge.telegram.enabled=true" if tg_enable_update else ""
             print_fn(
                 f"  Updated {cfg_path}: wake.phrase='{chosen_phrase}', "
-                f"conversation.default_mode='{chosen_mode}', mentor.enabled={str(chosen_mentor).lower()}"
+                f"conversation.default_mode='{chosen_mode}', mentor.enabled={str(chosen_mentor).lower()}{tg_note}"
             )
     else:
         print_fn("  Optional features skipped — aap jab chaaho dobara 'perla-setup' chala sakte ho.")
+
+    final_cfg = load_config(str(cfg_path)) if cfg_path.is_file() else cfg
+    telegram_enabled_final = bool(getattr(final_cfg.bridge.telegram, "enabled", False))
 
     # Optional automatic global CLI registration (enabled by `perla-setup` CLI unless `--no-global`)
     global_cli_installed = False
@@ -648,18 +954,26 @@ def run_setup_wizard(
 
     # Step 3: Warm ready-to-help handoff
     start_cmd = (
-        f"perla-live                  (active backend: {chosen_backend})"
+        f"perla-live                  (ALL features ON by default · active backend: {chosen_backend})"
         if chosen_backend in ("agy", "claude")
-        else f"perla-live --backend {chosen_backend}"
+        else f"perla-live --backend {chosen_backend}  (ALL features ON by default)"
     )
     print_fn("\n[3/3] Ready!")
     print_fn(f"  {READY_HANDOFF_MESSAGE}")
-    print_fn("\nStart Perla:")
+    print_fn(
+        f"  All Perla features are ON by default with your '{chosen_backend}' backend "
+        "(HUD, Memory, Proactive, Meetings, Second-Brain RAG, Dictation, Mentor & Local Dashboard)."
+    )
+    if telegram_enabled_final:
+        print_fn("  Telegram Phone Bridge is also enabled (credentials detected in secrets.env).")
+    print_fn("\nStart Perla (zero flags needed):")
     print_fn(f"  {start_cmd}")
     print_fn("\nOptional extras (optional — only if you want):")
     print_fn("  1. Provision offline neural voice models:  perla-doctor --setup-models")
     print_fn("  2. Enroll owner voiceprint lock:           perla-doctor --enroll-voice")
-    print_fn("  3. Launch Perla Visual Control Center:     perla-live --dashboard")
+    print_fn(
+        "  3. Local Visual Control Center flags:      perla-dashboard  (or perla-live --dashboard / --no-dashboard)"
+    )
 
     return {
         "ok": True,
@@ -667,6 +981,8 @@ def run_setup_wizard(
         "secrets_path": str(sec_path),
         "environment": env_info,
         "active_backend": chosen_backend,
+        "all_features_enabled": True,
+        "telegram_enabled": telegram_enabled_final,
         "saved_secrets": saved_secrets,
         "wake_phrase": chosen_phrase,
         "default_mode": chosen_mode,

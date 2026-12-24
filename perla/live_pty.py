@@ -6684,7 +6684,7 @@ class PerlaLivePTY:
         return exit_code
 
 
-def main() -> None:
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "perla-live — Hands-free 'Hey Perla' voice + HUD wrapping interactive agy/claude PTY "
@@ -6724,30 +6724,57 @@ def main() -> None:
     )
     parser.add_argument(
         "--telegram-bridge",
+        dest="telegram_bridge",
         action="store_true",
-        help="Enable opt-in zero-port single-user Telegram phone bridge (requires TELEGRAM_BOT_TOKEN & TELEGRAM_ALLOWED_CHAT_ID in env or ~/.perla/secrets.env)",
+        default=None,
+        help="Enable zero-port single-user Telegram phone bridge (requires TELEGRAM_BOT_TOKEN & TELEGRAM_ALLOWED_CHAT_ID in env or ~/.perla/secrets.env)",
+    )
+    parser.add_argument(
+        "--no-telegram-bridge",
+        dest="telegram_bridge",
+        action="store_false",
+        default=argparse.SUPPRESS,
+        help="Disable Telegram phone bridge for this run even if enabled in config.yaml",
     )
     parser.add_argument(
         "--dashboard",
+        dest="dashboard",
         action="store_true",
-        help="Start the zero-dependency localhost Visual Control Center on 127.0.0.1:7788",
+        default=None,
+        help="Enable the zero-dependency localhost Visual Control Center on 127.0.0.1:7788 (enabled by default)",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--no-dashboard",
+        dest="dashboard",
+        action="store_false",
+        default=argparse.SUPPRESS,
+        help="Disable the localhost Visual Control Center for this run",
+    )
+    return parser
+
+
+def apply_cli_overrides(config: PerlaConfig, args: argparse.Namespace) -> PerlaConfig:
+    """Apply CLI flag overrides from `perla-live` onto a loaded `PerlaConfig`."""
+    if args.position:
+        config.ui.position = args.position
+    if args.no_ui:
+        config.ui.enabled = False
+    if args.telegram_bridge is not None:
+        config.bridge.telegram.enabled = bool(args.telegram_bridge)
+    if args.dashboard is not None:
+        config.dashboard.enabled = bool(args.dashboard)
+    return config
+
+
+def main() -> None:
+    args = _build_arg_parser().parse_args()
 
     logging.basicConfig(level=logging.WARNING)
     config_path = (
         Path(args.config).expanduser() if args.config else resolve_default_config_path()
     )
     base_dir = config_path.parent if config_path.exists() else Path.cwd()
-    config = load_config(str(config_path))
-    if args.position:
-        config.ui.position = args.position
-    if args.no_ui:
-        config.ui.enabled = False
-    if args.telegram_bridge:
-        config.bridge.telegram.enabled = True
-    if args.dashboard:
-        config.dashboard.enabled = True
+    config = apply_cli_overrides(load_config(str(config_path)), args)
 
     backend = resolve_launch_backend(args.backend, config, headless=bool(args.headless))
     app = PerlaLivePTY(
