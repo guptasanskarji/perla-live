@@ -22,7 +22,7 @@ from perla.audio.vad import find_silero_vad_model
 from perla.audio.voiceprint import OwnerVoiceprintVerifier
 from perla.brain.apple_fm import AppleFoundationModelsClient, format_apple_fm_hint
 from perla.bridge import resolve_telegram_credentials
-from perla.config import PerlaConfig, load_config
+from perla.config import PerlaConfig, load_config, resolve_default_config_path
 from perla.live_pty import is_using_builtin_speakers
 from perla.mcp import DEFAULT_MCP_CONFIG_PATH, load_mcp_server_configs, setup_mcp_config
 from perla.memory import PersonalMemoryManager
@@ -35,6 +35,11 @@ from perla.stt.faster_whisper_engine import (
 from perla.stt.smart_turn import SmartTurnDetector
 from perla.tts.sherpa_tts import discover_offline_tts_layout
 from perla.utils.autostart import install_autostart, uninstall_autostart
+from perla.utils.global_cli import (
+    install_global_commands,
+    is_global_command_available,
+    uninstall_global_commands,
+)
 from perla.utils.latency import LatencyProfiler
 from perla.utils.logging_manager import get_log_health
 from perla.utils.model_provisioner import (
@@ -682,6 +687,23 @@ def _check_telegram_bridge(cfg: PerlaConfig) -> dict[str, Any]:
     }
 
 
+def _check_global_cli() -> dict[str, Any]:
+    available = is_global_command_available("perla-live")
+    if available:
+        detail = f"Ready (`perla-live` available on PATH -> {shutil.which('perla-live')})"
+    else:
+        detail = (
+            "Optional (`perla-live` not yet on PATH; run `perla-doctor --install-global` "
+            "or `perla-setup --install-global` to run from any folder)"
+        )
+    return {
+        "name": "Global CLI Commands",
+        "ok": True,
+        "detail": detail,
+        "fix": "",
+    }
+
+
 def _check_logging_and_cleanup(cfg: PerlaConfig) -> dict[str, Any]:
     if not cfg.logging.enabled:
         return {
@@ -901,6 +923,7 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
         checks.append(_check_tasks_and_routines(cfg))
         checks.append(_check_mcp_servers())
         checks.append(_check_telegram_bridge(cfg))
+        checks.append(_check_global_cli())
         checks.append(_check_logging_and_cleanup(cfg))
 
         profiler = LatencyProfiler()
@@ -1111,6 +1134,7 @@ def run_doctor(config_path: Path, check_screen: bool = True) -> dict[str, Any]:
     checks.append(_check_tasks_and_routines(cfg))
     checks.append(_check_mcp_servers())
     checks.append(_check_telegram_bridge(cfg))
+    checks.append(_check_global_cli())
     checks.append(_check_logging_and_cleanup(cfg))
 
     profiler = LatencyProfiler()
@@ -1129,10 +1153,20 @@ def main() -> None:
     )
     parser.add_argument(
         "--config",
-        default=str(Path(__file__).resolve().parent.parent / "config.yaml"),
-        help="Path to config.yaml",
+        default=None,
+        help="Path to config.yaml (auto-resolved if omitted)",
     )
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    parser.add_argument(
+        "--install-global",
+        action="store_true",
+        help="Install global Perla CLI commands (perla-live, perla-setup, perla-doctor, etc.) on PATH",
+    )
+    parser.add_argument(
+        "--uninstall-global",
+        action="store_true",
+        help="Remove global Perla CLI symlinks/shims and PATH marker block",
+    )
     parser.add_argument(
         "--no-screen-check",
         action="store_true",
@@ -1211,7 +1245,16 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    cfg_path = Path(args.config)
+    if args.install_global:
+        res = install_global_commands()
+        print(res.get("message", ""))
+        sys.exit(0 if res.get("ok") else 1)
+    if args.uninstall_global:
+        res = uninstall_global_commands()
+        print(res.get("message", ""))
+        sys.exit(0 if res.get("ok") else 1)
+
+    cfg_path = Path(args.config).expanduser() if args.config else resolve_default_config_path()
     if args.install_shell_hook or args.uninstall_shell_hook:
         from perla.actions.shell_hook import install_shell_hook
 

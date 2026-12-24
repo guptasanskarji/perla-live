@@ -54,7 +54,7 @@ from perla.bridge.hitl_bridge import (
     ApprovalTicket,
     RemoteApprovalBroker,
 )
-from perla.config import BrainConfig, PerlaConfig, load_config
+from perla.config import BrainConfig, PerlaConfig, load_config, resolve_default_config_path
 from perla.gateway.session_watcher import MultiSessionManager
 from perla.memory import ClipboardMemoryManager, PersonalMemoryManager
 from perla.memory.voice_capture import (
@@ -4177,12 +4177,13 @@ def main() -> None:
     )
     parser.add_argument(
         "--config",
-        default=str(Path(__file__).resolve().parent.parent.parent / "config.yaml"),
-        help="Path to config.yaml",
+        default=None,
+        help="Path to config.yaml (auto-resolved if omitted)",
     )
     args = parser.parse_args()
 
-    cfg = load_config(args.config)
+    cfg_path = Path(args.config).expanduser() if args.config else resolve_default_config_path()
+    cfg = load_config(str(cfg_path))
     init_logging(cfg.logging)
     bridge = build_bridge_from_config(cfg)
     if not bridge.is_configured:

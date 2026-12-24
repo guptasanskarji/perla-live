@@ -71,6 +71,7 @@ build-backend = "hatchling.build"
 packages = ["perla"]
 
 [tool.hatch.build.targets.wheel.force-include]
+"config.yaml" = "perla/_bundled/config.yaml"
 "assets" = "perla/_bundled/assets"
 "ui/PerlaHUD.swift" = "perla/_bundled/ui/PerlaHUD.swift"
 "ui/PerlaAEC.swift" = "perla/_bundled/ui/PerlaAEC.swift"

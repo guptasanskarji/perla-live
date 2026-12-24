@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Optional, TypeVar
@@ -10,6 +11,79 @@ from typing import Any, Optional, TypeVar
 import yaml
 
 T = TypeVar("T")
+
+
+def resolve_default_config_path(
+    *,
+    repo_root: Optional[Path] = None,
+    user_config_path: Optional[Path] = None,
+    bundled_config_path: Optional[Path] = None,
+) -> Path:
+    """Resolve the default `config.yaml` path independently of the current working directory.
+
+    Resolution order:
+      1. Editable repo-root `<repo>/config.yaml` if present (preserves editable-install behavior).
+      2. Per-user `~/.perla/config.yaml` if already present.
+      3. Wheel-bundled `perla/_bundled/config.yaml` -> atomically copied (`0600` on POSIX)
+         to `~/.perla/config.yaml` and returned.
+      4. Fallback: `<repo>/config.yaml`.
+    """
+    repo_cfg = (
+        Path(repo_root).expanduser()
+        if repo_root is not None
+        else Path(__file__).resolve().parent.parent
+    ) / "config.yaml"
+    if repo_cfg.is_file():
+        return repo_cfg
+
+    user_cfg = (
+        Path(user_config_path).expanduser()
+        if user_config_path is not None
+        else (Path.home() / ".perla" / "config.yaml")
+    )
+    if user_cfg.is_file():
+        return user_cfg
+
+    bundled_cfg = (
+        Path(bundled_config_path).expanduser()
+        if bundled_config_path is not None
+        else (Path(__file__).resolve().parent / "_bundled" / "config.yaml")
+    )
+    if bundled_cfg.is_file():
+        content = bundled_cfg.read_text(encoding="utf-8")
+        user_cfg.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(user_cfg.parent, 0o700)
+            except OSError:
+                pass
+        tmp = user_cfg.with_name(f".{user_cfg.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            if os.name == "posix":
+                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+            else:
+                tmp.write_text(content, encoding="utf-8")
+            os.replace(tmp, user_cfg)
+            if os.name == "posix":
+                try:
+                    os.chmod(user_cfg, 0o600)
+                except OSError:
+                    pass
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return user_cfg
+
+    return repo_cfg
 
 
 @dataclass

@@ -45,7 +45,7 @@ from perla.bridge import (
     resolve_telegram_credentials,
 )
 from perla.bridge import telegram as telegram_mod
-from perla.config import PerlaConfig, load_config
+from perla.config import PerlaConfig, load_config, resolve_default_config_path
 from perla.gateway.session_watcher import MultiSessionManager
 from perla.mcp import DEFAULT_MCP_CONFIG_PATH, setup_mcp_config
 from perla.memory import (
@@ -323,7 +323,7 @@ class DashboardServer:
         self.config_path = (
             Path(config_path)
             if config_path is not None
-            else (Path(__file__).resolve().parent.parent.parent / "config.yaml")
+            else resolve_default_config_path()
         )
         self.config = config if config is not None else load_config(str(self.config_path))
         self._has_custom_rag_db: bool = bool(paths is not None and paths.rag_db_path is not None)
@@ -1631,8 +1631,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--config",
-        default=str(Path(__file__).resolve().parent.parent.parent / "config.yaml"),
-        help="Path to config.yaml",
+        default=None,
+        help="Path to config.yaml (auto-resolved if omitted)",
     )
     parser.add_argument(
         "--port",
@@ -1648,7 +1648,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    cfg_path = Path(args.config)
+    cfg_path = Path(args.config).expanduser() if args.config else resolve_default_config_path()
     cfg = load_config(str(cfg_path))
     port = int(args.port) if args.port is not None else int(cfg.dashboard.port)
 

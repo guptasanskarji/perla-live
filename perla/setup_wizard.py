@@ -27,7 +27,8 @@ from typing import Any, Callable, Optional
 import yaml
 
 from perla.brain.providers import DEFAULT_SECRETS_PATH, load_secrets_env
-from perla.config import load_config
+from perla.config import load_config, resolve_default_config_path
+from perla.utils.global_cli import install_global_commands, uninstall_global_commands
 
 WIZARD_SECRET_PROMPTS: tuple[tuple[str, str], ...] = (
     ("GROQ_API_KEY", "Groq API Key (free fast Llama 3.3)"),
@@ -464,6 +465,8 @@ def run_setup_wizard(
     print_fn: Callable[..., Any] = print,
     doctor_fn: Optional[Callable[[Path, bool], dict[str, Any]]] = None,
     install_shell_hook_fn: Optional[Callable[[], dict[str, Any]]] = None,
+    auto_install_global: bool = False,
+    install_global_fn: Optional[Callable[[], dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Run the interactive 60-second Perla setup wizard."""
     use_getpass = input_fn is None and sys.stdin.isatty()
@@ -473,7 +476,7 @@ def run_setup_wizard(
     cfg_path = (
         Path(config_path).expanduser()
         if config_path is not None
-        else (Path(__file__).resolve().parent.parent / "config.yaml")
+        else resolve_default_config_path()
     )
     sec_path = (
         Path(secrets_path).expanduser()
@@ -627,6 +630,22 @@ def run_setup_wizard(
     else:
         print_fn("  Optional features skipped — aap jab chaaho dobara 'perla-setup' chala sakte ho.")
 
+    # Optional automatic global CLI registration (enabled by `perla-setup` CLI unless `--no-global`)
+    global_cli_installed = False
+    if auto_install_global:
+        try:
+            g_res = (
+                install_global_fn()
+                if install_global_fn is not None
+                else install_global_commands()
+            )
+            global_cli_installed = bool(isinstance(g_res, dict) and g_res.get("ok"))
+            g_msg = g_res.get("message", "") if isinstance(g_res, dict) else ""
+            if g_msg:
+                print_fn(f"\n  Global CLI: {g_msg}")
+        except Exception as exc:
+            print_fn(f"\n  Global CLI setup skipped ({exc})")
+
     # Step 3: Warm ready-to-help handoff
     start_cmd = (
         f"perla-live                  (active backend: {chosen_backend})"
@@ -654,6 +673,7 @@ def run_setup_wizard(
         "mentor_enabled": chosen_mentor,
         "optional_configured": opt_in,
         "shell_hook_installed": shell_hook_installed,
+        "global_cli_installed": global_cli_installed,
         "config_updated": config_updated,
     }
 
@@ -666,13 +686,28 @@ def main() -> None:
     )
     parser.add_argument(
         "--config",
-        default=str(Path(__file__).resolve().parent.parent / "config.yaml"),
-        help="Path to config.yaml",
+        default=None,
+        help="Path to config.yaml (auto-resolved if omitted)",
     )
     parser.add_argument(
         "--secrets",
         default=str(DEFAULT_SECRETS_PATH),
         help="Path to ~/.perla/secrets.env",
+    )
+    parser.add_argument(
+        "--install-global",
+        action="store_true",
+        help="Install global Perla CLI commands (perla-live, perla-setup, perla-doctor, etc.) on PATH",
+    )
+    parser.add_argument(
+        "--uninstall-global",
+        action="store_true",
+        help="Remove global Perla CLI symlinks/shims and PATH marker block",
+    )
+    parser.add_argument(
+        "--no-global",
+        action="store_true",
+        help="Skip automatic global CLI registration during interactive setup",
     )
     parser.add_argument(
         "--install-shell-hook",
@@ -691,12 +726,19 @@ def main() -> None:
         help="Target shell for --install-shell-hook / --uninstall-shell-hook (auto-detected if omitted)",
     )
     args = parser.parse_args()
+    if args.install_global:
+        res = install_global_commands()
+        print(res.get("message", ""))
+        sys.exit(0 if res.get("ok") else 1)
+    if args.uninstall_global:
+        res = uninstall_global_commands()
+        print(res.get("message", ""))
+        sys.exit(0 if res.get("ok") else 1)
+    cfg_p = Path(args.config).expanduser() if args.config else resolve_default_config_path()
     if args.install_shell_hook or args.uninstall_shell_hook:
         from perla.actions.shell_hook import install_shell_hook
-        from perla.config import load_config
 
         events_path = None
-        cfg_p = Path(args.config)
         if cfg_p.is_file():
             try:
                 cfg_for_hook = load_config(str(cfg_p))
@@ -711,7 +753,11 @@ def main() -> None:
         )
         print(res.get("message", ""))
         sys.exit(0 if res.get("ok") else 1)
-    result = run_setup_wizard(config_path=args.config, secrets_path=args.secrets)
+    result = run_setup_wizard(
+        config_path=cfg_p,
+        secrets_path=args.secrets,
+        auto_install_global=not args.no_global,
+    )
     sys.exit(0 if result.get("ok") else 1)
 
 

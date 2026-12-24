@@ -69,7 +69,7 @@ from perla.brain import StandaloneBrain, is_standalone_backend
 from perla.brain.providers import load_secrets_env, resolve_provider_chain
 from perla.brain.streaming_client import OpenAICompatStreamingClient
 from perla.bridge import TelegramBridge, build_bridge_from_config, is_agy_failure_response
-from perla.config import PerlaConfig, load_config
+from perla.config import PerlaConfig, load_config, resolve_default_config_path
 from perla.dictation import (
     DictationController,
     DictationFormatter,
@@ -6694,8 +6694,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--config",
-        default=str(Path(__file__).resolve().parent.parent / "config.yaml"),
-        help="Path to config.yaml",
+        default=None,
+        help="Path to config.yaml (auto-resolved if omitted)",
     )
     parser.add_argument(
         "--backend",
@@ -6735,7 +6735,9 @@ def main() -> None:
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.WARNING)
-    config_path = Path(args.config)
+    config_path = (
+        Path(args.config).expanduser() if args.config else resolve_default_config_path()
+    )
     base_dir = config_path.parent if config_path.exists() else Path.cwd()
     config = load_config(str(config_path))
     if args.position:

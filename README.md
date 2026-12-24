@@ -52,64 +52,62 @@ Run Perla with its built-in **Standalone Streaming Brain** (free tiers on Groq, 
   - Free API key(s) in `~/.perla/secrets.env` (Groq, Google Gemini AI Studio, NVIDIA NIM) or local **Ollama**, **OR**
   - A CLI agent such as **[Antigravity CLI (`agy`)](https://antigravity.google)** or **[Claude Code (`claude`)](https://docs.anthropic.com/en/docs/claude-code)**
 
-### macOS (Apple Silicon)
+### One-Command Global Install (Recommended — Works From ANY Folder!)
+
+Perla installs six global CLI commands (`perla-live`, `perla`, `perla-setup`, `perla-doctor`, `perla-bridge`, `perla-dashboard`) on your `PATH`, so you can run **`perla-live` from ANY directory** on macOS, Linux, or Windows without manually activating `.venv`.
+
+#### macOS (Apple Silicon) & Linux
 
 ```bash
-# 1. Clone and enter the repository
 git clone <your-repo-url> perla
 cd perla
+./install.sh          # Creates .venv, compiles macOS Swift helpers, registers global PATH commands & runs setup wizard
+```
 
-# 2. Create a Python 3.12 virtual environment and install in editable mode
+*(Pass `./install.sh --no-wizard` to skip the interactive wizard and run `perla-setup` later.)*
+
+#### Windows 10 / 11 (PowerShell)
+
+```powershell
+winget install Gyan.FFmpeg
+git clone <your-repo-url> perla
+cd perla
+.\install.ps1         # Creates .venv, creates %LOCALAPPDATA%\Perla\bin shims, updates User PATH & runs setup wizard
+```
+
+*(Pass `.\install.ps1 -NoWizard` to skip the interactive wizard and run `perla-setup` later.)*
+
+#### Alternative: Isolated Global Tool Install (`pipx` / `uv tool`)
+
+```bash
+uv tool install .     # or: pipx install .
+perla-setup           # Auto-provisions ~/.perla/config.yaml on first run & configures your backend
+perla-live            # Works globally from ANY folder!
+```
+
+#### Manual / Developer Setup (`uv` + `--install-global`)
+
+```bash
+# macOS / Linux
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e ".[dev]"
+.venv/bin/perla-setup --install-global   # Links all 6 commands into ~/.local/bin & updates ~/.zshrc / ~/.bashrc
+perla-setup                              # 60-second wizard (pick agy / claude / auto + optional features)
+perla-doctor                             # Verify permissions, audio, models, HUD & global CLI
+perla-live                               # Launch from ANY folder!
 
-# 3. (Optional) Symlink CLI entrypoints into ~/.local/bin
-ln -sfn "$PWD/.venv/bin/perla-setup" ~/.local/bin/perla-setup
-ln -sfn "$PWD/.venv/bin/perla-live" ~/.local/bin/perla-live
-ln -sfn "$PWD/.venv/bin/perla-doctor" ~/.local/bin/perla-doctor
-ln -sfn "$PWD/.venv/bin/perla-bridge" ~/.local/bin/perla-bridge
-ln -sfn "$PWD/.venv/bin/perla-dashboard" ~/.local/bin/perla-dashboard
+# Optional: remove global symlinks/shims & PATH block anytime
+perla-setup --uninstall-global           # (also available via: perla-doctor --uninstall-global)
+```
 
-# 4. Run the 60-second onboarding wizard (pick agy / claude / auto first + optional features)
-perla-setup
+*(Optional manual macOS Swift helper recompilation — `./install.sh` compiles these automatically when `swiftc` is present:)*
 
-# 5. (Optional) Recompile native macOS Swift helpers (pre-built binaries are included in ui/)
+```bash
 swiftc -O ui/PerlaHUD.swift -o ui/perla-hud -framework Cocoa -framework Carbon -framework QuartzCore
 swiftc -O ui/PerlaAEC.swift -o ui/perla-aec -framework AudioToolbox -framework CoreAudio -framework Foundation
 swiftc -parse-as-library -O ui/PerlaSTT.swift -o ui/perla-stt -framework Speech -framework AVFAudio -framework Foundation
 swiftc -parse-as-library -O ui/PerlaAppleLLM.swift -o ui/perla-apple-llm -framework FoundationModels -framework Foundation
 swiftc -parse-as-library -O ui/PerlaMeetingAudio.swift -o ui/perla-meeting-audio -framework ScreenCaptureKit -framework AVFoundation -framework AudioToolbox -framework CoreMedia -framework CoreGraphics -framework Foundation
-
-# 6. Check permissions, audio devices, models, KWS/Voiceprint, Smart Turn, RAG & subsystems
-perla-doctor
-
-# 7. Start Perla!
-perla-live                  # Uses the backend chosen in perla-setup (agy / claude / auto)
-perla-live --backend auto   # Or force Standalone Streaming Brain (groq -> gemini -> nvidia -> ollama)
-```
-
-### Windows 10 / 11 (PowerShell)
-
-```powershell
-# 1. Install ffmpeg (required for Edge Neural TTS)
-winget install Gyan.FFmpeg
-
-# 2. Clone and enter the repository
-git clone <your-repo-url> perla
-cd perla
-
-# 3. Create a Python 3.12 virtual environment and install Windows dependencies
-uv venv --python 3.12 .venv
-uv pip install --python .venv\Scripts\python.exe -e .
-
-# 4. Run the interactive onboarding wizard (choose agy / claude / auto + optional features)
-.venv\Scripts\perla-setup.exe
-
-# 5. Run readiness diagnostics (Mic, Faster-Whisper, Silero VAD, Edge TTS, Windows HUD, pywinpty)
-.venv\Scripts\perla-doctor.exe
-
-# 6. Start Perla!
-.venv\Scripts\perla-live.exe
 ```
 
 ---
