@@ -54,6 +54,8 @@ def _make_app(
                 "  silence_duration: 0.16",
                 "brain:",
                 "  backchannels_enabled: false",
+                "gateway:",
+                "  voice_style_prompt: false",
             ]
         )
         + "\n",

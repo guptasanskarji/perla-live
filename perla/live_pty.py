@@ -301,10 +301,29 @@ _USER_SHORT_REPLIES = {
 }
 
 
+STARTUP_READY_MESSAGE = "Ab main ready hu aapki help ke liye"
+
+_PTY_FIRST_TURN_GROUNDING_PREFIX = (
+    "[Perla Assistant: Act as Perla, the user's personal voice assistant. "
+    "Help directly with the user's request in warm Roman-Hinglish (or English if they speak English). "
+    "Do NOT offer to upgrade, edit, or modify Perla unless the user explicitly asks to upgrade Perla.] "
+)
+
+
 def _sanitize_pty_prompt(text: str) -> str:
     """Collapse to a clean single line and strip leading '!' so agy never executes it as zsh."""
     clean = " ".join((text or "").strip().splitlines()).strip()
     return clean.lstrip("!¡.,;:- \t").strip()
+
+
+def build_pty_first_turn_grounding(user_text: str) -> str:
+    """Prepend a concise single-line Perla personal-assistant grounding tag to the first PTY turn."""
+    clean = _sanitize_pty_prompt(user_text)
+    if not clean:
+        return ""
+    if clean.startswith("[Perla Assistant:"):
+        return clean
+    return f"{_PTY_FIRST_TURN_GROUNDING_PREFIX}{clean}"
 
 
 _MAX_TURN_SENT_AGE_SECONDS: float = 180.0
@@ -1555,6 +1574,8 @@ class PerlaLivePTY:
 
         self._master_fd: Optional[int] = None
         self._win_pty: Any = None
+        self._pty_grounded_once: bool = False
+        self._pty_grounded_backend: Optional[str] = None
         self._write_lock = threading.Lock()
         self._config_lock = threading.Lock()
         self._tts_lock = threading.Lock()
@@ -3549,6 +3570,32 @@ class PerlaLivePTY:
         finally:
             self._remote_agy_lock.release()
 
+    def switch_backend(self, new_backend: str) -> bool:
+        """Switch active backend and reset one-time PTY assistant grounding state."""
+        target = (new_backend or "").strip().lower()
+        if not target:
+            return False
+        with self._write_lock:
+            changed = target != self.backend
+            self.backend = target
+            self.is_standalone = True if self.headless else is_standalone_backend(target)
+            self.conversation_id = (
+                _extract_agy_conversation_id(self.config) if target == "agy" else None
+            )
+            self._pty_grounded_once = False
+            self._pty_grounded_backend = None
+        return changed
+
+    def _should_ground_pty_turn_locked(self) -> bool:
+        """Return True if the next live PTY turn should include one-time assistant grounding."""
+        if self.is_standalone:
+            return False
+        if not getattr(self.config.gateway, "voice_style_prompt", True):
+            return False
+        if self._pty_grounded_once and self._pty_grounded_backend == self.backend:
+            return False
+        return True
+
     def _inject_prompt(self, text: str) -> None:
         """Type spoken text directly into the live `agy`/`claude` PTY or dispatch to StandaloneBrain."""
         if self.is_standalone:
@@ -3559,10 +3606,15 @@ class PerlaLivePTY:
             return
         if self._win_pty is not None:
             with self._write_lock:
+                should_ground = self._should_ground_pty_turn_locked()
+                outbound = build_pty_first_turn_grounding(clean) if should_ground else clean
                 try:
-                    self._win_pty.write(clean)
+                    self._win_pty.write(outbound)
                     time.sleep(0.05)
                     self._win_pty.write("\r")
+                    if should_ground:
+                        self._pty_grounded_once = True
+                        self._pty_grounded_backend = self.backend
                 except Exception as e:
                     logger.debug("Windows ConPTY inject failed: %s", e)
             return
@@ -3570,10 +3622,12 @@ class PerlaLivePTY:
         if fd is None:
             return
         with self._write_lock:
+            should_ground = self._should_ground_pty_turn_locked()
+            outbound = build_pty_first_turn_grounding(clean) if should_ground else clean
             try:
                 # Write UTF-8 bytes in bounded chunks (<= 512 bytes) over memoryview so
                 # large prompts never suffer short-write truncation on macOS PTYs.
-                payload = clean.encode("utf-8")
+                payload = outbound.encode("utf-8")
                 view = memoryview(payload)
                 offset = 0
                 total = len(view)
@@ -3587,6 +3641,9 @@ class PerlaLivePTY:
                         time.sleep(0.005)
                 time.sleep(0.05)
                 os.write(fd, b"\r")
+                if should_ground:
+                    self._pty_grounded_once = True
+                    self._pty_grounded_backend = self.backend
             except OSError as e:
                 logger.debug("PTY inject failed: %s", e)
 
@@ -5380,7 +5437,11 @@ class PerlaLivePTY:
 
     def _voice_worker(self) -> None:
         """Background voice loop: standby (~1% CPU) -> Hey Perla -> inject into live PTY."""
-        self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}" · ⌥⇧M mute')
+        self._hud(
+            "idle",
+            "Perla · Ready",
+            f'{STARTUP_READY_MESSAGE} · Say "{self.config.wake.phrase.title()}"',
+        )
         wake_pre_roll: list[np.ndarray] = []
         idle_silence_chunks = 0
         was_muted = False
@@ -6302,6 +6363,7 @@ class PerlaLivePTY:
             with self._stdout_lock:
                 sys.stdout.write(
                     f"\nPerla Live · Standalone Streaming Brain (backend={self.backend})\n"
+                    f"Status    : {STARTUP_READY_MESSAGE}!\n"
                     f"Providers : {chain_desc}\n"
                     f'Voice     : Say "{self.config.wake.phrase.title()}" or press ⌥Space (type below anytime; "exit" or Ctrl+C to quit)\n'
                     f"Logs      : {Path(self.config.logging.dir).expanduser()} (auto-cleaned every {self.config.logging.cleanup_interval_minutes}m)\n\n"

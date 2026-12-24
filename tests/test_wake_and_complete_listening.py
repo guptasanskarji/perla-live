@@ -56,6 +56,8 @@ def _make_app(
                 "  enabled: false",
                 "memory:",
                 "  enabled: false",
+                "gateway:",
+                "  voice_style_prompt: false",
                 "wake:",
                 '  phrase: "hey perla"',
                 "  speech_threshold: 0.01",

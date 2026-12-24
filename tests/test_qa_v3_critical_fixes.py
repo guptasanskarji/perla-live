@@ -817,6 +817,7 @@ class TestBug11TelegramDocIsolationAndChunkedPtyWrite:
         cfg.proactive.enabled = False
         cfg.dashboard.enabled = False
         cfg.bridge.telegram.enabled = False
+        cfg.gateway.voice_style_prompt = False
         app = PerlaLivePTY(cfg, tmp_path, backend="agy")
         try:
             app._master_fd = 999

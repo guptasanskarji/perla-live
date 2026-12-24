@@ -1,9 +1,13 @@
 """60-second interactive `perla-setup` onboarding wizard.
 
-Checks local environment readiness, optionally saves free LLM & Telegram API keys
-atomically into `~/.perla/secrets.env` (`0600`, preserving existing keys), updates
-wake phrase & default voice mode in `config.yaml` while preserving existing comments
-and unrelated settings, and prints concise next steps.
+Guides new users step-by-step:
+  1. Environment readiness check + AI backend choice (`agy`, `claude`, or `auto` free cloud/Ollama)
+     saved safely to `config.yaml` (`gateway.active_backend`) while preserving all comments & settings.
+  2. Optional features (opt-in `[y/N]` — Enter to skip): free LLM & Telegram API keys saved atomically
+     into `~/.perla/secrets.env` (`0600`, preserving existing keys), wake phrase & default voice mode,
+     optional Senior SWE Mentor toggle, and optional Universal Terminal hook install.
+  3. Warm ready-to-help handoff ("Setup complete! Ab main ready hu aapki help ke liye.") with crisp
+     start command and clearly labeled optional extras.
 """
 
 from __future__ import annotations
@@ -34,6 +38,22 @@ WIZARD_SECRET_PROMPTS: tuple[tuple[str, str], ...] = (
 )
 
 VALID_VOICE_MODES: tuple[str, ...] = ("normal", "brief", "study", "focus")
+VALID_BACKENDS: tuple[str, ...] = (
+    "agy",
+    "claude",
+    "auto",
+    "groq",
+    "gemini",
+    "nvidia",
+    "ollama",
+    "apple-fm",
+)
+_BACKEND_MENU_CHOICES: dict[str, str] = {
+    "1": "agy",
+    "2": "claude",
+    "3": "auto",
+}
+READY_HANDOFF_MESSAGE = "Setup complete! Ab main ready hu aapki help ke liye."
 _SECRET_LINEBREAK_RE = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029\x00]+")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -260,14 +280,22 @@ def update_config_yaml_safe(
     *,
     wake_phrase: Optional[str] = None,
     default_mode: Optional[str] = None,
+    active_backend: Optional[str] = None,
+    mentor_enabled: Optional[bool] = None,
 ) -> bool:
-    """Safely update `wake.phrase` and `conversation.default_mode` preserving comments & all other keys."""
+    """Safely update `wake.phrase`, `conversation.default_mode`, `gateway.active_backend`,
+    and `mentor.enabled` while preserving comments, sibling keys, and all other sections."""
     clean_phrase = (wake_phrase or "").strip() if wake_phrase is not None else None
     clean_mode = (default_mode or "").strip().lower() if default_mode is not None else None
+    clean_backend = (active_backend or "").strip().lower() if active_backend is not None else None
     if clean_mode is not None and clean_mode not in VALID_VOICE_MODES:
         raise ValueError(f"Unsupported voice mode: {clean_mode!r}. Expected one of {VALID_VOICE_MODES}.")
+    if clean_backend is not None and clean_backend not in VALID_BACKENDS:
+        raise ValueError(f"Unsupported backend: {clean_backend!r}. Expected one of {VALID_BACKENDS}.")
+    if mentor_enabled is not None and not isinstance(mentor_enabled, bool):
+        raise ValueError(f"mentor_enabled must be bool or None, got {type(mentor_enabled).__name__}.")
 
-    if not clean_phrase and not clean_mode:
+    if not clean_phrase and not clean_mode and not clean_backend and mentor_enabled is None:
         return False
 
     existing_text = config_path.read_text(encoding="utf-8") if config_path.is_file() else ""
@@ -278,10 +306,19 @@ def update_config_yaml_safe(
         raise ValueError(f"Expected YAML mapping in {config_path}, got {type(parsed_before).__name__}")
 
     lines = existing_text.splitlines()
+    allowed_changes: dict[str, set[str]] = {}
     if clean_phrase:
         lines = _upsert_yaml_section_scalar(lines, "wake", "phrase", json.dumps(clean_phrase))
+        allowed_changes.setdefault("wake", set()).add("phrase")
     if clean_mode:
         lines = _upsert_yaml_section_scalar(lines, "conversation", "default_mode", json.dumps(clean_mode))
+        allowed_changes.setdefault("conversation", set()).add("default_mode")
+    if clean_backend:
+        lines = _upsert_yaml_section_scalar(lines, "gateway", "active_backend", json.dumps(clean_backend))
+        allowed_changes.setdefault("gateway", set()).add("active_backend")
+    if mentor_enabled is not None:
+        lines = _upsert_yaml_section_scalar(lines, "mentor", "enabled", json.dumps(mentor_enabled))
+        allowed_changes.setdefault("mentor", set()).add("enabled")
 
     new_text = "\n".join(lines) + "\n"
     parsed_after = yaml.safe_load(new_text)
@@ -297,34 +334,40 @@ def update_config_yaml_safe(
             or parsed_after["conversation"].get("default_mode") != clean_mode
         ):
             raise ValueError("Refused to save config.yaml: conversation.default_mode failed post-update validation.")
+    if clean_backend:
+        if (
+            not isinstance(parsed_after.get("gateway"), dict)
+            or parsed_after["gateway"].get("active_backend") != clean_backend
+        ):
+            raise ValueError("Refused to save config.yaml: gateway.active_backend failed post-update validation.")
+    if mentor_enabled is not None:
+        if (
+            not isinstance(parsed_after.get("mentor"), dict)
+            or parsed_after["mentor"].get("enabled") is not mentor_enabled
+        ):
+            raise ValueError("Refused to save config.yaml: mentor.enabled failed post-update validation.")
 
-    # Verify unrelated top-level sections AND sibling keys inside wake/conversation were not corrupted
+    # Verify unrelated top-level sections AND sibling keys inside modified sections were not corrupted
     for k, v in parsed_before.items():
-        if k == "wake" and clean_phrase:
+        if k in allowed_changes:
+            allowed_keys = allowed_changes[k]
             before_sec = v if isinstance(v, dict) else {}
-            after_sec = parsed_after.get("wake")
+            after_sec = parsed_after.get(k)
             if not isinstance(after_sec, dict):
-                raise ValueError("Refused to save config.yaml: wake section is not a mapping.")
+                raise ValueError(f"Refused to save config.yaml: {k} section is not a mapping.")
             for sk, sv in before_sec.items():
-                if sk != "phrase" and after_sec.get(sk) != sv:
-                    raise ValueError(f"Refused to save config.yaml: sibling key 'wake.{sk}' was altered.")
+                if sk not in allowed_keys and after_sec.get(sk) != sv:
+                    raise ValueError(f"Refused to save config.yaml: sibling key '{k}.{sk}' was altered.")
             for sk in after_sec:
-                if sk != "phrase" and sk not in before_sec:
-                    raise ValueError(f"Refused to save config.yaml: unexpected key 'wake.{sk}' introduced.")
-        elif k == "conversation" and clean_mode:
-            before_sec = v if isinstance(v, dict) else {}
-            after_sec = parsed_after.get("conversation")
-            if not isinstance(after_sec, dict):
-                raise ValueError("Refused to save config.yaml: conversation section is not a mapping.")
-            for sk, sv in before_sec.items():
-                if sk != "default_mode" and after_sec.get(sk) != sv:
-                    raise ValueError(f"Refused to save config.yaml: sibling key 'conversation.{sk}' was altered.")
-            for sk in after_sec:
-                if sk != "default_mode" and sk not in before_sec:
-                    raise ValueError(f"Refused to save config.yaml: unexpected key 'conversation.{sk}' introduced.")
+                if sk not in allowed_keys and sk not in before_sec:
+                    raise ValueError(f"Refused to save config.yaml: unexpected key '{k}.{sk}' introduced.")
         else:
             if parsed_after.get(k) != v:
                 raise ValueError(f"Refused to save config.yaml: unrelated section '{k}' was altered.")
+
+    for k in parsed_after:
+        if k not in parsed_before and k not in allowed_changes:
+            raise ValueError(f"Refused to save config.yaml: unexpected top-level section '{k}' introduced.")
 
     config_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = config_path.with_name(f".{config_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -390,6 +433,29 @@ def _probe_environment(
     }
 
 
+def _parse_backend_choice(raw: str, default: str) -> tuple[str, bool]:
+    """Parse user backend input (`1`/`2`/`3` or backend name). Returns `(backend, valid)`."""
+    cleaned = (raw or "").strip().lower()
+    if not cleaned:
+        return (default, True)
+    if cleaned in _BACKEND_MENU_CHOICES:
+        return (_BACKEND_MENU_CHOICES[cleaned], True)
+    if cleaned in VALID_BACKENDS:
+        return (cleaned, True)
+    return (default, False)
+
+
+def _is_yes(raw: str, *, default: bool = False) -> bool:
+    cleaned = (raw or "").strip().lower()
+    if not cleaned:
+        return default
+    if cleaned in ("y", "yes", "haan", "ha", "1", "true"):
+        return True
+    if cleaned in ("n", "no", "nahi", "na", "0", "false"):
+        return False
+    return default
+
+
 def run_setup_wizard(
     *,
     config_path: Optional[str | Path] = None,
@@ -397,6 +463,7 @@ def run_setup_wizard(
     input_fn: Optional[Callable[[str], str]] = None,
     print_fn: Callable[..., Any] = print,
     doctor_fn: Optional[Callable[[Path, bool], dict[str, Any]]] = None,
+    install_shell_hook_fn: Optional[Callable[[], dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Run the interactive 60-second Perla setup wizard."""
     use_getpass = input_fn is None and sys.stdin.isatty()
@@ -420,82 +487,173 @@ def run_setup_wizard(
     print_fn("Perla 60-Second Interactive Setup Wizard")
     print_fn("=" * 60)
 
-    # Step 1: Environment readiness check
+    # Step 1: Environment readiness check + AI backend choice (agy vs claude vs auto)
     env_info = _probe_environment(cfg_path, doctor_fn=doctor_fn)
-    print_fn("\n[1/3] Environment Check")
+    raw_current_backend = (getattr(cfg.gateway, "active_backend", "agy") or "agy").strip().lower()
+    current_backend = raw_current_backend if raw_current_backend in VALID_BACKENDS else "agy"
+
+    print_fn("\n[1/3] Environment Check & AI Backend Choice")
     print_fn(f"  OS:           {env_info['os']} (Python {env_info['python']})")
     print_fn(f"  Microphone:   {env_info['mic_detail']}")
     print_fn(
         f"  CLI Backends: agy={'OK' if env_info['agy_found'] else 'not found'}, "
         f"claude={'OK' if env_info['claude_found'] else 'not found'}"
     )
-
-    # Step 2: Optional API keys & Telegram credentials -> ~/.perla/secrets.env (0600)
-    print_fn(f"\n[2/3] API Keys & Optional Telegram Bridge ({sec_path})")
-    print_fn("  Press Enter to skip any key (existing keys are always preserved).")
-    existing_secrets = load_secrets_env(sec_path)
-    secret_updates: dict[str, str] = {}
-    for key, label in WIZARD_SECRET_PROMPTS:
-        status_hint = "already set, Enter to keep" if existing_secrets.get(key) else "optional, Enter to skip"
-        try:
-            raw = secret_prompt_fn(f"  {label} [{key}] ({status_hint}): ")
-        except EOFError:
-            raw = ""
-        val = (raw or "").strip()
-        if val:
-            secret_updates[key] = val
-
-    saved_secrets = save_secrets_env_atomic(sec_path, secret_updates)
-    if saved_secrets:
-        print_fn(f"  Saved {len(saved_secrets)} key(s) securely (0600) to {sec_path}: {', '.join(saved_secrets)}")
-    else:
-        print_fn("  No new secrets entered; existing secrets preserved.")
-
-    # Step 3: Wake phrase & default voice mode -> config.yaml (comment-preserving)
-    print_fn(f"\n[3/3] Voice Preferences ({cfg_path})")
-    current_phrase = cfg.wake.phrase or "hey perla"
-    current_mode = getattr(cfg.conversation, "default_mode", "normal") or "normal"
+    print_fn("  1 = agy (Antigravity CLI) | 2 = claude (Claude Code) | 3 = auto (free cloud / Ollama)")
 
     try:
-        phrase_raw = prompt_fn(f"  Wake phrase [{current_phrase}]: ")
+        backend_raw = prompt_fn(
+            f"  Kaunsa AI backend use karna hai? (1=agy, 2=claude, 3=auto free cloud/ollama) [{current_backend}]: "
+        )
     except EOFError:
-        phrase_raw = ""
-    chosen_phrase = (phrase_raw or "").strip() or current_phrase
-
-    try:
-        mode_raw = prompt_fn(f"  Default voice mode ({'/'.join(VALID_VOICE_MODES)}) [{current_mode}]: ")
-    except EOFError:
-        mode_raw = ""
-    chosen_mode_cand = (mode_raw or "").strip().lower() or current_mode
-    if chosen_mode_cand not in VALID_VOICE_MODES:
-        print_fn(f"  Unknown mode '{chosen_mode_cand}', keeping '{current_mode}'.")
-        chosen_mode = current_mode
-    else:
-        chosen_mode = chosen_mode_cand
+        backend_raw = ""
+    chosen_backend, backend_valid = _parse_backend_choice(backend_raw, current_backend)
+    if not backend_valid:
+        print_fn(f"  Unknown backend '{(backend_raw or '').strip()}', keeping '{current_backend}'.")
 
     config_updated = False
-    if cfg_path.is_file() or chosen_phrase != current_phrase or chosen_mode != current_mode:
-        config_updated = update_config_yaml_safe(
-            cfg_path,
-            wake_phrase=chosen_phrase,
-            default_mode=chosen_mode,
-        )
-        print_fn(f"  Updated {cfg_path}: wake.phrase='{chosen_phrase}', conversation.default_mode='{chosen_mode}'")
+    if cfg_path.is_file() or chosen_backend != current_backend:
+        if update_config_yaml_safe(cfg_path, active_backend=chosen_backend):
+            config_updated = True
+            print_fn(f"  Saved active backend -> gateway.active_backend='{chosen_backend}' in {cfg_path}")
 
-    # Step 4: Crisp next steps
-    print_fn("\nSetup complete! Recommended next steps:")
+    # Step 2: Optional features (opt-in — press Enter to skip!)
+    current_phrase = cfg.wake.phrase or "hey perla"
+    current_mode = getattr(cfg.conversation, "default_mode", "normal") or "normal"
+    current_mentor = bool(getattr(cfg.mentor, "enabled", True))
+    chosen_phrase = current_phrase
+    chosen_mode = current_mode
+    chosen_mentor = current_mentor
+    saved_secrets: list[str] = []
+    shell_hook_installed = False
+
+    print_fn("\n[2/3] Optional Features (Press Enter to skip)")
+    try:
+        opt_raw = prompt_fn(
+            "  Kya baaki optional features abhi setup karne hain "
+            "(API keys / Telegram / Voice preferences / Terminal hook / Senior SWE Mentor)? [y/N]: "
+        )
+    except EOFError:
+        opt_raw = ""
+    opt_in = _is_yes(opt_raw, default=False)
+
+    if opt_in:
+        # 2a. Optional API keys & Telegram credentials -> ~/.perla/secrets.env (0600)
+        print_fn(f"\n  API Keys & Optional Telegram Bridge ({sec_path})")
+        print_fn("  Press Enter to skip any key (existing keys are always preserved).")
+        existing_secrets = load_secrets_env(sec_path)
+        secret_updates: dict[str, str] = {}
+        for key, label in WIZARD_SECRET_PROMPTS:
+            status_hint = "already set, Enter to keep" if existing_secrets.get(key) else "optional, Enter to skip"
+            try:
+                raw = secret_prompt_fn(f"  {label} [{key}] ({status_hint}): ")
+            except EOFError:
+                raw = ""
+            val = (raw or "").strip()
+            if val:
+                secret_updates[key] = val
+
+        saved_secrets = save_secrets_env_atomic(sec_path, secret_updates)
+        if saved_secrets:
+            print_fn(f"  Saved {len(saved_secrets)} key(s) securely (0600) to {sec_path}: {', '.join(saved_secrets)}")
+        else:
+            print_fn("  No new secrets entered; existing secrets preserved.")
+
+        # 2b. Wake phrase & default voice mode -> config.yaml (comment-preserving)
+        print_fn(f"\n  Voice Preferences ({cfg_path})")
+        try:
+            phrase_raw = prompt_fn(f"  Wake phrase [{current_phrase}]: ")
+        except EOFError:
+            phrase_raw = ""
+        chosen_phrase = (phrase_raw or "").strip() or current_phrase
+
+        try:
+            mode_raw = prompt_fn(f"  Default voice mode ({'/'.join(VALID_VOICE_MODES)}) [{current_mode}]: ")
+        except EOFError:
+            mode_raw = ""
+        chosen_mode_cand = (mode_raw or "").strip().lower() or current_mode
+        if chosen_mode_cand not in VALID_VOICE_MODES:
+            print_fn(f"  Unknown mode '{chosen_mode_cand}', keeping '{current_mode}'.")
+            chosen_mode = current_mode
+        else:
+            chosen_mode = chosen_mode_cand
+
+        # 2c. Optional Senior SWE Mentor toggle
+        mentor_hint = "Y/n" if current_mentor else "y/N"
+        try:
+            mentor_raw = prompt_fn(
+                f"  Senior SWE Mentor enable rakhna hai (optional coding/interview coach)? [{mentor_hint}]: "
+            )
+        except EOFError:
+            mentor_raw = ""
+        chosen_mentor = _is_yes(mentor_raw, default=current_mentor)
+
+        # 2d. Optional Terminal shell hook install offer
+        try:
+            hook_raw = prompt_fn(
+                "  Optional Universal Terminal build/error hook install karna hai (zsh/bash/powershell)? [y/N]: "
+            )
+        except EOFError:
+            hook_raw = ""
+        if _is_yes(hook_raw, default=False):
+            if install_shell_hook_fn is not None:
+                hook_res = install_shell_hook_fn()
+            else:
+                from perla.actions.shell_hook import install_shell_hook
+
+                hook_res = install_shell_hook(events_path=cfg.shell_hook.events_path)
+            shell_hook_installed = bool(isinstance(hook_res, dict) and hook_res.get("ok"))
+            msg = hook_res.get("message", "") if isinstance(hook_res, dict) else ""
+            if msg:
+                print_fn(f"  {msg}")
+
+        if (
+            cfg_path.is_file()
+            or chosen_phrase != current_phrase
+            or chosen_mode != current_mode
+            or chosen_mentor != current_mentor
+        ):
+            opt_updated = update_config_yaml_safe(
+                cfg_path,
+                wake_phrase=chosen_phrase,
+                default_mode=chosen_mode,
+                mentor_enabled=chosen_mentor if chosen_mentor != current_mentor else None,
+            )
+            config_updated = config_updated or opt_updated
+            print_fn(
+                f"  Updated {cfg_path}: wake.phrase='{chosen_phrase}', "
+                f"conversation.default_mode='{chosen_mode}', mentor.enabled={str(chosen_mentor).lower()}"
+            )
+    else:
+        print_fn("  Optional features skipped — aap jab chaaho dobara 'perla-setup' chala sakte ho.")
+
+    # Step 3: Warm ready-to-help handoff
+    start_cmd = (
+        f"perla-live                  (active backend: {chosen_backend})"
+        if chosen_backend in ("agy", "claude")
+        else f"perla-live --backend {chosen_backend}"
+    )
+    print_fn("\n[3/3] Ready!")
+    print_fn(f"  {READY_HANDOFF_MESSAGE}")
+    print_fn("\nStart Perla:")
+    print_fn(f"  {start_cmd}")
+    print_fn("\nOptional extras (optional — only if you want):")
     print_fn("  1. Provision offline neural voice models:  perla-doctor --setup-models")
-    print_fn("  2. Enroll owner voiceprint lock (optional): perla-doctor --enroll-voice")
-    print_fn("  3. Launch Perla with Visual Control Center: perla-live --dashboard")
+    print_fn("  2. Enroll owner voiceprint lock:           perla-doctor --enroll-voice")
+    print_fn("  3. Launch Perla Visual Control Center:     perla-live --dashboard")
 
     return {
         "ok": True,
         "config_path": str(cfg_path),
         "secrets_path": str(sec_path),
         "environment": env_info,
+        "active_backend": chosen_backend,
         "saved_secrets": saved_secrets,
         "wake_phrase": chosen_phrase,
         "default_mode": chosen_mode,
+        "mentor_enabled": chosen_mentor,
+        "optional_configured": opt_in,
+        "shell_hook_installed": shell_hook_installed,
         "config_updated": config_updated,
     }
 

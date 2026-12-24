@@ -334,9 +334,15 @@ class TestSetupWizard:
             encoding="utf-8",
         )
 
-        # Responses: GROQ, GEMINI (skip -> keep), NVIDIA (skip), TG token, TG chat_id, wake phrase, mode
+        # Responses:
+        # Step 1: backend ("1" -> agy)
+        # Step 2: opt-in to optional features ("y") ->
+        #   GROQ, GEMINI (skip -> keep), NVIDIA (skip), TG token, TG chat_id,
+        #   wake phrase, mode, mentor (Enter -> keep), terminal hook (Enter -> skip)
         answers = iter(
             [
+                "1",
+                "y",
                 "gsk_wizard_test_key_123456",
                 "",
                 "",
@@ -344,6 +350,8 @@ class TestSetupWizard:
                 "987654321",
                 "hey jarvis",
                 "brief",
+                "",
+                "",
             ]
         )
         printed: list[str] = []
@@ -360,6 +368,7 @@ class TestSetupWizard:
         )
 
         assert result["ok"] is True
+        assert result["active_backend"] == "agy"
         assert result["wake_phrase"] == "hey jarvis"
         assert result["default_mode"] == "brief"
         assert set(result["saved_secrets"]) == {
@@ -500,10 +509,15 @@ class TestSetupWizard:
             "getpass",
             lambda p="": getpass_prompts.append(p) or "",
         )
-        monkeypatch.setattr(
-            "builtins.input",
-            lambda p="": input_prompts.append(p) or "",
-        )
+
+        def _fake_input(p: str = "") -> str:
+            input_prompts.append(p)
+            # Opt into optional features so all 5 secret prompts are exercised via getpass
+            if "optional features" in p.lower():
+                return "y"
+            return ""
+
+        monkeypatch.setattr("builtins.input", _fake_input)
 
         res = run_setup_wizard(
             config_path=cfg_path,
@@ -513,7 +527,8 @@ class TestSetupWizard:
         )
         assert res["ok"] is True
         assert len(getpass_prompts) == 5  # All 5 secret prompts masked via getpass
-        assert len(input_prompts) == 2  # Wake phrase + default mode use regular input()
+        assert len(input_prompts) == 6  # Backend, opt-in, wake phrase, voice mode, mentor, terminal hook
+        assert all("API_KEY" not in p and "TOKEN" not in p for p in input_prompts)
 
 
 # ==============================================================================

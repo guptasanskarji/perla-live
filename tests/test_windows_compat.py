@@ -503,7 +503,13 @@ class TestWindowsLivePTYDoctorAndPackaging:
 
         cfg_path = tmp_path / "config.yaml"
         cfg_path.write_text(
-            yaml.safe_dump({"ui": {"enabled": False}, "conversation": {"vad_enabled": False}}),
+            yaml.safe_dump(
+                {
+                    "ui": {"enabled": False},
+                    "conversation": {"vad_enabled": False},
+                    "gateway": {"voice_style_prompt": False},
+                }
+            ),
             encoding="utf-8",
         )
         app = live_mod.PerlaLivePTY(load_config(cfg_path), tmp_path, backend="agy", config_path=cfg_path)

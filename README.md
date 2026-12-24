@@ -64,24 +64,28 @@ uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e ".[dev]"
 
 # 3. (Optional) Symlink CLI entrypoints into ~/.local/bin
+ln -sfn "$PWD/.venv/bin/perla-setup" ~/.local/bin/perla-setup
 ln -sfn "$PWD/.venv/bin/perla-live" ~/.local/bin/perla-live
 ln -sfn "$PWD/.venv/bin/perla-doctor" ~/.local/bin/perla-doctor
 ln -sfn "$PWD/.venv/bin/perla-bridge" ~/.local/bin/perla-bridge
 ln -sfn "$PWD/.venv/bin/perla-dashboard" ~/.local/bin/perla-dashboard
 
-# 4. (Optional) Recompile native macOS Swift helpers (pre-built binaries are included in ui/)
+# 4. Run the 60-second onboarding wizard (pick agy / claude / auto first + optional features)
+perla-setup
+
+# 5. (Optional) Recompile native macOS Swift helpers (pre-built binaries are included in ui/)
 swiftc -O ui/PerlaHUD.swift -o ui/perla-hud -framework Cocoa -framework Carbon -framework QuartzCore
 swiftc -O ui/PerlaAEC.swift -o ui/perla-aec -framework AudioToolbox -framework CoreAudio -framework Foundation
 swiftc -parse-as-library -O ui/PerlaSTT.swift -o ui/perla-stt -framework Speech -framework AVFAudio -framework Foundation
 swiftc -parse-as-library -O ui/PerlaAppleLLM.swift -o ui/perla-apple-llm -framework FoundationModels -framework Foundation
 swiftc -parse-as-library -O ui/PerlaMeetingAudio.swift -o ui/perla-meeting-audio -framework ScreenCaptureKit -framework AVFoundation -framework AudioToolbox -framework CoreMedia -framework CoreGraphics -framework Foundation
 
-# 5. Check permissions, audio devices, models, KWS/Voiceprint, Smart Turn, RAG & subsystems (18/18 checks)
+# 6. Check permissions, audio devices, models, KWS/Voiceprint, Smart Turn, RAG & subsystems
 perla-doctor
 
-# 6. Start Perla!
-perla-live                  # Default backend from config.yaml (agy PTY)
-perla-live --backend auto   # Standalone Streaming Brain (groq -> gemini -> nvidia -> ollama)
+# 7. Start Perla!
+perla-live                  # Uses the backend chosen in perla-setup (agy / claude / auto)
+perla-live --backend auto   # Or force Standalone Streaming Brain (groq -> gemini -> nvidia -> ollama)
 ```
 
 ### Windows 10 / 11 (PowerShell)
@@ -98,11 +102,14 @@ cd perla
 uv venv --python 3.12 .venv
 uv pip install --python .venv\Scripts\python.exe -e .
 
-# 4. Run readiness diagnostics (Mic, Faster-Whisper, Silero VAD, Edge TTS, Windows HUD, pywinpty)
+# 4. Run the interactive onboarding wizard (choose agy / claude / auto + optional features)
+.venv\Scripts\perla-setup.exe
+
+# 5. Run readiness diagnostics (Mic, Faster-Whisper, Silero VAD, Edge TTS, Windows HUD, pywinpty)
 .venv\Scripts\perla-doctor.exe
 
-# 5. Start Perla!
-.venv\Scripts\perla-live.exe --backend auto
+# 6. Start Perla!
+.venv\Scripts\perla-live.exe
 ```
 
 ---
@@ -197,7 +204,7 @@ Even with **no LLM backend, no subscription, and no API key at all**, Perla's ~1
 
 ## CLI Modes & Flags
 
-Perla installs five CLI entrypoints (`perla`, `perla-live`, `perla-doctor`, `perla-bridge`, and `perla-dashboard`):
+Perla installs six CLI entrypoints (`perla`, `perla-setup`, `perla-live`, `perla-doctor`, `perla-bridge`, and `perla-dashboard`):
 
 ### `perla-live` (alias: `perla`)
 
