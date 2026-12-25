@@ -755,8 +755,9 @@ class TestPart3NativeAsyncTelegramPusher:
             elapsed = time.monotonic() - t0
             assert elapsed < 1.0
             assert ack_rep is not None
-            assert "Job #2 background mein chal raha hai" in ack_rep
-            assert "cancel job 2" in ack_rep
+            assert "par kaam kar rahi hoon — complete hote hi update bhej dungi!" in ack_rep
+            assert "Job #" not in ack_rep and "[Job #" not in ack_rep
+            assert "cancel job" not in ack_rep
             assert slow_started.wait(timeout=1.0) is True
 
             # 3. Poll loop is FREE: user can immediately send 'FAST hi' & 'jobs' while Job #2 runs!
@@ -778,27 +779,29 @@ class TestPart3NativeAsyncTelegramPusher:
 
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
-                if any("[Job #2 done]" in m for _cid, m in api.snapshot_messages()):
+                if any("Slow AGY finished" in m for _cid, m in api.snapshot_messages()):
                     break
                 time.sleep(0.03)
 
             all_sent = [m for _cid, m in api.snapshot_messages()]
-            prog_msgs = [m for m in all_sent if "[Job #2 progress]" in m]
-            done_msgs = [m for m in all_sent if "[Job #2 done]" in m]
+            prog_msgs = [m for m in all_sent if "abhi chal raha hai (" in m]
+            done_msgs = [m for m in all_sent if "Slow AGY finished" in m]
             assert len(prog_msgs) == 2
+            assert all("Job #" not in m and "[Job #" not in m for m in prog_msgs)
             assert any("Step 1/2" in m and "gsk_progsecret1234567890abcdef1234" not in m and "REDACTED" in m for m in prog_msgs)
             assert not any("Step 1.5 throttled duplicate" in m for m in prog_msgs)
             assert any("Step 2/2 wrapping up" in m for m in prog_msgs)
 
             assert len(done_msgs) == 1
             assert "Slow AGY finished" in done_msgs[0]
+            assert "Job #" not in done_msgs[0] and "[Job #" not in done_msgs[0]
             assert "gsk_donetoken1234567890abcdef12345" not in done_msgs[0]
             assert "REDACTED" in done_msgs[0]
 
             # All progress & completion pushes also persisted & redacted in telegram_chat.jsonl
             hist = load_telegram_chat_history(chat_log, limit=50)
             assert any(h["route"] == "job_progress" for h in hist)
-            assert any("[Job #2 done]" in h["text"] for h in hist)
+            assert any("Slow AGY finished" in h["text"] for h in hist)
             assert all("gsk_progsecret" not in h["text"] and "gsk_donetoken" not in h["text"] for h in hist)
         finally:
             release_slow.set()
@@ -855,8 +858,8 @@ class TestPart3NativeAsyncTelegramPusher:
             ack2 = bridge.handle_update(
                 {"update_id": 3, "message": {"chat": {"id": 515151}, "text": "Long task two"}}
             )
-            assert ack1 is not None and "Job #1" in ack1
-            assert ack2 is not None and "Job #2" in ack2
+            assert ack1 is not None and "par kaam kar rahi hoon" in ack1 and "Job #" not in ack1
+            assert ack2 is not None and "par kaam kar rahi hoon" in ack2 and "Job #" not in ack2
 
             # 3rd slow job rejected cleanly due to max_concurrent cap
             busy = bridge.handle_update(
@@ -871,9 +874,12 @@ class TestPart3NativeAsyncTelegramPusher:
             assert cancel_rep is not None and "Job #1 cancel signal" in cancel_rep
             assert cancel_observed.wait(timeout=1.5) is True
 
-            # Verify Job #1 does NOT push a spurious "[Job #1 done]" message after cancel
+            # Verify Job #1 does NOT push a spurious completion message after cancel
             time.sleep(0.15)
-            assert not any("[Job #1 done]" in m for _cid, m in api.snapshot_messages())
+            assert not any(
+                "Stopped early" in m or "Should have been cancelled" in m
+                for _cid, m in api.snapshot_messages()
+            )
 
             # 4. bridge.stop() cancels remaining Job #2 and joins its thread cleanly!
             job2_thread = bridge.job_manager._jobs[2].thread
@@ -940,18 +946,24 @@ print("Pipeline deploy succeeded after auto-resume!")
                 }
             )
             assert ack is not None
-            assert "Job #1 background mein chal raha hai" in ack
+            assert "par kaam kar rahi hoon" in ack
+            assert "Job #" not in ack and "[Job #" not in ack
 
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
-                if any("[Job #1 done]" in m for _cid, m in api.snapshot_messages()):
+                if any("Pipeline deploy succeeded after auto-resume!" in m for _cid, m in api.snapshot_messages()):
                     break
                 time.sleep(0.05)
 
             msgs = [m for _cid, m in api.snapshot_messages()]
-            assert any("[Job #1 progress]" in m and "auto-resuming" in m.lower() for m in msgs)
             assert any(
-                "[Job #1 done]" in m and "Pipeline deploy succeeded after auto-resume!" in m
+                "abhi chal raha hai (" in m and "auto-resuming" in m.lower() and "[Job #" not in m
+                for m in msgs
+            )
+            assert any(
+                "Pipeline deploy succeeded after auto-resume!" in m
+                and "Job #" not in m
+                and "[Job #" not in m
                 for m in msgs
             )
             assert len(json.loads(state_file.read_text())) == 2

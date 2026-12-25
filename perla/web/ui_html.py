@@ -221,7 +221,7 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
   .row-left { min-width: 0; flex: 1; }
   .row-title { font-weight: 600; font-size: 0.9rem; word-break: break-word; }
   .row-sub { font-size: 0.78rem; color: var(--muted); word-break: break-word; }
-  input[type="text"], input[type="password"], textarea, select {
+  input[type="text"], input[type="password"], input[type="number"], textarea, select {
     width: 100%;
     padding: 10px 12px;
     border-radius: 10px;
@@ -707,6 +707,39 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
 
   <!-- 7. Voiceprint & Routines -->
   <section id="panel-voice" class="panel">
+    <div class="card" id="voice-studio-card" style="margin-bottom:18px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <h2 style="margin:0;">Multi-Persona Voice Studio</h2>
+            <span class="badge ok" id="active-persona-badge">Active: perla</span>
+          </div>
+          <div class="row-sub" id="personas-summary">Loading voice personas…</div>
+        </div>
+        <button type="button" onclick="loadPersonas()">Refresh</button>
+      </div>
+      <div class="list" id="personas-list" style="margin-bottom:16px;">
+        <div class="row-sub">Loading voice personas…</div>
+      </div>
+      <div style="border-top:1px solid var(--border);padding-top:14px;">
+        <h3 style="margin:0 0 8px;">Add Custom Persona</h3>
+        <div class="inline-form">
+          <input type="text" id="persona-name" placeholder="Name slug (e.g. jarvis_pro)" />
+          <input type="text" id="persona-display-name" placeholder="Display name (e.g. Jarvis Pro)" />
+          <input type="text" id="persona-description" placeholder="Short description..." />
+        </div>
+        <div class="inline-form">
+          <input type="text" id="persona-prompt-prefix" placeholder="Tone instruction / prompt prefix (secrets automatically refused)..." />
+        </div>
+        <div class="inline-form">
+          <input type="text" id="persona-edge-voice" placeholder="Edge voice (optional, e.g. en-IN-NeerjaExpressiveNeural)" />
+          <input type="text" id="persona-rate" placeholder="Rate (e.g. +2%)" style="max-width:140px;" />
+          <input type="text" id="persona-pitch" placeholder="Pitch (e.g. +0Hz)" style="max-width:140px;" />
+          <input type="number" id="persona-exaggeration" min="0" max="1.5" step="0.05" placeholder="Exag (0.5)" style="max-width:130px;" />
+          <button type="button" class="primary" id="persona-save-btn" onclick="saveCustomPersona()">Save Persona</button>
+        </div>
+      </div>
+    </div>
     <div class="card" id="voice-preview-card" style="margin-bottom:18px;">
       <h2>Voice Studio Preview (Speech Cleaner &amp; Mode Prosody)</h2>
       <div class="row-sub" style="margin-bottom:10px;">Test how Perla cleans text and applies mode rate/pitch (max 140 chars, secrets automatically redacted).</div>
@@ -1691,6 +1724,7 @@ async function clearSecret(key) {
 }
 
 async function loadVoiceAndRoutines() {
+  loadPersonas();
   try {
     const [vp, rt] = await Promise.all([api('/api/voiceprint'), api('/api/routines')]);
     document.getElementById('voiceprint-box').innerHTML = `
@@ -2479,6 +2513,267 @@ async function cancelAllWorkers() {
   }
 }
 
+let __lastHeartbeatPersona = null;
+
+function updateActivePersonaBadge(activeName) {
+  const badge = document.getElementById('active-persona-badge');
+  if (!badge) return;
+  const clean = String(activeName || 'perla').trim() || 'perla';
+  badge.textContent = 'Active: ' + clean;
+  badge.className = 'badge ok';
+}
+
+function renderPersonasList(data) {
+  const sumEl = document.getElementById('personas-summary');
+  const listEl = document.getElementById('personas-list');
+  if (!listEl) return;
+
+  const available = Boolean(data && data.available);
+  const activeName = String((data && data.active) || 'perla');
+  const voicesDir = String((data && data.voices_dir) || '').trim();
+  const personas = Array.isArray(data && data.personas) ? data.personas : [];
+
+  updateActivePersonaBadge(activeName);
+
+  if (sumEl) {
+    if (!available) {
+      sumEl.textContent = 'Voice persona manager is unavailable';
+    } else {
+      const dirPart = voicesDir ? (' · Voices dir: ' + voicesDir) : '';
+      sumEl.textContent = personas.length + ' persona(s) · Active: ' + activeName + dirPart;
+    }
+  }
+
+  listEl.textContent = '';
+  if (!available) {
+    const empty = document.createElement('div');
+    empty.className = 'row-sub';
+    empty.textContent = 'Voice persona manager is not attached or installed.';
+    listEl.appendChild(empty);
+    return;
+  }
+  if (!personas.length) {
+    const empty = document.createElement('div');
+    empty.className = 'row-sub';
+    empty.textContent = 'No voice personas configured yet.';
+    listEl.appendChild(empty);
+    return;
+  }
+
+  for (const p of personas) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.style.flexWrap = 'wrap';
+
+    const left = document.createElement('div');
+    left.className = 'row-left';
+
+    const nameKey = String(p.name || '');
+    const displayName = String(p.display_name || nameKey || 'Persona');
+    const isCustom = Boolean(p.custom || p.is_custom);
+    const isActive = Boolean(p.active) || (nameKey !== '' && nameKey === activeName);
+    const description = String(p.description || '').trim();
+    const edgeVoice = String(p.edge_voice || '').trim();
+    const rate = String(p.rate || p.edge_rate || '+0%').trim();
+    const pitch = String(p.pitch || p.edge_pitch || '+0Hz').trim();
+    const hasRefWav = p.has_ref_audio !== undefined
+      ? Boolean(p.has_ref_audio)
+      : (p.has_ref_wav !== undefined
+        ? Boolean(p.has_ref_wav)
+        : (p.ref_wav_ready !== undefined
+          ? Boolean(p.ref_wav_ready)
+          : (p.ref_audio_exists !== undefined
+            ? Boolean(p.ref_audio_exists)
+            : Boolean(p.ref_audio_path || p.ref_wav_path || p.chatterbox_ref_audio))));
+
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'row-title';
+    titleWrap.style.display = 'flex';
+    titleWrap.style.alignItems = 'center';
+    titleWrap.style.gap = '6px';
+    titleWrap.style.flexWrap = 'wrap';
+
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = displayName;
+    titleWrap.appendChild(nameSpan);
+
+    const kindPill = document.createElement('span');
+    kindPill.className = 'badge ' + (isCustom ? 'route-agy' : 'off');
+    kindPill.textContent = isCustom ? 'Custom' : 'Built-in';
+    titleWrap.appendChild(kindPill);
+
+    if (isActive) {
+      const actPill = document.createElement('span');
+      actPill.className = 'badge ok';
+      actPill.textContent = 'Active';
+      titleWrap.appendChild(actPill);
+    }
+    left.appendChild(titleWrap);
+
+    if (description) {
+      const descEl = document.createElement('div');
+      descEl.className = 'row-sub';
+      descEl.textContent = description;
+      left.appendChild(descEl);
+    }
+
+    const metaParts = [];
+    if (edgeVoice) metaParts.push('Edge: ' + edgeVoice);
+    metaParts.push('Rate: ' + rate);
+    metaParts.push('Pitch: ' + pitch);
+    if (p.chatterbox_exaggeration !== undefined && p.chatterbox_exaggeration !== null && Number.isFinite(Number(p.chatterbox_exaggeration))) {
+      metaParts.push('Exag: ' + Number(p.chatterbox_exaggeration).toFixed(2));
+    }
+
+    const metaEl = document.createElement('div');
+    metaEl.className = 'row-sub';
+    metaEl.textContent = metaParts.join(' · ');
+    left.appendChild(metaEl);
+
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.alignItems = 'center';
+    actions.style.gap = '6px';
+    actions.style.flexWrap = 'wrap';
+
+    const wavBadge = document.createElement('span');
+    wavBadge.className = 'badge ' + (hasRefWav ? 'ok' : 'off');
+    wavBadge.textContent = hasRefWav ? 'Ref WAV Ready' : 'Default Voice';
+    actions.appendChild(wavBadge);
+
+    const activateBtn = document.createElement('button');
+    activateBtn.type = 'button';
+    activateBtn.className = isActive ? '' : 'primary';
+    activateBtn.disabled = isActive || !nameKey;
+    activateBtn.textContent = isActive ? 'Active' : 'Activate';
+    activateBtn.addEventListener('click', () => selectPersona(nameKey, activateBtn));
+    actions.appendChild(activateBtn);
+
+    if (isCustom && nameKey) {
+      const deleteBtn = document.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.className = 'danger';
+      deleteBtn.textContent = 'Delete';
+      deleteBtn.addEventListener('click', () => deleteCustomPersona(nameKey, deleteBtn));
+      actions.appendChild(deleteBtn);
+    }
+
+    row.appendChild(left);
+    row.appendChild(actions);
+    listEl.appendChild(row);
+  }
+}
+
+async function loadPersonas() {
+  try {
+    const data = await api('/api/personas');
+    renderPersonasList(data);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function selectPersona(name, btn) {
+  if (!name) return;
+  if (btn) btn.disabled = true;
+  try {
+    const data = await api('/api/personas/select', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+    toast('Active persona: ' + String(data.active || name));
+    if (data && data.summary) {
+      renderPersonasList(data.summary);
+    } else {
+      await loadPersonas();
+    }
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    toast(e.message, true);
+  }
+}
+
+async function saveCustomPersona() {
+  const nameEl = document.getElementById('persona-name');
+  const displayEl = document.getElementById('persona-display-name');
+  const descEl = document.getElementById('persona-description');
+  const prefixEl = document.getElementById('persona-prompt-prefix');
+  const voiceEl = document.getElementById('persona-edge-voice');
+  const rateEl = document.getElementById('persona-rate');
+  const pitchEl = document.getElementById('persona-pitch');
+  const exagEl = document.getElementById('persona-exaggeration');
+  const saveBtn = document.getElementById('persona-save-btn');
+
+  const name = (nameEl && nameEl.value ? nameEl.value : '').trim();
+  if (!name) {
+    toast('Enter a persona name first', true);
+    return;
+  }
+
+  const payload = {
+    name,
+    display_name: (displayEl && displayEl.value ? displayEl.value : '').trim(),
+    description: (descEl && descEl.value ? descEl.value : '').trim(),
+    prompt_prefix: (prefixEl && prefixEl.value ? prefixEl.value : '').trim(),
+    edge_voice: (voiceEl && voiceEl.value ? voiceEl.value : '').trim(),
+    rate: (rateEl && rateEl.value ? rateEl.value : '').trim(),
+    pitch: (pitchEl && pitchEl.value ? pitchEl.value : '').trim(),
+  };
+  const rawExag = (exagEl && exagEl.value ? exagEl.value : '').trim();
+  if (rawExag !== '') {
+    const num = Number(rawExag);
+    if (!Number.isFinite(num)) {
+      toast('Exaggeration must be a valid number', true);
+      return;
+    }
+    payload.chatterbox_exaggeration = num;
+  }
+
+  if (saveBtn) saveBtn.disabled = true;
+  try {
+    const data = await api('/api/personas/custom', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (nameEl) nameEl.value = '';
+    if (displayEl) displayEl.value = '';
+    if (descEl) descEl.value = '';
+    if (prefixEl) prefixEl.value = '';
+    if (voiceEl) voiceEl.value = '';
+    if (rateEl) rateEl.value = '';
+    if (pitchEl) pitchEl.value = '';
+    if (exagEl) exagEl.value = '';
+    toast('Saved custom persona: ' + name);
+    if (data && data.summary) {
+      renderPersonasList(data.summary);
+    } else {
+      await loadPersonas();
+    }
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
+async function deleteCustomPersona(name, btn) {
+  if (!name) return;
+  if (btn) btn.disabled = true;
+  try {
+    const data = await api('/api/personas/delete', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+    toast(data.deleted ? ('Deleted custom persona: ' + name) : ('Persona not found: ' + name));
+    if (data && data.summary) {
+      renderPersonasList(data.summary);
+    } else {
+      await loadPersonas();
+    }
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    toast(e.message, true);
+  }
+}
+
 // SSE Live Heartbeat
 function connectSSE() {
   try {
@@ -2497,6 +2792,13 @@ function connectSSE() {
           loadWorkers();
         }
         __lastHeartbeatWorkersActive = workersActive;
+        if (d.active_persona) {
+          updateActivePersonaBadge(d.active_persona);
+          if (__lastHeartbeatPersona !== null && __lastHeartbeatPersona !== d.active_persona) {
+            loadPersonas();
+          }
+          __lastHeartbeatPersona = d.active_persona;
+        }
       } catch (_) {
         lbl.textContent = 'Live';
       }

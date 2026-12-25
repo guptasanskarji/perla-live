@@ -862,7 +862,7 @@ class _OrderedFakeTelegramAPI:
         return dest_path
 
     def send_message(self, chat_id: str | int, text: str) -> dict[str, Any]:
-        if self.ack_send_delay > 0.0 and "background mein chal raha hai" in text:
+        if self.ack_send_delay > 0.0 and "par kaam kar rahi hoon" in text:
             time.sleep(self.ack_send_delay)
         with self._lock:
             self.sent_messages.append((str(chat_id), text))
@@ -928,15 +928,16 @@ def test_p2_8_telegram_voice_notes_async_support_and_skip_tts_on_ack(tmp_path: P
             {"update_id": 2, "message": {"chat": {"id": 777}, "voice": {"file_id": "v2"}}}
         )
         assert (time.monotonic() - t0) < 0.6
-        assert ack_reply is not None and "background mein chal raha hai" in ack_reply
+        assert ack_reply is not None and "par kaam kar rahi hoon" in ack_reply
+        assert "Job #" not in ack_reply and "[Job #" not in ack_reply
         assert len(api.sent_voices) == 1, "Must skip TTS voice synthesis on job_ack!"
 
         release_slow.set()
         assert _wait_for(
-            lambda: any("[Job #2 done]" in m for _cid, m in api.snapshot_messages()),
+            lambda: any("Slow voice task done!" in m for _cid, m in api.snapshot_messages()),
             timeout=2.0,
         )
-        assert any("Slow voice task done!" in m for _cid, m in api.snapshot_messages())
+        assert not any("Job #" in m or "[Job #" in m for _cid, m in api.snapshot_messages())
     finally:
         release_slow.set()
         bridge.stop(timeout=2.0)
@@ -970,12 +971,14 @@ def test_p3_11_ack_always_sent_before_completion_push(tmp_path: Path) -> None:
         ack = bridge.handle_update(
             {"update_id": 1, "message": {"chat": {"id": 888}, "text": "tight race task"}}
         )
-        assert ack is not None and "Job #1 background mein chal raha hai" in ack
+        assert ack is not None and "par kaam kar rahi hoon" in ack
+        assert "Job #" not in ack and "[Job #" not in ack
         assert _wait_for(lambda: len(api.snapshot_messages()) >= 2, timeout=2.0)
 
         msgs = [m for _cid, m in api.snapshot_messages()]
-        assert "Job #1 background mein chal raha hai" in msgs[0], f"Ack was overtaken! Order: {msgs}"
-        assert "[Job #1 done] Race finished cleanly" in msgs[1], f"Completion not second! Order: {msgs}"
+        assert "par kaam kar rahi hoon" in msgs[0], f"Ack was overtaken! Order: {msgs}"
+        assert "Race finished cleanly" in msgs[1], f"Completion not second! Order: {msgs}"
+        assert "Job #" not in msgs[1] and "[Job #" not in msgs[1]
     finally:
         bridge.stop(timeout=2.0)
         nt.shutdown()

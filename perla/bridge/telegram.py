@@ -65,6 +65,7 @@ from perla.memory.voice_capture import (
 from perla.orchestrator import OrchestratorCommandHandler, is_orchestrator_command
 from perla.plugins import PluginManager
 from perla.proactive.automations import PersonalAutomationManager
+from perla.tts.personas import VoicePersonaManager, parse_persona_command
 from perla.tts.text_cleaner import condense_for_speech
 from perla.utils.logging_manager import init_logging, log_event, redact_secrets, shutdown_logging
 from perla.utils.notes_timers import NotesAndTimersManager
@@ -93,6 +94,192 @@ DEFAULT_DOCUMENT_PROMPT = (
 _OUTBOUND_BLOCKED_EXTENSIONS: frozenset[str] = frozenset(
     {".env", ".pem", ".key", ".p12", ".pfx", ".kdbx", ".db", ".sqlite", ".sqlite3", ".npy"}
 )
+
+_ORDINAL_WORDS: dict[str, int] = {
+    "first": 1,
+    "pehla": 1,
+    "pehle": 1,
+    "second": 2,
+    "doosra": 2,
+    "dusra": 2,
+    "third": 3,
+    "teesra": 3,
+    "tisra": 3,
+    "fourth": 4,
+    "chautha": 4,
+    "fifth": 5,
+    "panchwa": 5,
+    "paanchwa": 5,
+    "sixth": 6,
+    "seventh": 7,
+    "eighth": 8,
+    "ninth": 9,
+    "tenth": 10,
+}
+
+_JOB_OPTION_PICK_RE = re.compile(
+    r"^(?:(?:ok|okay|hmm|haan|han|yes|yep|sure|let'?s|lets|please|plz|pls|bro|bhai|perla|do|go\s+with|build|pick|choose|implement|start|try|run|the)\s+)*"
+    r"(?:(?:option|number|no\.?|item|#)\s*)?"
+    r"(?P<num>(?:\d{1,2})(?:st|nd|rd|th)?|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|pehla|pehle|doosra|dusra|teesra|tisra|chautha|panchwa|paanchwa)"
+    r"(?:\s+(?:one|option|wala|wali|item|krdo|karo|kar\s+do|kr\s+do|please|plz|pls|bhai|bro|yaar|hi|banado|banao|implement\s+karo|start\s+karo|kar\s+de))*$",
+    re.IGNORECASE,
+)
+
+_JOB_LEADING_FILLER_RE = re.compile(
+    r"^(?:hey|hi|hello|perla|hmm|haan|han|ok|okay|please|pls|plz|bro|bhai|yaar|"
+    r"can\s+you|could\s+you|would\s+you|will\s+you|give\s+me|tell\s+me|show\s+me|"
+    r"batao|bata\s+do|karo|krdo|kar\s+do|kr\s+do|just|abhi|zara|thoda)[\s,.:;-]+",
+    re.IGNORECASE,
+)
+
+_JOB_TRAILING_FILLER_RE = re.compile(
+    r"[\s,.:;-]+(?:karo|krdo|kar\s+do|kr\s+do|batao|bata\s+do|please|pls|plz|bro|bhai|yaar|right\s+now|abhi)$",
+    re.IGNORECASE,
+)
+
+_JOB_GIT_SYNC_RE = re.compile(r"\bgit\b.*\b(?:push|commit|tag|pull|rebase|merge|sync)\b|\b(?:push|commit|tag)\b.*\bgit\b", re.IGNORECASE)
+_JOB_GIT_STATUS_RE = re.compile(r"\bgit\b.*\b(?:status|diff|log|branch)\b|\bgit\b", re.IGNORECASE)
+_JOB_QA_RE = re.compile(r"\b(?:qa|skeptic|audit)\b", re.IGNORECASE)
+_JOB_TEST_RE = re.compile(r"\b(?:pytest|tests?|verify|verification)\b", re.IGNORECASE)
+_JOB_PERSONA_RE = re.compile(r"\b(?:personas?|voice\s+studio)\b", re.IGNORECASE)
+_JOB_ROAST_RE = re.compile(r"\b(?:roast|code\s+review)\b", re.IGNORECASE)
+_JOB_MENTOR_RE = re.compile(r"\b(?:quiz|radar|study)\b", re.IGNORECASE)
+_JOB_WEATHER_RE = re.compile(r"\b(?:weather|mausam)\b", re.IGNORECASE)
+_JOB_SCREEN_RE = re.compile(r"\b(?:screenshots?|screen)\b", re.IGNORECASE)
+_JOB_WHATSAPP_RE = re.compile(r"\bwhatsapp\b", re.IGNORECASE)
+_JOB_STATUS_RE = re.compile(r"\b(?:status|kaam\s+ka)\b", re.IGNORECASE)
+_JOB_FEATURE_RE = re.compile(r"\b(?:features?|add\s+more|interesting)\b", re.IGNORECASE)
+_JOB_README_RE = re.compile(r"\breadme(?:\.md)?\b", re.IGNORECASE)
+_JOB_LEADING_BOLD_RE = re.compile(r"^\*\*(?P<bold>[^*]+?)\*\*")
+_JOB_PARENS_RE = re.compile(r"\([^)]*\)")
+
+
+def _truncate_job_title(text: str, max_len: int) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if len(cleaned) <= max_len:
+        return cleaned
+    cut = cleaned[: max_len - 1].rstrip(" .,;:-—–/")
+    if " " in cut and len(cut) > max_len // 2:
+        word_cut = cut.rsplit(" ", 1)[0].rstrip(" .,;:-—–/")
+        if len(word_cut) >= 6:
+            cut = word_cut
+    return (cut or cleaned[: max_len - 1]) + "…"
+
+
+def _extract_numbered_option_title(last_reply: str, idx: int, *, max_len: int) -> str:
+    if not last_reply or idx < 1:
+        return ""
+    item_pat = re.compile(
+        rf"^\s*(?:[-*•]\s*)?(?:\*\*)?{idx}(?:\*\*)?\s*[.)]\s+(?P<body>.+)$",
+        re.MULTILINE,
+    )
+    m = item_pat.search(last_reply)
+    if not m:
+        return ""
+    body = m.group("body").strip()
+    m_bold = _JOB_LEADING_BOLD_RE.match(body)
+    if m_bold:
+        candidate = m_bold.group("bold").strip()
+    else:
+        candidate = body
+    candidate = candidate.replace("**", "").replace("__", "").replace("`", "").replace("*", "")
+    stripped_parens = _JOB_PARENS_RE.sub("", candidate).strip()
+    if stripped_parens:
+        candidate = stripped_parens
+    for sep in (" — ", " – ", " - ", ":"):
+        if sep in candidate:
+            left = candidate.split(sep, 1)[0].strip()
+            if len(left) >= 2:
+                candidate = left
+                break
+    candidate = re.sub(r"\s+", " ", candidate).strip(" :;,.-—–/!?\"'")
+    candidate = redact_secrets(candidate)
+    if not candidate:
+        return ""
+    return _truncate_job_title(candidate, max_len)
+
+
+def summarize_job_title(
+    prompt: str,
+    *,
+    last_assistant_reply: str = "",
+    max_len: int = 44,
+) -> str:
+    """Return a concise, context-aware, secret-redacted human title for a Telegram async job."""
+    eff_max = max(12, int(max_len))
+    raw_prompt = redact_secrets(str(prompt or "")).strip()
+    if not raw_prompt:
+        return "Background task"
+    raw_reply = redact_secrets(str(last_assistant_reply or "")).strip()
+
+    # 1. Resolve short option picks ("1", "2nd", "3rd one", "option 3", "4th wala") against last menu
+    pick_clean = re.sub(r"\s+", " ", raw_prompt.strip(" .,!?:;\"'"))
+    if raw_reply and len(pick_clean.split()) <= 7:
+        m_pick = _JOB_OPTION_PICK_RE.match(pick_clean)
+        if m_pick:
+            tok = m_pick.group("num").lower()
+            idx: Optional[int] = None
+            m_digits = re.match(r"^(\d{1,2})", tok)
+            if m_digits:
+                idx = int(m_digits.group(1))
+            elif tok in _ORDINAL_WORDS:
+                idx = _ORDINAL_WORDS[tok]
+            if idx is not None:
+                opt_title = _extract_numbered_option_title(raw_reply, idx, max_len=eff_max)
+                if opt_title:
+                    return opt_title
+
+    # 2. Deterministic intent keyword titles
+    if _JOB_README_RE.search(raw_prompt):
+        return _truncate_job_title("README update", eff_max)
+    if _JOB_GIT_SYNC_RE.search(raw_prompt):
+        return _truncate_job_title("Git sync", eff_max)
+    if _JOB_GIT_STATUS_RE.search(raw_prompt):
+        return _truncate_job_title("Git status check", eff_max)
+    if _JOB_QA_RE.search(raw_prompt):
+        return _truncate_job_title("Skeptic QA audit", eff_max)
+    if _JOB_TEST_RE.search(raw_prompt):
+        return _truncate_job_title("Test verification", eff_max)
+    if _JOB_PERSONA_RE.search(raw_prompt):
+        return _truncate_job_title("Voice Persona Studio", eff_max)
+    if _JOB_ROAST_RE.search(raw_prompt):
+        return _truncate_job_title("Code review roast", eff_max)
+    if _JOB_MENTOR_RE.search(raw_prompt):
+        return _truncate_job_title("Senior SWE Mentor", eff_max)
+    if _JOB_WEATHER_RE.search(raw_prompt):
+        return _truncate_job_title("Weather check", eff_max)
+    if _JOB_SCREEN_RE.search(raw_prompt):
+        return _truncate_job_title("Screen check", eff_max)
+    if _JOB_WHATSAPP_RE.search(raw_prompt):
+        return _truncate_job_title("WhatsApp check", eff_max)
+    if _JOB_STATUS_RE.search(raw_prompt):
+        return _truncate_job_title("Live status check", eff_max)
+    if _JOB_FEATURE_RE.search(raw_prompt):
+        return _truncate_job_title("Feature ideas", eff_max)
+
+    # 3. Fallback: strip leading/trailing filler words & condense to a crisp redacted title
+    condensed = raw_prompt.replace("**", "").replace("*", "").replace("__", "").replace("`", "")
+    condensed = re.sub(r"\s+", " ", condensed).strip(" .,!?:;\"'")
+    for _ in range(5):
+        next_c = _JOB_LEADING_FILLER_RE.sub("", condensed).strip(" .,!?:;\"'")
+        if next_c == condensed:
+            break
+        condensed = next_c
+    for _ in range(3):
+        next_c = _JOB_TRAILING_FILLER_RE.sub("", condensed).strip(" .,!?:;\"'")
+        if next_c == condensed:
+            break
+        condensed = next_c
+
+    words = [w for w in condensed.split() if w]
+    if not words:
+        return "Background task"
+    snippet = " ".join(words[:6]).strip(" .,!?:;\"'-")
+    snippet = redact_secrets(snippet)
+    if not snippet:
+        return "Background task"
+    snippet = snippet[0].upper() + snippet[1:]
+    return _truncate_job_title(snippet, eff_max)
 _OUTBOUND_BLOCKED_DIR_NAMES: frozenset[str] = frozenset(
     {".ssh", ".aws", ".gnupg", ".kube", ".perla"}
 )
@@ -1535,7 +1722,14 @@ class AsyncTelegramJobManager:
                 job.progress_count += 1
             if not self._wait_for_ack_sent(job):
                 return
-            self._push(job.chat_id, f"[Job #{job.job_id} progress] {clean_p}", "job_progress")
+            elapsed = max(0, int(round(job.elapsed_seconds())))
+            title = job.label
+            has_title = bool(title) and title.lower() not in ("background task", "task")
+            if has_title:
+                progress_text = f"⏳ {title} abhi chal raha hai ({elapsed}s)...\n{clean_p}"
+            else:
+                progress_text = f"⏳ Abhi chal raha hai ({elapsed}s)...\n{clean_p}"
+            self._push(job.chat_id, progress_text, "job_progress")
 
         def _worker() -> None:
             reply_text = ""
@@ -1550,7 +1744,7 @@ class AsyncTelegramJobManager:
                     reply_text = str(res or "")
             except Exception as exc:
                 failed = True
-                reply_text = redact_secrets(f"Job error: {exc}")
+                reply_text = redact_secrets(str(exc).strip() or "Unknown error.")
                 route = "job_error"
                 log_event(
                     "telegram_async_job_failed",
@@ -1579,10 +1773,20 @@ class AsyncTelegramJobManager:
             if should_push:
                 if not self._wait_for_ack_sent(job):
                     return
+                title = job.label
+                has_title = bool(title) and title.lower() not in ("background task", "task")
                 if failed:
-                    final_msg = f"[Job #{job.job_id} failed] {redacted_reply or 'Unknown error.'}"
+                    err_text = redacted_reply or "Unknown error."
+                    if has_title:
+                        final_msg = f"⚠️ {title} mein issue aaya: {err_text}"
+                    else:
+                        final_msg = f"⚠️ Issue aaya: {err_text}"
                 else:
-                    final_msg = f"[Job #{job.job_id} done] {redacted_reply or 'Completed.'}"
+                    body = redacted_reply or "Done!"
+                    if has_title:
+                        final_msg = f"✨ {title}\n\n{body}"
+                    else:
+                        final_msg = body
                 self._push(job.chat_id, final_msg, route)
                 log_event(
                     "telegram_async_job_pushed",
@@ -1632,10 +1836,11 @@ class AsyncTelegramJobManager:
                 worker.join(timeout=0.2)
             return res_tuple
 
-        ack = (
-            f"Job #{job.job_id} background mein chal raha hai — complete hote hi Telegram par "
-            f"update bhej dungi! ('jobs' ya 'cancel job {job.job_id}' bol sakte ho)"
-        )
+        has_title = bool(clean_label) and clean_label.lower() not in ("background task", "task")
+        if has_title:
+            ack = f"⏳ {clean_label} par kaam kar rahi hoon — complete hote hi update bhej dungi!"
+        else:
+            ack = "⏳ Is par kaam kar rahi hoon — complete hote hi update bhej dungi!"
         log_event("telegram_async_job_promoted", job_id=job.job_id, label=clean_label)
         return (True, ack, "job_ack", job.job_id)
 
@@ -1795,6 +2000,8 @@ class TelegramBridge:
         vault_sync: Optional[Any] = None,
         quiz_session: Optional[Any] = None,
         worker_pool: Optional[Any] = None,
+        persona_manager: Optional[Any] = None,
+        on_persona_change: Optional[Callable[[Any], None]] = None,
         _owns_brain: bool = False,
     ) -> None:
         env_token, env_chat = resolve_telegram_credentials(
@@ -1893,6 +2100,10 @@ class TelegramBridge:
         self.orchestrator_commands: Optional[OrchestratorCommandHandler] = (
             OrchestratorCommandHandler(worker_pool) if worker_pool is not None else None
         )
+        self.persona_manager: Optional[Any] = persona_manager
+        self._on_persona_change: Optional[Callable[[Any], None]] = on_persona_change
+        self._last_assistant_reply: str = ""
+        self._last_reply_lock = threading.Lock()
         if self.mentor_manager is not None:
             from perla.mentor.telegram_quiz import (
                 TelegramQuizSession,
@@ -1974,6 +2185,9 @@ class TelegramBridge:
                     level="WARNING",
                     error=redact_secrets(str(exc)),
                 )
+        if route not in ("job_progress", "job_ack", "job_error"):
+            with self._last_reply_lock:
+                self._last_assistant_reply = clean
         try:
             append_telegram_chat_message(
                 self.chat_log_path,
@@ -1998,6 +2212,64 @@ class TelegramBridge:
             if raw_id.isdigit():
                 _ok, msg = self.job_manager.cancel_job(int(raw_id))
                 return (msg, "jobs")
+        return None
+
+    def _notify_persona_change(self, persona: Any) -> None:
+        cb = self._on_persona_change
+        if cb is None:
+            return
+        try:
+            cb(persona)
+        except Exception as exc:
+            logger.warning(
+                "Telegram on_persona_change callback failed: %s",
+                redact_secrets(str(exc)),
+            )
+
+    def _handle_persona_command(self, text: str) -> Optional[tuple[str, str]]:
+        """Handle instant Voice Studio persona commands ('/persona', 'personas batao', 'strict interviewer bano', 'reset persona')."""
+        mgr = self.persona_manager
+        if mgr is None:
+            return None
+        try:
+            avail = [p.name for p in mgr.list_personas()]
+        except Exception:
+            avail = None
+        pcmd = parse_persona_command(text, available_names=avail)
+        if pcmd is None:
+            return None
+
+        if pcmd.action == "list":
+            return (mgr.format_list_reply(), "persona")
+
+        if pcmd.action == "reset":
+            persona = mgr.reset()
+            self.edge_voice = getattr(persona, "edge_voice", self.edge_voice) or self.edge_voice
+            self.edge_rate = getattr(persona, "rate", self.edge_rate) or self.edge_rate
+            self._notify_persona_change(persona)
+            return (
+                f"Persona reset ho gaya — ab {persona.display_name} ({persona.name}) active hai.",
+                "persona",
+            )
+
+        if pcmd.action == "switch":
+            try:
+                persona = mgr.set_active(pcmd.persona_name)
+            except ValueError:
+                names = ", ".join(avail or [])
+                return (
+                    f"'{redact_secrets(pcmd.persona_name)}' naam ka persona nahi mila. "
+                    f"Available personas: {names}.",
+                    "persona",
+                )
+            self.edge_voice = getattr(persona, "edge_voice", self.edge_voice) or self.edge_voice
+            self.edge_rate = getattr(persona, "rate", self.edge_rate) or self.edge_rate
+            self._notify_persona_change(persona)
+            return (
+                f"Voice persona switch ho gaya — ab {persona.display_name} ({persona.name}) active hai!",
+                "persona",
+            )
+
         return None
 
     # ------------------------------------------------------------------
@@ -3257,6 +3529,7 @@ class TelegramBridge:
                 "laptop se safe file mangwao ('send file resume.pdf'), "
                 "agy/claude sessions watch, relay, ya prompt karo ('sessions batao', 'watch session 1', 'watch add 2', 'relay session 1 to 2', 'session 1 ko bolo ...'), "
                 "background jobs manage karo ('jobs', 'cancel job 1'), "
+                "voice personas switch karo ('/persona', '/persona interviewer', 'reset persona'), "
                 "Senior SWE mentor use karo ('/quiz', '/radar', '/roast <code>'), "
                 "ya recurring automations set karo ('har roz subah 9 baje weather aur todos telegram par bhej dena').",
                 "local",
@@ -3337,6 +3610,11 @@ class TelegramBridge:
             orch_res = self.orchestrator_commands.handle(clean)
             if orch_res.matched:
                 return (orch_res.message, "orchestrator")
+
+        # 2b-iii. Instant Multi-Persona Voice Studio commands ('/persona', 'personas batao', 'strict interviewer bano')
+        persona_res = self._handle_persona_command(clean)
+        if persona_res is not None:
+            return persona_res
 
         # 2c. Interactive Mission Control Card (`/mission`, `mission`, `sessions card`) & session reset
         if _RESET_SESSION_RE.match(clean.strip(" .,!?")):
@@ -3549,6 +3827,11 @@ class TelegramBridge:
             if orch_res.matched:
                 return (orch_res.message, "orchestrator")
 
+        # 3a-iii. Instant Multi-Persona Voice Studio commands directly in poll loop (zero LLM stall!)
+        persona_res = self._handle_persona_command(clean)
+        if persona_res is not None:
+            return persona_res
+
         # 3b. Instant Mission Control, Senior SWE Mentor, & Capture commands directly in poll loop
         if _RESET_SESSION_RE.match(clean.strip(" .,!?")):
             self._active_session_id = None
@@ -3605,9 +3888,13 @@ class TelegramBridge:
                 _reply_markup_out=_reply_markup_out,
             )
 
+        with self._last_reply_lock:
+            last_reply_ctx = self._last_assistant_reply
+        job_title = summarize_job_title(clean, last_assistant_reply=last_reply_ctx)
+
         promoted, reply, route, job_id = self.job_manager.submit(
             chat_id=eff_chat_id,
-            label=clean,
+            label=job_title,
             work_fn=_work,
             sync_wait_seconds=self.sync_wait_seconds,
             defer_ack_signal=(_promoted_job_ids is not None),
@@ -3620,6 +3907,9 @@ class TelegramBridge:
         """Process an authorized remote user message through SafetyGate -> reflexes -> agy -> Brain."""
         reply, route = self._process_text_routed(text)
         self._last_route = route
+        if reply and route not in ("job_ack", "job_progress", "jobs"):
+            with self._last_reply_lock:
+                self._last_assistant_reply = redact_secrets(reply)
         return reply
 
     def _synthesize_voice(self, reply_text: str) -> Optional[Path]:
@@ -3729,6 +4019,9 @@ class TelegramBridge:
                 return None
 
             self._last_route = route
+            if route not in ("job_ack", "job_progress", "mentor_eval_ack", "mentor_roast_ack", "jobs"):
+                with self._last_reply_lock:
+                    self._last_assistant_reply = redact_secrets(reply_text)
             logged_incoming = incoming_text or ("[Voice note]" if is_voice else "")
             if route in ("mentor_roast", "mentor_roast_ack") or (
                 incoming_text and _MENTOR_ROAST_CMD_RE.match(incoming_text)
@@ -4254,6 +4547,8 @@ def build_bridge_from_config(
     vault_sync: Optional[Any] = None,
     quiz_session: Optional[Any] = None,
     worker_pool: Optional[Any] = None,
+    persona_manager: Optional[Any] = None,
+    on_persona_change: Optional[Callable[[Any], None]] = None,
 ) -> TelegramBridge:
     """Create a configured `TelegramBridge` wired to agy (with free Brain fallback), Vision, Automations, and File Delivery."""
     mem = memory or PersonalMemoryManager()
@@ -4335,6 +4630,23 @@ def build_bridge_from_config(
 
             eff_agy_responder = _headless_agy
 
+    eff_personas = persona_manager
+    if eff_personas is None:
+        eff_personas = VoicePersonaManager(
+            personas_path=config.tts.personas_path,
+            state_path=Path(config.tts.personas_path).expanduser().parent / "persona_state.json",
+            voices_dir=config.tts.voices_dir,
+            default_persona=config.tts.default_persona,
+        )
+
+    init_edge_voice = config.tts.edge_voice
+    init_edge_rate = config.tts.edge_rate
+    if eff_personas is not None and getattr(eff_personas, "active_name", "perla") != "perla":
+        active_persona = getattr(eff_personas, "active", None)
+        if active_persona is not None:
+            init_edge_voice = getattr(active_persona, "edge_voice", None) or init_edge_voice
+            init_edge_rate = getattr(active_persona, "rate", None) or init_edge_rate
+
     return TelegramBridge(
         secrets_path=config.brain.secrets_file,
         memory=mem,
@@ -4361,8 +4673,8 @@ def build_bridge_from_config(
         chat_log_path=chat_log_path,
         transcriber=eff_transcriber,
         voice_replies=tg_cfg.voice_replies,
-        edge_voice=config.tts.edge_voice,
-        edge_rate=config.tts.edge_rate,
+        edge_voice=init_edge_voice,
+        edge_rate=init_edge_rate,
         default_city=config.weather.default_city,
         poll_timeout=tg_cfg.poll_timeout,
         vault_dir=eff_vault_dir,
@@ -4372,6 +4684,8 @@ def build_bridge_from_config(
         vault_sync=eff_vault_sync,
         quiz_session=quiz_session,
         worker_pool=worker_pool,
+        persona_manager=eff_personas,
+        on_persona_change=on_persona_change,
         _owns_brain=owns_brain,
     )
 

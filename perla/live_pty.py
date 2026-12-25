@@ -151,6 +151,12 @@ from perla.tts.chatterbox_tts import ChatterboxTTSEngine
 from perla.tts.edge_tts_engine import EdgeTTSEngine
 from perla.tts.kokoro_tts import KokoroTTSEngine
 from perla.tts.macos_fallback import MacOSFallbackTTS
+from perla.tts.personas import (
+    VoicePersona,
+    VoicePersonaManager,
+    parse_persona_command,
+    validate_voice_ref_path,
+)
 from perla.tts.qwen3_tts import Qwen3TTSEngine
 from perla.tts.sarvam_tts import SarvamFallbackError, SarvamTTSEngine
 from perla.tts.sherpa_tts import SherpaOfflineTTSEngine
@@ -1500,6 +1506,12 @@ class PerlaLivePTY:
         self.log_maintainer: Optional[LogMaintainer] = (
             LogMaintainer.from_config(config.logging) if config.logging.enabled else None
         )
+        self.personas = VoicePersonaManager(
+            personas_path=config.tts.personas_path,
+            state_path=Path(config.tts.personas_path).expanduser().parent / "persona_state.json",
+            voices_dir=config.tts.voices_dir,
+            default_persona=config.tts.default_persona,
+        )
         voice_key = _resolve_tts_voice_key(config)
         self.backchannels = BackchannelBank(voice_key=voice_key)
         self.browser_gate = BrowserConfirmationGate(timeout_seconds=15.0)
@@ -1600,6 +1612,8 @@ class PerlaLivePTY:
                 vault_sync=self.mentor_vault_sync,
                 quiz_session=self.mentor_quiz_session,
                 worker_pool=self.worker_pool,
+                persona_manager=self.personas,
+                on_persona_change=self._apply_persona_live,
             )
             if config.bridge.telegram.enabled
             else None
@@ -1678,6 +1692,8 @@ class PerlaLivePTY:
                 clipboard_memory=self.clipboard_memory,
                 mentor_manager=self.mentor,
                 worker_pool=self.worker_pool,
+                persona_manager=self.personas,
+                on_persona_change=self._apply_persona_live,
             )
             if config.dashboard.enabled
             else None
@@ -1787,6 +1803,124 @@ class PerlaLivePTY:
                 fallback=whisper_stt,
             )
         self.tts = self._init_tts(config)
+        if (
+            self.personas.active_name != "perla"
+            or self.personas.resolve_ref_audio(self.personas.active_name) is not None
+        ):
+            self._apply_persona_live(self.personas.active, announce=False, update_hud=False)
+
+    def _format_persona_prompt_prefix(self) -> str:
+        """Return `[Perla Persona (...): ...]` prefix when a non-default persona is active."""
+        personas = getattr(self, "personas", None)
+        if personas is None or personas.active_name == "perla":
+            return ""
+        active = personas.active
+        prefix = (active.prompt_prefix or "").strip()
+        if not prefix:
+            return ""
+        return f"[Perla Persona ({active.display_name}): {prefix}]"
+
+    def _apply_persona_live(
+        self,
+        persona: VoicePersona,
+        *,
+        announce: bool = False,
+        follow_up: bool = False,
+        update_hud: bool = True,
+    ) -> None:
+        """Apply active Voice Studio persona's TTS tuning live without restarting Perla."""
+        if persona is None:
+            return
+        is_default = persona.name == "perla"
+        cfg = self.config
+        target_edge_voice = (
+            cfg.tts.edge_voice if is_default else (persona.edge_voice or cfg.tts.edge_voice)
+        )
+        target_edge_rate = (
+            cfg.tts.edge_rate if is_default else (persona.rate or cfg.tts.edge_rate)
+        )
+        target_edge_pitch = "+0Hz" if is_default else (persona.pitch or "+0Hz")
+        personas_mgr = getattr(self, "personas", None)
+        resolved_ref = (
+            personas_mgr.resolve_ref_audio(persona.name)
+            if personas_mgr is not None
+            else None
+        )
+        if resolved_ref is None and cfg.tts.chatterbox_ref_audio:
+            resolved_ref = (
+                validate_voice_ref_path(
+                    cfg.tts.chatterbox_ref_audio,
+                    voices_dir=personas_mgr.voices_dir,
+                )
+                if personas_mgr is not None
+                else validate_voice_ref_path(cfg.tts.chatterbox_ref_audio)
+            )
+        target_ref_audio: Optional[str] = (
+            str(resolved_ref) if resolved_ref is not None else None
+        )
+        target_exaggeration = (
+            float(cfg.tts.chatterbox_exaggeration)
+            if is_default
+            else float(persona.chatterbox_exaggeration)
+        )
+        target_lang_code = (
+            cfg.tts.chatterbox_lang_code
+            if is_default
+            else (persona.chatterbox_lang_code or cfg.tts.chatterbox_lang_code)
+        )
+        target_qwen_instruct = (
+            cfg.tts.qwen3_instruct
+            if is_default
+            else (persona.qwen3_instruct or cfg.tts.qwen3_instruct)
+        )
+
+        new_voice_key: Optional[str] = None
+        with self._tts_lock:
+            tts_engine = self.tts
+            edge_fb = self._edge_fallback_tts
+            if isinstance(tts_engine, EdgeTTSEngine):
+                tts_engine.voice = target_edge_voice
+                tts_engine.rate = target_edge_rate
+                tts_engine.pitch = target_edge_pitch
+                new_voice_key = target_edge_voice
+            elif isinstance(tts_engine, ChatterboxTTSEngine):
+                tts_engine.ref_audio = target_ref_audio
+                tts_engine.exaggeration = target_exaggeration
+                tts_engine.lang_code = target_lang_code
+                new_voice_key = f"chatterbox:{target_lang_code}:{target_ref_audio or 'default'}"
+            elif isinstance(tts_engine, Qwen3TTSEngine):
+                if target_qwen_instruct:
+                    tts_engine.instruct = target_qwen_instruct
+                new_voice_key = f"qwen3:{tts_engine.voice or cfg.tts.qwen3_model}:{persona.name}"
+            if isinstance(edge_fb, EdgeTTSEngine):
+                edge_fb.voice = target_edge_voice
+                edge_fb.rate = target_edge_rate
+                edge_fb.pitch = target_edge_pitch
+
+        voice_key_changed = False
+        bc = getattr(self, "backchannels", None)
+        if new_voice_key and bc is not None:
+            if getattr(bc, "voice_key", None) != new_voice_key:
+                bc.set_voice_key(new_voice_key)
+                voice_key_changed = True
+        if voice_key_changed and update_hud:
+            self._warm_backchannels_async()
+
+        tg = getattr(self, "telegram_bridge", None)
+        if tg is not None:
+            tg.edge_voice = target_edge_voice
+            tg.edge_rate = target_edge_rate
+
+        if update_hud and not self._muted_event.is_set() and not self._stop_event.is_set():
+            desc = (persona.description or "").strip()[:120]
+            self._hud("action", f"Perla · {persona.display_name}", desc)
+        if announce and not self._muted_event.is_set() and not self._stop_event.is_set():
+            spoken = (
+                "Default Warm Perla persona wapas active ho gaya hai."
+                if is_default
+                else f"{persona.display_name} persona active ho gaya hai."
+            )
+            self._enqueue_speech(spoken, record_latency=False, follow_up=follow_up)
 
     def _stat_config_mtime(self) -> int:
         try:
@@ -1870,9 +2004,18 @@ class PerlaLivePTY:
             if isinstance(self.tts, EdgeTTSEngine):
                 return None
             if self._edge_fallback_tts is None:
+                voice = self.config.tts.edge_voice
+                rate = self.config.tts.edge_rate
+                pitch = "+0Hz"
+                if getattr(self, "personas", None) is not None and self.personas.active_name != "perla":
+                    active_p = self.personas.active
+                    voice = active_p.edge_voice or voice
+                    rate = active_p.rate or rate
+                    pitch = active_p.pitch or pitch
                 self._edge_fallback_tts = EdgeTTSEngine(
-                    voice=self.config.tts.edge_voice,
-                    rate=self.config.tts.edge_rate,
+                    voice=voice,
+                    rate=rate,
+                    pitch=pitch,
                 )
             engine = self._edge_fallback_tts
         if hasattr(engine, "load") and not getattr(engine, "is_loaded", False):
@@ -2248,6 +2391,11 @@ class PerlaLivePTY:
         with self._config_lock:
             self.config = new_cfg
         if new_tts_sig != old_tts_sig:
+            if getattr(self, "personas", None) is not None and (
+                self.personas.active_name != "perla"
+                or self.personas.resolve_ref_audio(self.personas.active_name) is not None
+            ):
+                self._apply_persona_live(self.personas.active, announce=False, update_hud=False)
             self._warm_backchannels_async(new_cfg)
         if getattr(self, "dashboard", None) is not None:
             self.dashboard.config = new_cfg
@@ -3649,13 +3797,15 @@ class PerlaLivePTY:
                     outgoing = f"{mem_ctx} {outgoing}"
             self._pending_inject_intent = self._last_user_intent
             try:
-                self._inject_prompt(
-                    self.modes.format_prompt(
-                        outgoing,
-                        app_name=app_name,
-                        auto_persona=self.config.conversation.auto_persona,
-                    )
+                formatted_prompt = self.modes.format_prompt(
+                    outgoing,
+                    app_name=app_name,
+                    auto_persona=self.config.conversation.auto_persona,
                 )
+                persona_tag = self._format_persona_prompt_prefix()
+                if persona_tag:
+                    formatted_prompt = f"{persona_tag} {formatted_prompt}"
+                self._inject_prompt(formatted_prompt)
             finally:
                 self._pending_inject_intent = None
         finally:
@@ -3818,8 +3968,10 @@ class PerlaLivePTY:
 
             try:
                 assert self.brain is not None
+                persona_tag = self._format_persona_prompt_prefix()
+                brain_prompt = f"{persona_tag} {clean}" if persona_tag else clean
                 res = self.brain.respond(
-                    clean,
+                    brain_prompt,
                     on_token=_on_token,
                     on_clause=_on_clause,
                     cancel_event=cancel_event,
@@ -4624,8 +4776,16 @@ class PerlaLivePTY:
         return not self._barge_in_event.is_set()
 
     def _current_tts_prosody(self) -> tuple[Optional[str], Optional[str]]:
-        """Return active mode's `(rate, pitch)` overrides (None = engine/config default)."""
-        return self.modes.tts_rate, self.modes.tts_pitch
+        """Return active mode/persona baseline `(rate, pitch)` overrides (None = engine/config default)."""
+        base_rate, base_pitch = self.modes.tts_rate, self.modes.tts_pitch
+        personas = getattr(self, "personas", None)
+        if personas is not None and personas.active_name != "perla":
+            active_p = personas.active
+            if base_rate is None:
+                base_rate = active_p.rate
+            if base_pitch is None:
+                base_pitch = active_p.pitch
+        return base_rate, base_pitch
 
     def _resolve_clause_prosody(self, clause_text: str) -> tuple[Optional[str], Optional[str]]:
         """Compute per-clause `(rate, pitch)` combining mode baseline cadence + context prosody."""
@@ -6087,6 +6247,39 @@ class PerlaLivePTY:
         if target_mode is not None:
             self.set_voice_mode(target_mode, announce=True)
             return True
+
+        personas = getattr(self, "personas", None)
+        if personas is not None:
+            pcmd = parse_persona_command(
+                text,
+                available_names=[p.name for p in personas.list_personas()],
+            )
+            if pcmd is not None:
+                if pcmd.action == "list":
+                    msg = personas.format_list_reply()
+                    self._hud("action", f"Perla · {personas.active.display_name}", msg[:220])
+                    if not self._muted_event.is_set():
+                        self._enqueue_speech(msg, record_latency=False)
+                    return True
+                if pcmd.action == "reset":
+                    p = personas.reset()
+                    self._apply_persona_live(p, announce=True, follow_up=True)
+                    return True
+                if pcmd.action == "switch":
+                    try:
+                        p = personas.set_active(pcmd.persona_name)
+                    except ValueError:
+                        avail = ", ".join(item.name for item in personas.list_personas())
+                        err_msg = (
+                            f"'{pcmd.persona_name}' naam ka persona nahi mila. "
+                            f"Available personas: {avail}."
+                        )
+                        self._hud("action", "Perla · Voice Studio", err_msg[:220])
+                        if not self._muted_event.is_set():
+                            self._enqueue_speech(err_msg, record_latency=False)
+                        return True
+                    self._apply_persona_live(p, announce=True, follow_up=True)
+                    return True
 
         pro_res = self.proactive.handle_voice_command(text)
         if pro_res.matched:

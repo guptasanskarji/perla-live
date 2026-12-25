@@ -131,6 +131,10 @@ tts:
   offline_tts_speaker: null
   # Play subtle 0ms cached Roman-Hinglish backchannels on slow voice-initiated live PTY turns
   pty_backchannels: true
+  # Multi-Persona Voice Studio (100% free offline voice presets + optional custom voice-cloned personas)
+  default_persona: "perla"
+  personas_path: "~/.perla/personas.yaml"
+  voices_dir: "~/.perla/voices"
 
 conversation:
   # "vad" = hands-free Gemini-Live style (auto-stops when you pause speaking)

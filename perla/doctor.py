@@ -11,7 +11,7 @@ import shutil
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import yaml
 
@@ -42,6 +42,11 @@ from perla.stt.faster_whisper_engine import (
     select_device_and_compute_type,
 )
 from perla.stt.smart_turn import SmartTurnDetector
+from perla.tts.personas import (
+    DEFAULT_VOICES_DIR,
+    VoicePersonaManager,
+    normalize_persona_name,
+)
 from perla.tts.sherpa_tts import discover_offline_tts_layout
 from perla.utils.autostart import install_autostart, uninstall_autostart
 from perla.utils.global_cli import (
@@ -306,6 +311,172 @@ def _enroll_voice_cli(
             f"Enrolled people: {', '.join(vp.speakers())}\n"
             "Set `wake.voiceprint_enabled: true` in config.yaml to activate voiceprint gating."
         ),
+    )
+
+
+def _record_voice_ref_cli(
+    cfg: PerlaConfig,
+    *,
+    persona: str = "perla",
+    seconds: float = 10.0,
+    voices_dir: Optional[Path] = None,
+    base_dir: Optional[Path] = None,
+    capture_factory: Optional[Callable[..., Any]] = None,
+) -> tuple[bool, str]:
+    """Record a 3-20s clean voice-cloning reference WAV for a Voice Studio persona."""
+    import math
+    import time
+    import wave
+
+    import numpy as np
+
+    try:
+        norm_persona = normalize_persona_name(persona)
+    except ValueError as exc:
+        return False, str(exc)
+
+    try:
+        dur = float(seconds)
+    except (TypeError, ValueError):
+        dur = 10.0
+    if not math.isfinite(dur):
+        dur = 10.0
+    dur = max(3.0, min(20.0, dur))
+
+    target_dir = Path(voices_dir).expanduser() if voices_dir is not None else DEFAULT_VOICES_DIR
+    sr = int(cfg.audio.sample_rate)
+    factory = capture_factory if capture_factory is not None else AudioCapture
+    cap = factory(
+        sample_rate=sr,
+        channels=cfg.audio.channels,
+        chunk_size=cfg.audio.chunk_size,
+        device=cfg.audio.device,
+        prefer_builtin_mic=cfg.audio.prefer_builtin_mic,
+        hardware_aec=cfg.audio.hardware_aec,
+        aec_binary=(base_dir or resolve_base_dir(resolve_default_config_path())) / "ui" / "perla-aec",
+    )
+
+    chunks: list[np.ndarray] = []
+    captured_samples = 0
+    target_samples = max(sr, int(round(dur * sr)))
+    print(f"Recording {dur:.1f}s voice reference for persona '{norm_persona}' — speak naturally...")
+    try:
+        cap.start()
+        if hasattr(cap, "drain"):
+            cap.drain()
+        deadline = time.monotonic() + dur
+        while captured_samples < target_samples and time.monotonic() < deadline:
+            chunk = cap.read_chunk()
+            if chunk is not None:
+                arr = np.asarray(chunk)
+                if arr.ndim > 1:
+                    arr = arr[:, 0]
+                arr = arr.reshape(-1)
+                if arr.size > 0:
+                    chunks.append(arr)
+                    captured_samples += int(arr.size)
+            else:
+                time.sleep(0.01)
+    except Exception as exc:
+        return False, f"Voice reference recording failed: {exc}"
+    finally:
+        try:
+            cap.stop()
+        except Exception:
+            pass
+
+    if not chunks:
+        return False, "No audio captured from microphone for voice reference."
+
+    raw = np.concatenate(chunks)
+    if raw.size > target_samples:
+        raw = raw[:target_samples]
+
+    if raw.dtype == np.int16:
+        sig = raw.astype(np.float32) / 32768.0
+    else:
+        sig = raw.astype(np.float32, copy=False)
+        max_abs = float(np.max(np.abs(sig))) if sig.size else 0.0
+        if max_abs > 1.5:
+            sig = sig / 32768.0
+    sig = np.clip(sig, -1.0, 1.0)
+    sig = sig - float(np.mean(sig))
+
+    overall_rms = float(np.sqrt(np.mean(sig * sig)))
+    if overall_rms < 1e-4:
+        return False, "Captured voice reference audio is too quiet or silent."
+
+    # Trim leading & trailing silence via 20 ms frame RMS with 60 ms onset/offset padding
+    frame_len = max(1, int(sr * 0.02))
+    n_frames = sig.size // frame_len
+    if n_frames > 0:
+        framed = sig[: n_frames * frame_len].reshape(n_frames, frame_len)
+        frame_rms = np.sqrt(np.mean(framed * framed, axis=1))
+        peak_frame_rms = float(np.max(frame_rms))
+        thresh = max(0.005, peak_frame_rms * 0.08)
+        active = np.flatnonzero(frame_rms >= thresh)
+        if active.size > 0:
+            start_idx = max(0, (int(active[0]) - 3) * frame_len)
+            end_idx = min(sig.size, (int(active[-1]) + 4) * frame_len)
+            trimmed = sig[start_idx:end_idx]
+        else:
+            trimmed = sig
+    else:
+        trimmed = sig
+
+    if trimmed.size == 0:
+        trimmed = sig
+
+    # RMS-normalize cleanly to target broadcast level (~ -18.4 dBFS) without clipping
+    trimmed_rms = float(np.sqrt(np.mean(trimmed * trimmed)))
+    if trimmed_rms > 1e-6:
+        gain = 0.12 / trimmed_rms
+        peak = float(np.max(np.abs(trimmed)))
+        if peak > 0.0 and peak * gain > 0.92:
+            gain = 0.92 / peak
+        trimmed = np.clip(trimmed * gain, -1.0, 1.0)
+
+    pcm16 = np.clip(np.round(trimmed * 32767.0), -32768, 32767).astype(np.int16)
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    out_path = target_dir / f"{norm_persona}.wav"
+    tmp_path = target_dir / f".{out_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        if os.name == "posix":
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                fp = os.fdopen(fd, "wb")
+            except Exception:
+                os.close(fd)
+                raise
+            with fp:
+                with wave.open(fp, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sr)
+                    wf.writeframes(pcm16.tobytes())
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+        else:
+            with wave.open(str(tmp_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm16.tobytes())
+        os.replace(tmp_path, out_path)
+    except Exception as exc:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False, f"Failed writing voice reference WAV: {exc}"
+
+    final_sec = pcm16.size / float(sr)
+    return (
+        True,
+        f"Saved voice reference for persona '{norm_persona}' ({final_sec:.1f}s, {sr}Hz mono 16-bit WAV) -> {out_path}",
     )
 
 
@@ -1240,6 +1411,28 @@ def main() -> None:
         help="List everyone enrolled in the multi-user voiceprint lock",
     )
     parser.add_argument(
+        "--record-voice-ref",
+        action="store_true",
+        help="Record a 3-20s voice-cloning reference WAV for a Voice Studio persona (~/.perla/voices/<persona>.wav)",
+    )
+    parser.add_argument(
+        "--persona",
+        metavar="NAME",
+        default="perla",
+        help="Persona name for --record-voice-ref (default: perla)",
+    )
+    parser.add_argument(
+        "--seconds",
+        type=float,
+        default=10.0,
+        help="Recording duration in seconds for --record-voice-ref (clamped 3-20s, default: 10.0)",
+    )
+    parser.add_argument(
+        "--list-personas",
+        action="store_true",
+        help="List built-in and custom Voice Studio personas with ref-audio status",
+    )
+    parser.add_argument(
         "--index-folder",
         metavar="PATH",
         default=None,
@@ -1349,6 +1542,40 @@ def main() -> None:
             print(
                 f"- {sp['name']}: {sp['sample_count']} samples, auto-learned {sp['adapted_count']}x, "
                 f"enrolled {sp['enrolled_at']} ({sp['engine']})"
+            )
+        sys.exit(0)
+    if args.record_voice_ref:
+        cfg = load_config(str(cfg_path))
+        ok, msg = _record_voice_ref_cli(
+            cfg,
+            persona=args.persona,
+            seconds=args.seconds,
+            voices_dir=Path(cfg.tts.voices_dir).expanduser(),
+            base_dir=resolve_base_dir(cfg_path),
+        )
+        print(msg)
+        sys.exit(0 if ok else 1)
+    if args.list_personas:
+        cfg = load_config(str(cfg_path))
+        personas_path = Path(cfg.tts.personas_path).expanduser()
+        state_path = personas_path.parent / "persona_state.json"
+        voices_dir = Path(cfg.tts.voices_dir).expanduser()
+        mgr = VoicePersonaManager(
+            personas_path=personas_path,
+            state_path=state_path,
+            voices_dir=voices_dir,
+            default_persona=cfg.tts.default_persona,
+        )
+        st = mgr.status_summary()
+        print(f"Active persona: {st['active']} | Voices dir: {st['voices_dir']}")
+        for p in st["personas"]:
+            marker = "*" if p["active"] else " "
+            kind = "custom" if p["custom"] else "builtin"
+            ref_lbl = f"ref={p['ref_audio_path']}" if p["has_ref_audio"] else "ref=none"
+            print(
+                f"{marker} {p['name']} ({p['display_name']}, {kind}): "
+                f"{p['edge_voice']} rate={p['rate']} pitch={p['pitch']} "
+                f"exag={p['chatterbox_exaggeration']:.2f} | {ref_lbl}"
             )
         sys.exit(0)
     if args.setup_mcp is not None:

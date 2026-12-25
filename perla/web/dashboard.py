@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import inspect
 import json
 import logging
 import math
@@ -25,7 +26,7 @@ import threading
 import time
 import urllib.parse
 import webbrowser
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -327,6 +328,8 @@ class DashboardServer:
         voice_preview_fn: Optional[Callable[..., Any]] = None,
         mentor_manager: Optional[Any] = None,
         worker_pool: Optional[Any] = None,
+        persona_manager: Optional[Any] = None,
+        on_persona_change: Optional[Callable[[Any], None]] = None,
     ) -> None:
         self.config_path = (
             Path(config_path)
@@ -360,6 +363,9 @@ class DashboardServer:
         self._clipboard_memory: Optional[ClipboardMemoryManager] = clipboard_memory
         self._mentor_manager: Optional[Any] = mentor_manager
         self._worker_pool: Optional[Any] = worker_pool
+        self._persona_manager: Optional[Any] = persona_manager
+        self._on_persona_change: Optional[Callable[[Any], None]] = on_persona_change
+        self._persona_manager_detached: bool = False
         self._session_watcher: MultiSessionManager = (
             session_watcher
             if session_watcher is not None
@@ -395,6 +401,19 @@ class DashboardServer:
         """Attach or detach the background orchestrator worker pool."""
         with self._lock:
             self._worker_pool = pool
+
+    def set_persona_manager(
+        self,
+        manager: Any,
+        *,
+        on_change: Optional[Callable[[Any], None]] = None,
+    ) -> None:
+        """Attach or detach the multi-persona Voice Studio manager."""
+        with self._lock:
+            self._persona_manager = manager
+            self._persona_manager_detached = manager is None
+            if on_change is not None or manager is None:
+                self._on_persona_change = on_change
 
     def _run_doctor_checks(self) -> list[dict[str, Any]]:
         if self._doctor_fn is not None:
@@ -439,6 +458,7 @@ class DashboardServer:
             "latency_turns": int(lat.get("count", 0)),
             "voiceprint_active": bool(self.config.wake.voiceprint_enabled and vp.is_enrolled()),
             "workers_active": self._get_workers_active_count(),
+            "active_persona": self._get_active_persona_name(),
         }
 
     def _get_overview(self) -> dict[str, Any]:
@@ -1546,6 +1566,342 @@ class DashboardServer:
             }
         return HTTPStatus.OK, {"ok": True, "cancelled_count": cancelled_count}
 
+    # ------------------------------------------------------------------
+    # Multi-Persona Voice Studio API (duck-typed)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _sanitize_persona_value(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return redact_secrets(value)
+        if isinstance(value, Path):
+            return redact_secrets(str(value))
+        if isinstance(value, (list, tuple)):
+            return [cls._sanitize_persona_value(item) for item in value]
+        if isinstance(value, dict):
+            return {str(k): cls._sanitize_persona_value(v) for k, v in value.items()}
+        return value
+
+    @classmethod
+    def _serialize_persona(cls, persona: Any) -> Any:
+        if persona is None:
+            return None
+        if isinstance(persona, dict):
+            return cls._sanitize_persona_value(dict(persona))
+        to_dict = getattr(persona, "to_dict", None)
+        if callable(to_dict):
+            return cls._sanitize_persona_value(to_dict())
+        if is_dataclass(persona) and not isinstance(persona, type):
+            return cls._sanitize_persona_value(asdict(persona))
+        if hasattr(persona, "__dict__"):
+            raw = {k: v for k, v in vars(persona).items() if not str(k).startswith("_")}
+            return cls._sanitize_persona_value(raw)
+        return cls._sanitize_persona_value(str(persona))
+
+    @staticmethod
+    def _adapt_persona_save_kwargs(
+        save_fn: Callable[..., Any],
+        candidate_kwargs: dict[str, Any],
+    ) -> dict[str, Any]:
+        try:
+            sig = inspect.signature(save_fn)
+        except (TypeError, ValueError):
+            return dict(candidate_kwargs)
+        params = sig.parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return dict(candidate_kwargs)
+        adapted: dict[str, Any] = {}
+        for k, v in candidate_kwargs.items():
+            if k in params:
+                adapted[k] = v
+            elif k == "rate" and "edge_rate" in params:
+                adapted["edge_rate"] = v
+            elif k == "pitch" and "edge_pitch" in params:
+                adapted["edge_pitch"] = v
+        return adapted
+
+    def _get_persona_manager(self) -> Optional[Any]:
+        with self._lock:
+            if self._persona_manager is not None:
+                return self._persona_manager
+            if self._persona_manager_detached:
+                return None
+        try:
+            from perla.tts.personas import VoicePersonaManager  # type: ignore[import-not-found]
+        except ImportError:
+            return None
+        try:
+            personas_path = Path(self.config.tts.personas_path).expanduser()
+            mgr = VoicePersonaManager(
+                personas_path=self.config.tts.personas_path,
+                state_path=personas_path.parent / "persona_state.json",
+                voices_dir=self.config.tts.voices_dir,
+                default_persona=self.config.tts.default_persona,
+            )
+        except Exception as exc:
+            logger.debug("Lazy VoicePersonaManager initialization failed: %s", exc)
+            return None
+        with self._lock:
+            if self._persona_manager is None and not self._persona_manager_detached:
+                self._persona_manager = mgr
+            return self._persona_manager
+
+    def _notify_persona_change(self, persona: Any) -> None:
+        with self._lock:
+            cb = self._on_persona_change
+        if cb is None:
+            return
+        try:
+            cb(persona)
+        except Exception as exc:
+            logger.warning("on_persona_change callback failed: %s", exc)
+
+    def _get_active_persona_name(self) -> str:
+        mgr = self._get_persona_manager()
+        if mgr is None:
+            return "perla"
+        raw_active_name = getattr(mgr, "active_name", None)
+        if raw_active_name is not None:
+            try:
+                val = raw_active_name() if callable(raw_active_name) else raw_active_name
+                if isinstance(val, str) and val.strip():
+                    return redact_secrets(val.strip())
+            except Exception:
+                pass
+        summary_fn = getattr(mgr, "status_summary", None)
+        if callable(summary_fn):
+            try:
+                summary = summary_fn()
+                if isinstance(summary, dict) and summary.get("active"):
+                    return redact_secrets(str(summary["active"]))
+            except Exception:
+                pass
+        raw_active = getattr(mgr, "active", "perla")
+        try:
+            val = raw_active() if callable(raw_active) else raw_active
+            if hasattr(val, "name"):
+                val = getattr(val, "name")
+            return redact_secrets(str(val or "perla"))
+        except Exception:
+            return "perla"
+
+    def _get_active_persona_object(self, mgr: Any, active_name: str, summary: dict[str, Any]) -> Any:
+        for attr in ("get_active", "active_persona"):
+            val = getattr(mgr, attr, None)
+            if callable(val):
+                try:
+                    res = val()
+                    if res is not None:
+                        return res
+                except Exception:
+                    pass
+            elif val is not None:
+                return val
+        for attr in ("get_persona", "get"):
+            fn = getattr(mgr, attr, None)
+            if callable(fn):
+                try:
+                    res = fn(active_name)
+                    if res is not None:
+                        return res
+                except Exception:
+                    pass
+        for item in summary.get("personas", []):
+            if isinstance(item, dict) and str(item.get("name") or "") == active_name:
+                return dict(item)
+        return {"name": active_name}
+
+    def _get_personas_status(self) -> dict[str, Any]:
+        mgr = self._get_persona_manager()
+        summary_fn = getattr(mgr, "status_summary", None) if mgr is not None else None
+        if mgr is None or not callable(summary_fn):
+            return {
+                "available": False,
+                "active": "perla",
+                "personas": [],
+            }
+        try:
+            raw = summary_fn()
+        except Exception as exc:
+            logger.warning("Failed to read persona_manager status_summary: %s", exc)
+            return {
+                "available": False,
+                "active": "perla",
+                "personas": [],
+                "error": redact_secrets(str(exc)),
+            }
+        snap = self._sanitize_persona_value(raw) if isinstance(raw, dict) else {}
+        raw_personas = snap.get("personas")
+        personas_out: list[dict[str, Any]] = []
+        if isinstance(raw_personas, list):
+            for item in raw_personas:
+                serialized = self._serialize_persona(item)
+                if isinstance(serialized, dict):
+                    personas_out.append(serialized)
+        return {
+            "available": True,
+            "active": str(snap.get("active") or "perla"),
+            "voices_dir": str(snap.get("voices_dir") or ""),
+            "personas": personas_out,
+        }
+
+    def _select_persona(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        raw_name = payload.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            return HTTPStatus.BAD_REQUEST, {"error": "Persona name must be a non-empty string."}
+        clean_name = raw_name.strip()
+
+        mgr = self._get_persona_manager()
+        select_fn = getattr(mgr, "set_active", None) if mgr is not None else None
+        if mgr is None or not callable(select_fn):
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Voice persona manager is not available."}
+        try:
+            with self._lock:
+                persona = select_fn(clean_name)
+        except (ValueError, KeyError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": redact_secrets(str(exc))}
+        except Exception as exc:
+            logger.warning("set_active(%r) failed: %s", clean_name, exc)
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {
+                "error": f"Failed to activate persona: {redact_secrets(str(exc))}"
+            }
+
+        self._notify_persona_change(persona)
+        summary = self._get_personas_status()
+        active_name = str(summary.get("active") or clean_name)
+        return HTTPStatus.OK, {
+            "ok": True,
+            "active": active_name,
+            "summary": summary,
+        }
+
+    def _save_custom_persona(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        mgr = self._get_persona_manager()
+        save_fn = getattr(mgr, "save_custom_persona", None) if mgr is not None else None
+        if mgr is None or not callable(save_fn):
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Voice persona manager is not available."}
+
+        raw_name = payload.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            return HTTPStatus.BAD_REQUEST, {"error": "Persona name must be a non-empty string."}
+        clean_name = raw_name.strip()
+
+        raw_display = payload.get("display_name")
+        display_name = raw_display.strip() if isinstance(raw_display, str) else ""
+        raw_desc = payload.get("description")
+        description = raw_desc.strip() if isinstance(raw_desc, str) else ""
+        raw_prefix = payload.get("prompt_prefix")
+        prompt_prefix = raw_prefix.strip() if isinstance(raw_prefix, str) else ""
+        raw_voice = payload.get("edge_voice")
+        edge_voice = raw_voice.strip() if isinstance(raw_voice, str) else ""
+        raw_rate = payload.get("rate")
+        rate = raw_rate.strip() if isinstance(raw_rate, str) else ""
+        raw_pitch = payload.get("pitch")
+        pitch = raw_pitch.strip() if isinstance(raw_pitch, str) else ""
+
+        exag: Optional[float] = None
+        raw_exag = payload.get("chatterbox_exaggeration")
+        if raw_exag is not None and raw_exag != "":
+            if isinstance(raw_exag, bool):
+                return HTTPStatus.BAD_REQUEST, {"error": "chatterbox_exaggeration must be a finite number."}
+            try:
+                exag_val = float(raw_exag)
+            except (TypeError, ValueError):
+                return HTTPStatus.BAD_REQUEST, {"error": "chatterbox_exaggeration must be a finite number."}
+            if not math.isfinite(exag_val) or exag_val < 0.0 or exag_val > 1.5:
+                return HTTPStatus.BAD_REQUEST, {"error": "chatterbox_exaggeration must be between 0.0 and 1.5."}
+            exag = exag_val
+
+        for field_label, field_val in (
+            ("prompt_prefix", prompt_prefix),
+            ("description", description),
+            ("display_name", display_name),
+            ("name", clean_name),
+        ):
+            if field_val and _has_secret_in_document(field_val):
+                return HTTPStatus.BAD_REQUEST, {
+                    "error": (
+                        f"Refused: sensitive secret/API key/token detected in {field_label}. "
+                        "Store secrets in ~/.perla/secrets.env instead."
+                    )
+                }
+
+        candidate_kwargs: dict[str, Any] = {
+            "name": clean_name,
+            "display_name": display_name,
+            "description": description,
+            "prompt_prefix": prompt_prefix,
+        }
+        if edge_voice:
+            candidate_kwargs["edge_voice"] = edge_voice
+        if rate:
+            candidate_kwargs["rate"] = rate
+        if pitch:
+            candidate_kwargs["pitch"] = pitch
+        if exag is not None:
+            candidate_kwargs["chatterbox_exaggeration"] = exag
+
+        call_kwargs = self._adapt_persona_save_kwargs(save_fn, candidate_kwargs)
+        try:
+            with self._lock:
+                persona = save_fn(**call_kwargs)
+        except (ValueError, KeyError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": redact_secrets(str(exc))}
+        except Exception as exc:
+            logger.warning("save_custom_persona(%r) failed: %s", clean_name, exc)
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {
+                "error": f"Failed to save custom persona: {redact_secrets(str(exc))}"
+            }
+
+        summary = self._get_personas_status()
+        saved_name = (
+            str(persona.get("name") or "")
+            if isinstance(persona, dict)
+            else str(getattr(persona, "name", "") or "")
+        )
+        if saved_name and str(summary.get("active") or "") == saved_name:
+            self._notify_persona_change(persona)
+        return HTTPStatus.OK, {
+            "ok": True,
+            "persona": self._serialize_persona(persona),
+            "summary": summary,
+        }
+
+    def _delete_custom_persona(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        raw_name = payload.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            return HTTPStatus.BAD_REQUEST, {"error": "Persona name must be a non-empty string."}
+        clean_name = raw_name.strip()
+
+        mgr = self._get_persona_manager()
+        delete_fn = getattr(mgr, "delete_custom_persona", None) if mgr is not None else None
+        if mgr is None or not callable(delete_fn):
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Voice persona manager is not available."}
+
+        prev_active = self._get_active_persona_name()
+        try:
+            with self._lock:
+                deleted = bool(delete_fn(clean_name))
+        except (ValueError, KeyError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": redact_secrets(str(exc))}
+        except Exception as exc:
+            logger.warning("delete_custom_persona(%r) failed: %s", clean_name, exc)
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {
+                "error": f"Failed to delete custom persona: {redact_secrets(str(exc))}"
+            }
+
+        summary = self._get_personas_status()
+        new_active = str(summary.get("active") or "perla")
+        if new_active != prev_active:
+            active_obj = self._get_active_persona_object(mgr, new_active, summary)
+            self._notify_persona_change(active_obj)
+
+        return HTTPStatus.OK, {
+            "ok": True,
+            "deleted": deleted,
+            "summary": summary,
+        }
+
     def _get_models(self) -> dict[str, Any]:
         mdir = self._get_models_dir()
         items = get_models_status(models_dir=mdir)
@@ -1831,6 +2187,9 @@ class DashboardServer:
                 if route == "/api/workers":
                     self._send_json(HTTPStatus.OK, dash._get_workers_status())
                     return
+                if route == "/api/personas":
+                    self._send_json(HTTPStatus.OK, dash._get_personas_status())
+                    return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})
 
@@ -1966,6 +2325,18 @@ class DashboardServer:
                         self._send_json(status, data)
                         return
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid worker task ID."})
+                    return
+                if route == "/api/personas/select":
+                    status, data = dash._select_persona(body)
+                    self._send_json(status, data)
+                    return
+                if route == "/api/personas/custom":
+                    status, data = dash._save_custom_persona(body)
+                    self._send_json(status, data)
+                    return
+                if route == "/api/personas/delete":
+                    status, data = dash._delete_custom_persona(body)
+                    self._send_json(status, data)
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})

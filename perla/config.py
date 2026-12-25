@@ -267,6 +267,24 @@ class TTSConfig:
     offline_model_dir: Optional[str] = None
     offline_tts_speaker: Optional[str] = None
     pty_backchannels: bool = True
+    default_persona: str = "perla"
+    personas_path: str = "~/.perla/personas.yaml"
+    voices_dir: str = "~/.perla/voices"
+
+    def __post_init__(self) -> None:
+        raw_persona = str(self.default_persona or "").strip().lower()
+        if (
+            not raw_persona
+            or len(raw_persona) > 32
+            or not (raw_persona[0].isascii() and raw_persona[0].isalnum())
+            or not all((c.isascii() and c.isalnum()) or c in "_-" for c in raw_persona)
+        ):
+            raw_persona = "perla"
+        self.default_persona = raw_persona
+        raw_personas = str(self.personas_path).strip() if self.personas_path else ""
+        self.personas_path = raw_personas if raw_personas else "~/.perla/personas.yaml"
+        raw_voices = str(self.voices_dir).strip() if self.voices_dir else ""
+        self.voices_dir = raw_voices if raw_voices else "~/.perla/voices"
 
 
 @dataclass
