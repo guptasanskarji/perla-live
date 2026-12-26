@@ -133,3 +133,81 @@ class TestQwen3ConfigContracts:
         assert eng.temperature == pytest.approx(0.55)
         assert eng.top_p == pytest.approx(0.88)
         assert eng.repetition_penalty == pytest.approx(1.1)
+
+    def test_qwen3_env_overrides_and_secrets_env_seeding(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from perla.live_pty import _load_tts_overrides_from_secrets_env
+
+        for key in (
+            "PERLA_TTS_ENGINE",
+            "PERLA_QWEN3_MODEL",
+            "PERLA_QWEN3_VOICE",
+            "PERLA_QWEN3_DUAL_SCRIPT_HINGLISH",
+            "PERLA_QWEN3_STREAMING_INTERVAL",
+        ):
+            monkeypatch.delenv(key, raising=False)
+
+        # Direct env overrides apply cleanly with clamping and boolean parsing
+        monkeypatch.setenv("PERLA_TTS_ENGINE", "qwen3")
+        monkeypatch.setenv("PERLA_QWEN3_MODEL", "~/.perla/models/perla-qwen3-tts-0.6b-hinglish-4bit")
+        monkeypatch.setenv("PERLA_QWEN3_VOICE", "custom_speaker")
+        monkeypatch.setenv("PERLA_QWEN3_DUAL_SCRIPT_HINGLISH", "true")
+        monkeypatch.setenv("PERLA_QWEN3_STREAMING_INTERVAL", "0.35")
+
+        cfg = load_config()
+        assert cfg.tts.engine == "qwen3"
+        assert cfg.tts.qwen3_model == "~/.perla/models/perla-qwen3-tts-0.6b-hinglish-4bit"
+        assert cfg.tts.qwen3_voice == "custom_speaker"
+        assert cfg.tts.qwen3_dual_script_hinglish is True
+        assert cfg.tts.qwen3_streaming_interval == pytest.approx(0.35)
+
+        # Falsey boolean + clamped streaming interval + invalid float ignored cleanly
+        monkeypatch.setenv("PERLA_QWEN3_DUAL_SCRIPT_HINGLISH", "off")
+        monkeypatch.setenv("PERLA_QWEN3_STREAMING_INTERVAL", "0.01")
+        cfg_clamped = load_config()
+        assert cfg_clamped.tts.qwen3_dual_script_hinglish is False
+        assert cfg_clamped.tts.qwen3_streaming_interval == pytest.approx(0.1)
+
+        monkeypatch.setenv("PERLA_QWEN3_STREAMING_INTERVAL", "not-a-float")
+        cfg_invalid = load_config()
+        assert cfg_invalid.tts.qwen3_streaming_interval == pytest.approx(0.5)
+
+        # secrets.env seeds unset keys via setdefault while explicit shell env vars win
+        for key in (
+            "PERLA_TTS_ENGINE",
+            "PERLA_QWEN3_MODEL",
+            "PERLA_QWEN3_VOICE",
+            "PERLA_QWEN3_DUAL_SCRIPT_HINGLISH",
+            "PERLA_QWEN3_STREAMING_INTERVAL",
+        ):
+            monkeypatch.delenv(key, raising=False)
+
+        secrets_file = tmp_path / "secrets.env"
+        secrets_file.write_text(
+            "PERLA_TTS_ENGINE=qwen3\n"
+            "PERLA_QWEN3_MODEL=~/.perla/models/custom-4bit\n"
+            "PERLA_QWEN3_VOICE=serena\n"
+            "PERLA_QWEN3_DUAL_SCRIPT_HINGLISH=1\n"
+            "PERLA_QWEN3_STREAMING_INTERVAL=0.4\n",
+            encoding="utf-8",
+        )
+        # Explicit shell override for voice must take precedence over secrets.env
+        monkeypatch.setenv("PERLA_QWEN3_VOICE", "shell_voice")
+        try:
+            _load_tts_overrides_from_secrets_env(secrets_file)
+            seeded_cfg = load_config()
+            assert seeded_cfg.tts.engine == "qwen3"
+            assert seeded_cfg.tts.qwen3_model == "~/.perla/models/custom-4bit"
+            assert seeded_cfg.tts.qwen3_voice == "shell_voice"
+            assert seeded_cfg.tts.qwen3_dual_script_hinglish is True
+            assert seeded_cfg.tts.qwen3_streaming_interval == pytest.approx(0.4)
+        finally:
+            for key in (
+                "PERLA_TTS_ENGINE",
+                "PERLA_QWEN3_MODEL",
+                "PERLA_QWEN3_VOICE",
+                "PERLA_QWEN3_DUAL_SCRIPT_HINGLISH",
+                "PERLA_QWEN3_STREAMING_INTERVAL",
+            ):
+                monkeypatch.delenv(key, raising=False)

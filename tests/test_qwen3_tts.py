@@ -390,6 +390,39 @@ class TestQwen3ProgressiveStreaming:
         assert not ta.is_alive()
         assert chunks_a == [1, 2, 3, 4]
 
+    def test_load_expands_tilde_local_model_path_and_keeps_hf_repo_ids(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os
+        import sys
+
+        _patch_clear_cache(monkeypatch)
+        monkeypatch.setattr(qwen3_mod, "configure_mlx_cache_limit", lambda _limit: True)
+        seen_paths: list[str] = []
+
+        class _StubModel:
+            sample_rate = 24000
+
+        fake_utils = types.SimpleNamespace(
+            load_model=lambda src: seen_paths.append(src) or _StubModel()
+        )
+        monkeypatch.setitem(sys.modules, "mlx_audio", types.SimpleNamespace())
+        monkeypatch.setitem(sys.modules, "mlx_audio.tts", types.SimpleNamespace())
+        monkeypatch.setitem(sys.modules, "mlx_audio.tts.utils", fake_utils)
+
+        # Tilde local path is expanded via os.path.expanduser before load_model()
+        tilde_model = "~/.perla/models/perla-qwen3-tts-0.6b-hinglish-4bit"
+        eng_local = Qwen3TTSEngine(model=tilde_model)
+        assert eng_local.load() is True
+        assert seen_paths[-1] == os.path.expanduser(tilde_model)
+        assert not seen_paths[-1].startswith("~")
+
+        # HuggingFace repo ID stays completely untouched
+        hf_repo = "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-4bit"
+        eng_hf = Qwen3TTSEngine(model=hf_repo)
+        assert eng_hf.load() is True
+        assert seen_paths[-1] == hf_repo
+
 
 class TestQwen3SignatureCompatibility:
     def test_minimal_mock_generate_signature_omits_unsupported_kwargs(

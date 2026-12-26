@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from perla.audio import sherpa_kws
+from perla.brain import providers as brain_providers
 from perla.brain import session as brain_session
 from perla.bridge import telegram as telegram_mod
 from perla.gateway import session_watcher as session_watcher_mod
@@ -34,6 +35,7 @@ def _isolate_perla_runtime_logs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     iso_mcp_config = iso_perla / "mcp_servers.json"
     iso_clipboard_history = iso_perla / "clipboard_history.json"
     iso_plugins_dir = iso_perla / "plugins"
+    iso_secrets = iso_perla / "secrets.env"
 
     monkeypatch.setattr(logging_manager, "_ACTIVE_LOG_DIR", iso_logs)
     monkeypatch.setattr(logging_manager, "DEFAULT_LOG_DIR", iso_logs)
@@ -48,6 +50,7 @@ def _isolate_perla_runtime_logs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     monkeypatch.setattr(mcp_client_mod, "DEFAULT_MCP_CONFIG_PATH", iso_mcp_config)
     monkeypatch.setattr(clipboard_memory_mod, "DEFAULT_CLIPBOARD_HISTORY_PATH", iso_clipboard_history)
     monkeypatch.setattr(plugin_loader_mod, "DEFAULT_PLUGINS_DIR", iso_plugins_dir)
+    monkeypatch.setattr(brain_providers, "DEFAULT_SECRETS_PATH", iso_secrets)
     yield
     # Drain any async queued events into tmp_path before teardown
     try:

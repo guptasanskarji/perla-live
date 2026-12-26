@@ -870,6 +870,23 @@ def _apply_env_overrides(cfg: PerlaConfig) -> PerlaConfig:
     if val := os.environ.get("PERLA_TTS_VOICE"):
         cfg.tts.edge_voice = val
         cfg.tts.voice = val
+    if val := os.environ.get("PERLA_QWEN3_MODEL"):
+        cfg.tts.qwen3_model = val
+    if val := os.environ.get("PERLA_QWEN3_VOICE"):
+        cfg.tts.qwen3_voice = val
+    if (raw_ds := os.environ.get("PERLA_QWEN3_DUAL_SCRIPT_HINGLISH")) is not None:
+        low_ds = raw_ds.strip().lower()
+        if low_ds in ("1", "true", "yes", "on"):
+            cfg.tts.qwen3_dual_script_hinglish = True
+        elif low_ds in ("0", "false", "no", "off"):
+            cfg.tts.qwen3_dual_script_hinglish = False
+    if (raw_si := os.environ.get("PERLA_QWEN3_STREAMING_INTERVAL")) is not None:
+        try:
+            si_val = float(raw_si.strip())
+            if math.isfinite(si_val):
+                cfg.tts.qwen3_streaming_interval = max(0.1, min(10.0, si_val))
+        except ValueError:
+            pass
     if val := os.environ.get("PERLA_WAKE_PHRASE"):
         cfg.wake.phrase = val
     if val := os.environ.get("PERLA_LOG_LEVEL"):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import inspect
 import logging
+import os
 import re
 import threading
 import time
@@ -1356,8 +1357,13 @@ class Qwen3TTSEngine:
                 from mlx_audio.tts.utils import load_model
 
                 configure_mlx_cache_limit(DEFAULT_MLX_CACHE_LIMIT_MB * 1024 * 1024)
-                logger.info("Loading Qwen3-TTS MLX model: %s", self.model_name)
-                model = load_model(self.model_name)
+                model_source = (
+                    os.path.expanduser(self.model_name)
+                    if isinstance(self.model_name, str) and self.model_name.startswith("~")
+                    else self.model_name
+                )
+                logger.info("Loading Qwen3-TTS MLX model: %s", model_source)
+                model = load_model(model_source)
                 clear_mlx_cache()
             except Exception as exc:
                 logger.warning("Qwen3-TTS MLX model failed to load %s: %s", self.model_name, exc)
