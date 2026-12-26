@@ -57,6 +57,7 @@ from perla.actions import (
     is_diagnostics_request,
     run_voice_diagnostics,
 )
+from perla.actions.gmail_imap import GmailIMAPClient, is_gmail_inbox_query
 from perla.actions.shell_hook import ShellEventWatcher
 from perla.audio.barge_in import AdaptiveBargeInDetector, BargeInSettings
 from perla.audio.capture import AudioCapture
@@ -67,6 +68,7 @@ from perla.audio.voiceprint import VoiceprintRegistry, resolve_voiceprints_dir
 from perla.audio.wake_word import StreamingWakeWordDetector
 from perla.brain import StandaloneBrain, is_standalone_backend
 from perla.brain.providers import load_secrets_env, resolve_provider_chain
+from perla.brain.smart_router import SavingsTelemetry
 from perla.brain.streaming_client import OpenAICompatStreamingClient
 from perla.brain.tools import BrainToolRegistry
 from perla.bridge import (
@@ -116,6 +118,7 @@ from perla.orchestrator import (
     WorkerPool,
 )
 from perla.plugins import PluginManager
+from perla.plugins.skill_importer import SkillRegistry
 from perla.proactive import SPEAK as PROACTIVE_SPEAK
 from perla.proactive import SUPPRESS as PROACTIVE_SUPPRESS
 from perla.proactive import (
@@ -138,6 +141,7 @@ from perla.rag import (
     format_rag_speech,
     parse_rag_voice_command,
 )
+from perla.rag.connectors import LocalConnectorManager, effective_rag_folders
 from perla.stt.apple_speech import AppleSpeechSTTEngine
 from perla.stt.endpointing import compute_adaptive_silence_timeout
 from perla.stt.smart_turn import SmartTurnDetector
@@ -199,6 +203,37 @@ from perla.wake.phrase_detector import match_wake_phrase
 from perla.web.dashboard import DashboardServer
 
 logger = logging.getLogger("perla_live")
+
+_CONNECTORS_SYNC_RE = re.compile(
+    r"^(?:(?:hey\s+)?perla[,\s]+)?(?:please\s+)?"
+    r"(?:"
+    r"(?:sync|refresh|update)\s+(?:(?:my|local|all)\s+)?(?:(?:notes?\s+)?connectors?|apple\s+notes|obsidian(?:\s+vaults?)?)"
+    r"|(?:(?:my|local|all)\s+)?(?:(?:notes?\s+)?connectors?|apple\s+notes|obsidian(?:\s+vaults?)?)\s+(?:sync|refresh|update)\s*(?:karo|kar\s+do|kardo)?"
+    r")\s*[.!?]*$",
+    re.IGNORECASE,
+)
+
+
+_WAKE_PREFIX_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|hi|yo|a)\s+)?(?:perla|pearla|parla|purla|paula|perler|pearl|pela)\b[\s,.:!?-]+",
+    re.IGNORECASE,
+)
+_WHO_AM_I_HINDI_RE = re.compile(
+    r"^(?:main|mein|mai)\s+(?:kaun|kon|korn|khan|kaun\s+sa)\s+(?:hoon|hu|ho)$"
+    r"|^(?:kaun|kon)\s+bol\s+raha\s+hai$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_quick_phrase(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "").strip().lower())
+    cleaned = _WAKE_PREFIX_RE.sub("", cleaned).strip()
+    cleaned = re.sub(r"[?!.,।]+", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _is_connectors_sync_command(text: str) -> bool:
+    return bool(_CONNECTORS_SYNC_RE.match((text or "").strip()))
 
 
 def _set_pty_winsize(fd: int, rows: int, cols: int) -> None:
@@ -1491,7 +1526,10 @@ class PerlaLivePTY:
         self.rag_watcher: Optional[SecondBrainWatcher] = (
             SecondBrainWatcher(
                 self.rag_index,
-                folders=config.rag.folders,
+                folders=effective_rag_folders(
+                    config.rag.folders,
+                    rag_index=self.rag_index,
+                ),
                 poll_interval_seconds=config.rag.poll_interval_seconds,
             )
             if (config.rag.enabled and config.rag.folders)
@@ -1562,6 +1600,18 @@ class PerlaLivePTY:
         )
         self.orchestrator_commands: OrchestratorCommandHandler = OrchestratorCommandHandler(
             self.worker_pool
+        )
+        self.skills: SkillRegistry = SkillRegistry(skills_dir=config.connectors.skills_dir)
+        self.connectors: LocalConnectorManager = LocalConnectorManager(
+            apple_notes_enabled=config.connectors.apple_notes_enabled,
+            obsidian_vaults=config.connectors.obsidian_vaults,
+        )
+        self._connector_sync_lock = threading.Lock()
+        self.gmail_imap: GmailIMAPClient = GmailIMAPClient(
+            secrets_path=config.brain.secrets_file,
+        )
+        self.savings_telemetry: SavingsTelemetry = SavingsTelemetry(
+            path=config.brain.savings_stats_path,
         )
         self.brain: Optional[StandaloneBrain] = (
             self._create_standalone_brain() if self.is_standalone else None
@@ -1654,7 +1704,7 @@ class PerlaLivePTY:
             default_city=config.weather.default_city,
             notes_timers=self.notes_timers,
             on_notify=self._on_proactive_notification,
-            mcp_mail_summary_fn=fetch_important_gmail_summary,
+            mcp_mail_summary_fn=self._fetch_briefing_mail_summary,
             mcp_github_summary_fn=self.github_watchdog.build_briefing_summary,
             gate_context_fn=self._get_proactive_gate_context,
             on_tick=self._on_proactive_tick,
@@ -1698,6 +1748,13 @@ class PerlaLivePTY:
             if config.dashboard.enabled
             else None
         )
+        if self.dashboard is not None and hasattr(self.dashboard, "set_telemetry_and_skills"):
+            self.dashboard.set_telemetry_and_skills(
+                savings_telemetry=self.savings_telemetry,
+                skill_registry=self.skills,
+                connector_manager=self.connectors,
+                rag_index=self.rag_index,
+            )
 
         self._master_fd: Optional[int] = None
         self._win_pty: Any = None
@@ -2438,6 +2495,8 @@ class PerlaLivePTY:
                 max_chunks_per_file=new_rag.max_chunks_per_file,
                 max_files=new_rag.max_files,
             )
+            if self.dashboard is not None and hasattr(self.dashboard, "set_telemetry_and_skills"):
+                self.dashboard.set_telemetry_and_skills(rag_index=self.rag_index)
         if self.brain is not None:
             self.brain.config = new_cfg.brain
             self.brain.tools.default_city = new_cfg.weather.default_city
@@ -2450,9 +2509,14 @@ class PerlaLivePTY:
                     pass
                 self.rag_watcher = None
             if new_rag.enabled and new_rag.folders:
+                conn_cache = getattr(getattr(self, "connectors", None), "cache_dir", None)
                 self.rag_watcher = SecondBrainWatcher(
                     self.rag_index,
-                    folders=new_rag.folders,
+                    folders=effective_rag_folders(
+                        new_rag.folders,
+                        cache_dir=conn_cache,
+                        rag_index=self.rag_index,
+                    ),
                     poll_interval_seconds=new_rag.poll_interval_seconds,
                 )
                 if not self._stop_event.is_set():
@@ -3780,6 +3844,14 @@ class PerlaLivePTY:
                 )
                 return
             outgoing = text
+            if getattr(self, "skills", None) is not None and self.backend in ("agy", "claude"):
+                try:
+                    skill_ctx = self.skills.format_skill_context(text, limit=2, max_chars=900)
+                except Exception as exc:
+                    logger.debug("Skill context lookup skipped: %s", exc)
+                    skill_ctx = ""
+                if skill_ctx:
+                    outgoing = f"{skill_ctx}\n\n{outgoing}"
             if self.mentor is not None and self.mentor.should_inject_context(
                 mode=self.modes.name,
                 query=text,
@@ -4192,6 +4264,21 @@ class PerlaLivePTY:
         finally:
             self._remote_agy_lock.release()
 
+    def _fetch_briefing_mail_summary(self) -> str:
+        """Fetch Morning Briefing email summary via MCP Gmail, falling back to zero-OAuth Gmail IMAP."""
+        try:
+            mcp_summary = (fetch_important_gmail_summary() or "").strip()
+        except Exception:
+            mcp_summary = ""
+        if mcp_summary:
+            return mcp_summary
+        if getattr(self, "gmail_imap", None) is not None and self.gmail_imap.is_configured:
+            try:
+                return (self.gmail_imap.summarize_inbox(limit=5, unread_only=True) or "").strip()
+            except Exception as exc:
+                logger.debug("Gmail IMAP morning briefing fallback failed: %s", exc)
+        return ""
+
     def _create_standalone_brain(self) -> StandaloneBrain:
         """Instantiate `StandaloneBrain` using the current config and initialized managers."""
         tools = BrainToolRegistry(
@@ -4205,6 +4292,7 @@ class PerlaLivePTY:
             browser_guard=self.browser_guard,
             worker_pool=getattr(self, "worker_pool", None),
             delegate_fn=self._delegate_background_task,
+            gmail_client=getattr(self, "gmail_imap", None),
         )
         return StandaloneBrain(
             config=self.config.brain,
@@ -4219,6 +4307,9 @@ class PerlaLivePTY:
             shell_watcher=self.shell_watcher,
             mentor=self.mentor,
             browser_guard=self.browser_guard,
+            skill_registry=getattr(self, "skills", None),
+            savings_telemetry=getattr(self, "savings_telemetry", None),
+            gmail_client=getattr(self, "gmail_imap", None),
         )
 
     @staticmethod
@@ -6208,6 +6299,90 @@ class PerlaLivePTY:
                 self._enqueue_speech(msg, record_latency=False)
             return True
 
+        if (
+            getattr(self, "gmail_imap", None) is not None
+            and self.gmail_imap.is_configured
+            and is_gmail_inbox_query(text)
+        ):
+            if not self._muted_event.is_set():
+                self._hud("processing", "Perla · Gmail", "Checking inbox...")
+
+            def _fetch_and_speak_gmail() -> None:
+                try:
+                    digest = self.gmail_imap.summarize_inbox(limit=5, unread_only=True)
+                except Exception as exc:
+                    digest = f"Gmail check nahi ho paya: {redact_secrets(str(exc))}"
+                if self._stop_event.is_set():
+                    return
+                self._write_chat_output(digest)
+                if not self._muted_event.is_set():
+                    self._hud("action", "Perla · Gmail", digest[:220])
+                    if digest:
+                        self._enqueue_speech(digest, record_latency=False, follow_up=False)
+
+            gmail_thread = threading.Thread(
+                target=_fetch_and_speak_gmail,
+                name="perla-gmail-inbox",
+                daemon=True,
+            )
+            self._register_worker_thread(gmail_thread).start()
+            return True
+
+        if getattr(self, "connectors", None) is not None and _is_connectors_sync_command(text):
+            if not self._muted_event.is_set():
+                self._hud("processing", "Perla · Connectors", "Syncing local notes into Second Brain...")
+
+            def _sync_connectors_async() -> None:
+                if not self._connector_sync_lock.acquire(blocking=False):
+                    if self._stop_event.is_set():
+                        return
+                    msg = "Local connectors sync pehle se chal raha hai."
+                    if not self._muted_event.is_set():
+                        self._hud("action", "Perla · Connectors", msg)
+                        self._enqueue_speech(msg, record_latency=False, follow_up=False)
+                    return
+                try:
+                    res = self.connectors.sync_into_second_brain(self.rag_index)
+                    if self.rag_watcher is not None:
+                        self.rag_watcher.folders = effective_rag_folders(
+                            self.config.rag.folders,
+                            cache_dir=self.connectors.cache_dir,
+                            rag_index=self.rag_index,
+                        )
+                    synced = int(res.get("synced_docs", 0))
+                    chunks = int(res.get("indexed_chunks", 0))
+                    total_files = int(res.get("total_indexed_files", 0))
+                    total_chunks = int(res.get("total_indexed_chunks", 0))
+                    if synced > 0:
+                        msg = (
+                            f"Connectors sync done — {synced} note(s) update aur "
+                            f"{chunks} chunk(s) Second Brain mein index ho gaye."
+                        )
+                    else:
+                        msg = (
+                            f"Connectors up to date hain — Second Brain mein total "
+                            f"{total_files} files aur {total_chunks} chunks indexed hain."
+                        )
+                except Exception as exc:
+                    msg = f"Connectors sync nahi ho paya: {redact_secrets(str(exc))}"
+                finally:
+                    self._connector_sync_lock.release()
+                if self._stop_event.is_set():
+                    return
+                self._write_chat_output(msg)
+                if not self._muted_event.is_set():
+                    self._hud("action", "Perla · Connectors", msg[:220])
+                    if msg:
+                        self._enqueue_speech(msg, record_latency=False, follow_up=False)
+
+            conn_thread = threading.Thread(
+                target=_sync_connectors_async,
+                name="perla-connectors-sync",
+                daemon=True,
+            )
+            self._register_worker_thread(conn_thread).start()
+            return True
+
         if self.mentor is not None:
             m_matched, m_reply, m_target_mode = self.mentor.handle_mentor_reflex(text)
             if m_matched:
@@ -6341,6 +6516,7 @@ class PerlaLivePTY:
             return True
 
         lower = text.lower().strip(" .,!?")
+        clean_quick = _normalize_quick_phrase(text)
         if lower in (
             "dashboard kholo",
             "open dashboard",
@@ -6367,7 +6543,7 @@ class PerlaLivePTY:
             if not self._muted_event.is_set():
                 self._enqueue_speech(msg, record_latency=False)
             return True
-        if lower in (
+        if clean_quick in (
             "voiceprint status",
             "voice print status",
             "voice lock status",
@@ -6400,14 +6576,7 @@ class PerlaLivePTY:
             if not self._muted_event.is_set():
                 self._enqueue_speech(msg, record_latency=False)
             return True
-        if lower in (
-            "main kaun hoon",
-            "main kon hoon",
-            "mai kaun hu",
-            "main kaun hu",
-            "who am i",
-            "kaun bol raha hai",
-        ):
+        if clean_quick == "who am i" or bool(_WHO_AM_I_HINDI_RE.match(clean_quick)):
             if self._last_speaker:
                 msg = f"Aap {self._last_speaker.title()} ho, maine aapki awaaz pehchaan li."
             elif self.voiceprint.enabled and self.voiceprint.is_enrolled():
@@ -6418,7 +6587,7 @@ class PerlaLivePTY:
             if not self._muted_event.is_set():
                 self._enqueue_speech(msg, record_latency=False)
             return True
-        if lower in (
+        if clean_quick in (
             "focus score",
             "focus report",
             "mera focus score",
@@ -6481,7 +6650,13 @@ class PerlaLivePTY:
             return True
 
         if action == "reindex":
-            if not self.config.rag.folders:
+            conn_cache = getattr(getattr(self, "connectors", None), "cache_dir", None)
+            folders = effective_rag_folders(
+                self.config.rag.folders,
+                cache_dir=conn_cache,
+                rag_index=self.rag_index,
+            )
+            if not folders:
                 msg = (
                     "Abhi koi Second Brain folder configured nahi hai. Terminal mein "
                     "perla-doctor --index-folder ~/Documents/Notes run karke folder add karo."
@@ -6499,7 +6674,6 @@ class PerlaLivePTY:
                         self._enqueue_speech(busy_msg, record_latency=False)
                     return True
 
-                folders = list(self.config.rag.folders)
                 rag_idx = self.rag_index
 
                 def _bg_rag_sync() -> None:
@@ -6531,8 +6705,14 @@ class PerlaLivePTY:
         # action == "search"
         stats = self.rag_index.get_stats()
         if stats.get("file_count", 0) == 0:
-            if self.config.rag.folders:
-                self.rag_index.index_folders(self.config.rag.folders, cancel_event=self._stop_event)
+            conn_cache = getattr(getattr(self, "connectors", None), "cache_dir", None)
+            eff_folders = effective_rag_folders(
+                self.config.rag.folders,
+                cache_dir=conn_cache,
+                rag_index=self.rag_index,
+            )
+            if eff_folders:
+                self.rag_index.index_folders(eff_folders, cancel_event=self._stop_event)
                 stats = self.rag_index.get_stats()
             if stats.get("file_count", 0) == 0:
                 msg = (

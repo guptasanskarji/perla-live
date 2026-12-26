@@ -261,6 +261,18 @@ brain:
   backchannel_delay_ms: 750
   secrets_file: "~/.perla/secrets.env"
   sessions_dir: "~/.perla/sessions"
+  # Complexity-aware local-to-cloud routing (routes simple queries to local models first when present)
+  complexity_routing: true
+  local_first_simple: true
+  # Optional hedged-race failover across multiple providers (fires backup after hedged_patience_ms)
+  hedged_failover: false
+  hedged_patience_ms: 1500
+  # Runtime safety guards: per-turn taint tracking, infinite tool-loop breaker & deterministic output compression
+  taint_tracking: true
+  loop_guard: true
+  tool_output_compression: true
+  # Persistent cloud-savings & p50/p95 latency telemetry (0600 JSON)
+  savings_stats_path: "~/.perla/savings_stats.json"
 
 logging:
   # Rotating diagnostic logs (~/.perla/logs/perla.log + events.jsonl) with automatic background cleanup
@@ -386,3 +398,11 @@ orchestrator:
   speak_completions: true
   telegram_notifications: true
   worker_timeout_seconds: 300.0
+
+connectors:
+  # Zero-OAuth local Second Brain connectors (read-only Apple Notes + Obsidian vaults) & Open SKILL.md directory.
+  # Sync manually via `perla-doctor --sync-connectors` or voice: "connectors sync karo".
+  apple_notes_enabled: true
+  obsidian_vaults: []
+  # Import Open SKILL.md files safely (with injection scanning) via `perla-doctor --import-skill <path>`.
+  skills_dir: "~/.perla/skills"

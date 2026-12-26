@@ -35,7 +35,9 @@ from perla.config import (
 from perla.live_pty import is_using_builtin_speakers
 from perla.mcp import DEFAULT_MCP_CONFIG_PATH, load_mcp_server_configs, setup_mcp_config
 from perla.memory import PersonalMemoryManager
+from perla.plugins.skill_importer import SkillRegistry
 from perla.rag import SecondBrainIndex
+from perla.rag.connectors import LocalConnectorManager, effective_rag_folders
 from perla.stt.apple_speech import AppleSpeechSTTEngine
 from perla.stt.faster_whisper_engine import (
     map_mlx_model_to_faster_whisper,
@@ -808,7 +810,8 @@ def _index_folder_cli(config_path: Path, folder_raw: str) -> tuple[bool, str]:
         max_chunks_per_file=cfg.rag.max_chunks_per_file,
         max_files=cfg.rag.max_files,
     )
-    stats = idx.index_folders(folders)
+    eff_folders = effective_rag_folders(folders, rag_index=idx)
+    stats = idx.index_folders(eff_folders)
     action_lbl = "Added & indexed" if added else "Re-indexed"
     return (
         True,
@@ -819,6 +822,64 @@ def _index_folder_cli(config_path: Path, folder_raw: str) -> tuple[bool, str]:
             f"{stats.pruned_files} pruned) in {stats.elapsed_ms:.1f} ms -> {idx.db_path}"
         ),
     )
+
+
+def _import_skill_cli(cfg: PerlaConfig, skill_path: str) -> tuple[bool, str]:
+    """Validate, scan, and import an Open SKILL.md into `cfg.connectors.skills_dir`."""
+    registry = SkillRegistry(skills_dir=cfg.connectors.skills_dir)
+    ok, msg, spec = registry.import_skill_file(skill_path)
+    if ok and spec is not None:
+        return True, f"{msg} (safe={spec.safe}, tier={spec.trust_tier})"
+    return False, msg
+
+
+def _list_skills_cli(cfg: PerlaConfig) -> str:
+    """Return a formatted report of safe and quarantined skills in `cfg.connectors.skills_dir`."""
+    registry = SkillRegistry(skills_dir=cfg.connectors.skills_dir)
+    summary = registry.status_summary()
+    lines = [
+        f"Skills dir: {summary['skills_dir']} "
+        f"(total={summary['total_count']}, safe={summary['safe_count']}, "
+        f"quarantined={summary['quarantined_count']})"
+    ]
+    if not summary["skills"]:
+        lines.append("No skills installed. Import one via `perla-doctor --import-skill <path/to/SKILL.md>`.")
+    else:
+        for s in summary["skills"]:
+            tag = "SAFE       " if s["safe"] else "QUARANTINED"
+            desc = f" — {s['description']}" if s.get("description") else ""
+            lines.append(f"  [{tag}] {s['name']}{desc} ({s['path']})")
+            if s.get("findings"):
+                lines.append(f"               findings: {'; '.join(s['findings'])}")
+    return "\n".join(lines)
+
+
+def _sync_connectors_cli(cfg: PerlaConfig) -> tuple[bool, str]:
+    """Sync enabled zero-OAuth local connectors (Apple Notes / Obsidian) into SecondBrainIndex."""
+    mgr = LocalConnectorManager(
+        apple_notes_enabled=cfg.connectors.apple_notes_enabled,
+        obsidian_vaults=cfg.connectors.obsidian_vaults,
+    )
+    rag_index = SecondBrainIndex(
+        db_path=cfg.rag.db_path,
+        max_file_mb=cfg.rag.max_file_mb,
+        max_chunks_per_file=cfg.rag.max_chunks_per_file,
+        max_files=cfg.rag.max_files,
+    )
+    res = mgr.sync_into_second_brain(rag_index)
+    by_conn = res.get("by_connector") or {}
+    parts = [
+        f"Synced local connectors into Second Brain ({rag_index.db_path}): "
+        f"{res.get('synced_docs', 0)} updated doc(s), {res.get('indexed_chunks', 0)} chunk(s) written "
+        f"(total indexed: {res.get('total_indexed_files', 0)} file(s), "
+        f"{res.get('total_indexed_chunks', 0)} chunk(s))"
+    ]
+    for kind, info in by_conn.items():
+        parts.append(
+            f"  - {kind}: enabled={info.get('enabled')}, available={info.get('available')}, "
+            f"synced={info.get('synced', 0)}, cached={info.get('cached_docs', 0)}"
+        )
+    return bool(res.get("ok", True)), "\n".join(parts)
 
 
 def _check_tasks_and_routines(cfg: PerlaConfig) -> dict[str, Any]:
@@ -1439,6 +1500,22 @@ def main() -> None:
         help="Add a local folder to rag.folders in config.yaml and incrementally index it for Second Brain RAG",
     )
     parser.add_argument(
+        "--import-skill",
+        metavar="PATH",
+        default=None,
+        help="Security-scan and import an Open SKILL.md into connectors.skills_dir (rejects malicious/quarantined skills)",
+    )
+    parser.add_argument(
+        "--list-skills",
+        action="store_true",
+        help="List safe and quarantined skills in connectors.skills_dir",
+    )
+    parser.add_argument(
+        "--sync-connectors",
+        action="store_true",
+        help="Sync enabled zero-OAuth local connectors (Apple Notes, Obsidian vaults) into Second Brain RAG",
+    )
+    parser.add_argument(
         "--setup-models",
         nargs="*",
         metavar="MODEL",
@@ -1512,6 +1589,20 @@ def main() -> None:
         sys.exit(0 if ok else 1)
     if args.index_folder:
         ok, msg = _index_folder_cli(cfg_path, args.index_folder)
+        print(msg)
+        sys.exit(0 if ok else 1)
+    if args.import_skill:
+        cfg = load_config(str(cfg_path))
+        ok, msg = _import_skill_cli(cfg, args.import_skill)
+        print(msg)
+        sys.exit(0 if ok else 1)
+    if args.list_skills:
+        cfg = load_config(str(cfg_path))
+        print(_list_skills_cli(cfg))
+        sys.exit(0)
+    if args.sync_connectors:
+        cfg = load_config(str(cfg_path))
+        ok, msg = _sync_connectors_cli(cfg)
         print(msg)
         sys.exit(0 if ok else 1)
     if args.enroll_voice:

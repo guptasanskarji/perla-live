@@ -92,6 +92,8 @@ ALLOWED_SECRET_KEYS: tuple[str, ...] = (
     "GOOGLE_CALENDAR_ICS_URL",
     "TELEGRAM_BOT_TOKEN",
     "TELEGRAM_ALLOWED_CHAT_ID",
+    "GMAIL_ADDRESS",
+    "GMAIL_APP_PASSWORD",
 )
 
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
@@ -330,6 +332,9 @@ class DashboardServer:
         worker_pool: Optional[Any] = None,
         persona_manager: Optional[Any] = None,
         on_persona_change: Optional[Callable[[Any], None]] = None,
+        savings_telemetry: Optional[Any] = None,
+        skill_registry: Optional[Any] = None,
+        connector_manager: Optional[Any] = None,
     ) -> None:
         self.config_path = (
             Path(config_path)
@@ -366,6 +371,10 @@ class DashboardServer:
         self._persona_manager: Optional[Any] = persona_manager
         self._on_persona_change: Optional[Callable[[Any], None]] = on_persona_change
         self._persona_manager_detached: bool = False
+        self._savings_telemetry: Optional[Any] = savings_telemetry
+        self._skill_registry: Optional[Any] = skill_registry
+        self._connector_manager: Optional[Any] = connector_manager
+        self._custom_rag_index: Optional[SecondBrainIndex] = None
         self._session_watcher: MultiSessionManager = (
             session_watcher
             if session_watcher is not None
@@ -415,6 +424,25 @@ class DashboardServer:
             if on_change is not None or manager is None:
                 self._on_persona_change = on_change
 
+    def set_telemetry_and_skills(
+        self,
+        *,
+        savings_telemetry: Any = None,
+        skill_registry: Any = None,
+        connector_manager: Any = None,
+        rag_index: Any = None,
+    ) -> None:
+        """Thread-safely attach savings telemetry, skill registry, connectors, and/or RAG index."""
+        with self._lock:
+            if savings_telemetry is not None:
+                self._savings_telemetry = savings_telemetry
+            if skill_registry is not None:
+                self._skill_registry = skill_registry
+            if connector_manager is not None:
+                self._connector_manager = connector_manager
+            if rag_index is not None:
+                self._custom_rag_index = rag_index
+
     def _run_doctor_checks(self) -> list[dict[str, Any]]:
         if self._doctor_fn is not None:
             report = self._doctor_fn(self.paths.config_path, False)
@@ -449,6 +477,7 @@ class DashboardServer:
         profiler = LatencyProfiler(log_path=self.paths.latency_path)
         lat = profiler.summarize(limit=30)
         vp = self._voiceprint_registry()
+        est_usd_saved, local_ratio_pct = self._get_savings_heartbeat_fields()
         return {
             "ts": datetime.now(timezone.utc).isoformat(),
             "backend": self.config.gateway.active_backend,
@@ -459,6 +488,8 @@ class DashboardServer:
             "voiceprint_active": bool(self.config.wake.voiceprint_enabled and vp.is_enrolled()),
             "workers_active": self._get_workers_active_count(),
             "active_persona": self._get_active_persona_name(),
+            "estimated_usd_saved": est_usd_saved,
+            "local_ratio_pct": local_ratio_pct,
         }
 
     def _get_overview(self) -> dict[str, Any]:
@@ -806,6 +837,9 @@ class DashboardServer:
             logger.debug("Dashboard live RAG config reload skipped: %s", exc)
 
     def _get_rag_index(self) -> SecondBrainIndex:
+        with self._lock:
+            if self._custom_rag_index is not None:
+                return self._custom_rag_index
         db_path = (
             self.paths.rag_db_path
             if self.paths.rag_db_path is not None
@@ -859,7 +893,16 @@ class DashboardServer:
         if not self.config.rag.enabled:
             return HTTPStatus.BAD_REQUEST, {"error": "Second Brain RAG is disabled in config.yaml."}
         idx = self._get_rag_index()
-        folders = list(self.config.rag.folders)
+        from perla.rag.connectors import effective_rag_folders
+
+        with self._lock:
+            conn_mgr = self._connector_manager
+        conn_cache = getattr(conn_mgr, "cache_dir", None) if conn_mgr is not None else None
+        folders = effective_rag_folders(
+            self.config.rag.folders,
+            cache_dir=conn_cache,
+            rag_index=idx,
+        )
         if not folders:
             return HTTPStatus.OK, {
                 "ok": True,
@@ -1902,6 +1945,259 @@ class DashboardServer:
             "summary": summary,
         }
 
+    # ------------------------------------------------------------------
+    # Intelligence Per Watt ($ Saved), Open Skills & Local Connectors API
+    # ------------------------------------------------------------------
+
+    _SKILL_REMOVE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+
+    @classmethod
+    def _redact_json_value(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return redact_secrets(value)
+        if isinstance(value, Path):
+            return redact_secrets(str(value))
+        if isinstance(value, (list, tuple)):
+            return [cls._redact_json_value(item) for item in value]
+        if isinstance(value, dict):
+            return {str(k): cls._redact_json_value(v) for k, v in value.items()}
+        return value
+
+    def _get_savings_telemetry(self) -> Optional[Any]:
+        with self._lock:
+            if self._savings_telemetry is not None:
+                return self._savings_telemetry
+        try:
+            from perla.brain.smart_router import SavingsTelemetry
+        except ImportError:
+            return None
+        try:
+            stats_path = getattr(getattr(self.config, "brain", None), "savings_stats_path", None)
+            inst = SavingsTelemetry(path=stats_path if stats_path else None)
+        except Exception as exc:
+            logger.debug("Lazy SavingsTelemetry initialization failed: %s", exc)
+            return None
+        with self._lock:
+            if self._savings_telemetry is None:
+                self._savings_telemetry = inst
+            return self._savings_telemetry
+
+    def _get_skill_registry(self) -> Optional[Any]:
+        with self._lock:
+            if self._skill_registry is not None:
+                return self._skill_registry
+        try:
+            from perla.plugins.skill_importer import DEFAULT_SKILLS_DIR, SkillRegistry
+        except ImportError:
+            return None
+        try:
+            conn_cfg = getattr(self.config, "connectors", None)
+            skills_dir = getattr(conn_cfg, "skills_dir", None) if conn_cfg is not None else None
+            inst = SkillRegistry(skills_dir=skills_dir if skills_dir else DEFAULT_SKILLS_DIR)
+        except Exception as exc:
+            logger.debug("Lazy SkillRegistry initialization failed: %s", exc)
+            return None
+        with self._lock:
+            if self._skill_registry is None:
+                self._skill_registry = inst
+            return self._skill_registry
+
+    def _get_connector_manager(self) -> Optional[Any]:
+        with self._lock:
+            if self._connector_manager is not None:
+                return self._connector_manager
+        try:
+            from perla.rag.connectors import LocalConnectorManager
+        except ImportError:
+            return None
+        try:
+            conn_cfg = getattr(self.config, "connectors", None)
+            apple_notes_enabled = bool(getattr(conn_cfg, "apple_notes_enabled", True))
+            obsidian_vaults = list(getattr(conn_cfg, "obsidian_vaults", []) or [])
+            kwargs: dict[str, Any] = {
+                "apple_notes_enabled": apple_notes_enabled,
+                "obsidian_vaults": obsidian_vaults,
+            }
+            state_path = getattr(conn_cfg, "state_path", None) if conn_cfg is not None else None
+            cache_dir = getattr(conn_cfg, "cache_dir", None) if conn_cfg is not None else None
+            if state_path:
+                kwargs["state_path"] = state_path
+            if cache_dir:
+                kwargs["cache_dir"] = cache_dir
+            inst = LocalConnectorManager(**kwargs)
+        except Exception as exc:
+            logger.debug("Lazy LocalConnectorManager initialization failed: %s", exc)
+            return None
+        with self._lock:
+            if self._connector_manager is None:
+                self._connector_manager = inst
+            return self._connector_manager
+
+    def _get_savings_heartbeat_fields(self) -> tuple[float, float]:
+        """Fast in-memory read of ($ saved, local ratio %) for SSE heartbeat."""
+        tel = self._get_savings_telemetry()
+        summary_fn = getattr(tel, "summary", None) if tel is not None else None
+        if not callable(summary_fn):
+            return 0.0, 0.0
+        try:
+            data = summary_fn()
+            if isinstance(data, dict):
+                raw_usd = float(data.get("estimated_usd_saved", 0.0) or 0.0)
+                raw_ratio = float(data.get("local_ratio_pct", 0.0) or 0.0)
+                return (
+                    round(raw_usd, 6) if math.isfinite(raw_usd) else 0.0,
+                    round(raw_ratio, 1) if math.isfinite(raw_ratio) else 0.0,
+                )
+        except Exception:
+            pass
+        return 0.0, 0.0
+
+    def _get_savings_summary(self) -> dict[str, Any]:
+        tel = self._get_savings_telemetry()
+        summary_fn = getattr(tel, "summary", None) if tel is not None else None
+        if tel is None or not callable(summary_fn):
+            return {
+                "available": False,
+                "total_turns": 0,
+                "local_turns": 0,
+                "cloud_turns": 0,
+                "local_ratio_pct": 0.0,
+                "estimated_usd_saved": 0.0,
+                "hedged_wins": 0,
+                "latency_p50_ms": 0.0,
+                "latency_p95_ms": 0.0,
+                "by_provider": {},
+            }
+        try:
+            raw = summary_fn()
+        except Exception as exc:
+            logger.warning("Failed to read savings telemetry summary: %s", exc)
+            return {
+                "available": False,
+                "total_turns": 0,
+                "local_turns": 0,
+                "cloud_turns": 0,
+                "local_ratio_pct": 0.0,
+                "estimated_usd_saved": 0.0,
+                "hedged_wins": 0,
+                "latency_p50_ms": 0.0,
+                "latency_p95_ms": 0.0,
+                "by_provider": {},
+                "error": redact_secrets(str(exc)),
+            }
+        out = self._redact_json_value(dict(raw)) if isinstance(raw, dict) else {}
+        out["available"] = True
+        return out
+
+    def _get_skills_status(self) -> dict[str, Any]:
+        reg = self._get_skill_registry()
+        summary_fn = getattr(reg, "status_summary", None) if reg is not None else None
+        if reg is None or not callable(summary_fn):
+            return {
+                "available": False,
+                "skills_dir": "",
+                "total_count": 0,
+                "safe_count": 0,
+                "quarantined_count": 0,
+                "skills": [],
+                "load_errors": [],
+            }
+        try:
+            raw = summary_fn()
+        except Exception as exc:
+            logger.warning("Failed to read skill_registry status_summary: %s", exc)
+            return {
+                "available": False,
+                "skills_dir": "",
+                "total_count": 0,
+                "safe_count": 0,
+                "quarantined_count": 0,
+                "skills": [],
+                "load_errors": [],
+                "error": redact_secrets(str(exc)),
+            }
+        out = self._redact_json_value(dict(raw)) if isinstance(raw, dict) else {}
+        out["available"] = True
+        return out
+
+    def _remove_skill(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        raw_name = payload.get("name")
+        if not isinstance(raw_name, str):
+            return HTTPStatus.BAD_REQUEST, {"error": "Skill name must be a non-empty string."}
+        clean_name = raw_name.strip()
+        if (
+            not clean_name
+            or "/" in clean_name
+            or "\\" in clean_name
+            or ".." in clean_name
+            or "\x00" in clean_name
+            or not self._SKILL_REMOVE_NAME_RE.fullmatch(clean_name)
+        ):
+            return HTTPStatus.BAD_REQUEST, {"error": f"Invalid skill name: {redact_secrets(clean_name)!r}"}
+
+        reg = self._get_skill_registry()
+        remove_fn = getattr(reg, "remove_skill", None) if reg is not None else None
+        if reg is None or not callable(remove_fn):
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Skill registry is not available."}
+        try:
+            with self._lock:
+                removed = bool(remove_fn(clean_name))
+        except Exception as exc:
+            logger.warning("remove_skill(%r) failed: %s", clean_name, exc)
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {
+                "error": f"Failed to remove skill: {redact_secrets(str(exc))}"
+            }
+
+        return HTTPStatus.OK, {
+            "ok": True,
+            "removed": removed,
+            "name": clean_name,
+            "summary": self._get_skills_status(),
+        }
+
+    def _get_connectors_status(self) -> dict[str, Any]:
+        mgr = self._get_connector_manager()
+        summary_fn = getattr(mgr, "status_summary", None) if mgr is not None else None
+        if mgr is None or not callable(summary_fn):
+            return {
+                "available": False,
+                "connectors": {},
+            }
+        try:
+            raw = summary_fn()
+        except Exception as exc:
+            logger.warning("Failed to read connector_manager status_summary: %s", exc)
+            return {
+                "available": False,
+                "connectors": {},
+                "error": redact_secrets(str(exc)),
+            }
+        out = self._redact_json_value(dict(raw)) if isinstance(raw, dict) else {}
+        out["available"] = True
+        return out
+
+    def _sync_connectors(self) -> tuple[int, dict[str, Any]]:
+        mgr = self._get_connector_manager()
+        sync_fn = getattr(mgr, "sync_into_second_brain", None) if mgr is not None else None
+        if mgr is None or not callable(sync_fn):
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Local connector manager is not available."}
+        rag_index = self._get_rag_index()
+        if not self._rag_lock.acquire(blocking=False):
+            return HTTPStatus.CONFLICT, {"error": "Connector sync or RAG reindex already in progress."}
+        try:
+            raw = sync_fn(rag_index)
+        except Exception as exc:
+            logger.warning("sync_into_second_brain failed: %s", exc)
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {
+                "error": f"Connector sync failed: {redact_secrets(str(exc))}"
+            }
+        finally:
+            self._rag_lock.release()
+        out = self._redact_json_value(dict(raw)) if isinstance(raw, dict) else {"ok": True}
+        out.setdefault("ok", True)
+        out["status"] = self._get_connectors_status()
+        return HTTPStatus.OK, out
+
     def _get_models(self) -> dict[str, Any]:
         mdir = self._get_models_dir()
         items = get_models_status(models_dir=mdir)
@@ -2170,6 +2466,15 @@ class DashboardServer:
                 if route == "/api/telemetry":
                     self._send_json(HTTPStatus.OK, dash._get_telemetry())
                     return
+                if route == "/api/telemetry/savings":
+                    self._send_json(HTTPStatus.OK, dash._get_savings_summary())
+                    return
+                if route == "/api/skills":
+                    self._send_json(HTTPStatus.OK, dash._get_skills_status())
+                    return
+                if route == "/api/connectors":
+                    self._send_json(HTTPStatus.OK, dash._get_connectors_status())
+                    return
                 if route == "/api/plugins":
                     self._send_json(HTTPStatus.OK, dash._get_plugins())
                     return
@@ -2336,6 +2641,14 @@ class DashboardServer:
                     return
                 if route == "/api/personas/delete":
                     status, data = dash._delete_custom_persona(body)
+                    self._send_json(status, data)
+                    return
+                if route == "/api/skills/remove":
+                    status, data = dash._remove_skill(body)
+                    self._send_json(status, data)
+                    return
+                if route == "/api/connectors/sync":
+                    status, data = dash._sync_connectors()
                     self._send_json(status, data)
                     return
 

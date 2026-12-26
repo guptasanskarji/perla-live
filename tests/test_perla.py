@@ -797,7 +797,9 @@ class TestNotesAndTimers:
 
         r_fire = mgr.handle("remind me in 0.05 seconds to drink water")
         assert r_fire.matched is True and "drink water" in r_fire.message
-        time.sleep(0.15)
+        deadline = time.monotonic() + 1.0
+        while not fired and time.monotonic() < deadline:
+            time.sleep(0.02)
         assert len(fired) == 1
         assert "drink water" in fired[0][1]
 

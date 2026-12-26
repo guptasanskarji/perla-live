@@ -383,6 +383,37 @@ class BrainConfig:
     backchannel_delay_ms: int = 750
     secrets_file: str = "~/.perla/secrets.env"
     sessions_dir: str = "~/.perla/sessions"
+    complexity_routing: bool = True
+    local_first_simple: bool = True
+    hedged_failover: bool = False
+    hedged_patience_ms: int = 1500
+    taint_tracking: bool = True
+    loop_guard: bool = True
+    tool_output_compression: bool = True
+    savings_stats_path: str = "~/.perla/savings_stats.json"
+
+    def __post_init__(self) -> None:
+        self.complexity_routing = True if self.complexity_routing is None else bool(self.complexity_routing)
+        self.local_first_simple = True if self.local_first_simple is None else bool(self.local_first_simple)
+        self.hedged_failover = False if self.hedged_failover is None else bool(self.hedged_failover)
+        try:
+            if self.hedged_patience_ms is None or isinstance(self.hedged_patience_ms, bool):
+                self.hedged_patience_ms = 1500
+            else:
+                val = float(self.hedged_patience_ms)
+                if not math.isfinite(val):
+                    self.hedged_patience_ms = 1500
+                else:
+                    self.hedged_patience_ms = max(100, min(15000, int(val)))
+        except (TypeError, ValueError, OverflowError):
+            self.hedged_patience_ms = 1500
+        self.taint_tracking = True if self.taint_tracking is None else bool(self.taint_tracking)
+        self.loop_guard = True if self.loop_guard is None else bool(self.loop_guard)
+        self.tool_output_compression = (
+            True if self.tool_output_compression is None else bool(self.tool_output_compression)
+        )
+        raw_savings = str(self.savings_stats_path).strip() if self.savings_stats_path else ""
+        self.savings_stats_path = raw_savings if raw_savings else "~/.perla/savings_stats.json"
 
 
 @dataclass
@@ -711,6 +742,30 @@ class OrchestratorConfig:
 
 
 @dataclass
+class ConnectorsConfig:
+    apple_notes_enabled: bool = True
+    obsidian_vaults: list[str] = field(default_factory=list)
+    skills_dir: str = "~/.perla/skills"
+
+    def __post_init__(self) -> None:
+        self.apple_notes_enabled = (
+            True if self.apple_notes_enabled is None else bool(self.apple_notes_enabled)
+        )
+        if isinstance(self.obsidian_vaults, str):
+            self.obsidian_vaults = [
+                v.strip() for v in self.obsidian_vaults.split(",") if v.strip()
+            ]
+        elif isinstance(self.obsidian_vaults, list):
+            self.obsidian_vaults = [
+                str(v).strip() for v in self.obsidian_vaults if v is not None and str(v).strip()
+            ]
+        else:
+            self.obsidian_vaults = []
+        raw_skills = str(self.skills_dir).strip() if self.skills_dir else ""
+        self.skills_dir = raw_skills if raw_skills else "~/.perla/skills"
+
+
+@dataclass
 class PerlaConfig:
     wake: WakeConfig = field(default_factory=WakeConfig)
     stt: STTConfig = field(default_factory=STTConfig)
@@ -735,6 +790,7 @@ class PerlaConfig:
     shell_hook: ShellHookConfig = field(default_factory=ShellHookConfig)
     mentor: MentorConfig = field(default_factory=MentorConfig)
     orchestrator: OrchestratorConfig = field(default_factory=OrchestratorConfig)
+    connectors: ConnectorsConfig = field(default_factory=ConnectorsConfig)
 
 
 def _build_section(cls: type[T], raw: Any) -> T:
@@ -818,5 +874,6 @@ def load_config(path: Optional[str | Path] = None) -> PerlaConfig:
         shell_hook=_build_section(ShellHookConfig, raw_data.get("shell_hook")),
         mentor=_build_section(MentorConfig, raw_data.get("mentor")),
         orchestrator=_build_section(OrchestratorConfig, raw_data.get("orchestrator")),
+        connectors=_build_section(ConnectorsConfig, raw_data.get("connectors")),
     )
     return _apply_env_overrides(cfg)

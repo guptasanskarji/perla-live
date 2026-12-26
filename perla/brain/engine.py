@@ -15,19 +15,33 @@ from perla.brain.providers import (
     ResolvedProvider,
     resolve_provider_chain,
 )
+from perla.brain.safety_guards import (
+    LoopGuard,
+    TaintTracker,
+    compress_tool_output,
+)
 from perla.brain.session import BrainSession, build_system_prompt
+from perla.brain.smart_router import (
+    LOCAL_PROVIDER_NAMES,
+    HedgedProviderRace,
+    SavingsTelemetry,
+    order_providers_by_complexity,
+    score_query_complexity,
+)
 from perla.brain.streaming_client import (
     AuthError,
     BrainClientError,
     OpenAICompatStreamingClient,
     ProviderUnavailableError,
     RateLimitError,
+    StreamResult,
 )
 from perla.brain.tools import BrainToolRegistry
 from perla.config import BrainConfig
 from perla.mcp.client import MCPManager
 from perla.memory.store import PersonalMemoryManager
 from perla.mentor.prompts import MentorEvalStreamFilter, parse_and_strip_mentor_eval
+from perla.plugins.skill_importer import SkillRegistry
 from perla.utils.logging_manager import log_event, redact_secrets
 from perla.utils.notes_timers import NotesAndTimersManager
 
@@ -89,6 +103,9 @@ class StandaloneBrain:
         shell_watcher: Optional[Any] = None,
         mentor: Optional[Any] = None,
         browser_guard: Optional[BrowserActionGuard] = None,
+        skill_registry: Optional[SkillRegistry] = None,
+        savings_telemetry: Optional[SavingsTelemetry] = None,
+        gmail_client: Optional[Any] = None,
     ) -> None:
         if config is None:
             self.config = BrainConfig(provider=provider) if provider else BrainConfig()
@@ -102,6 +119,13 @@ class StandaloneBrain:
         self.client = client or OpenAICompatStreamingClient()
         self._apple_fm_client = apple_fm_client
         self._apple_fm_lock = threading.Lock()
+        self.skill_registry: Optional[SkillRegistry] = skill_registry
+        self.savings_telemetry: SavingsTelemetry = (
+            savings_telemetry
+            if savings_telemetry is not None
+            else SavingsTelemetry(path=self.config.savings_stats_path)
+        )
+        self._hedged_race: HedgedProviderRace = HedgedProviderRace()
         self.tools = tools or BrainToolRegistry(
             memory=self.memory,
             notes_timers=self.notes_timers,
@@ -112,6 +136,7 @@ class StandaloneBrain:
             shell_watcher=shell_watcher,
             mentor=self.mentor,
             browser_guard=browser_guard,
+            gmail_client=gmail_client,
         )
         self.session = session or BrainSession(
             sessions_dir=self.config.sessions_dir,
@@ -253,10 +278,124 @@ class StandaloneBrain:
             max_memory_items=self.max_memory_items,
             max_memory_chars=self.max_memory_chars,
         )
+        if self.skill_registry is not None:
+            try:
+                skill_ctx = self.skill_registry.format_skill_context(
+                    clean_user,
+                    limit=2,
+                    max_chars=900,
+                )
+                if skill_ctx:
+                    system_prompt = f"{system_prompt}\n\nMatched Local Skills:\n{skill_ctx}"
+            except Exception as exc:
+                logger.debug("Skill context injection skipped: %s", exc)
+
         tool_schemas = self.tools.schemas() if allow_tools else None
         max_rounds = max(1, int(self.config.max_tool_rounds)) if allow_tools else 1
 
+        effective_provider = (
+            provider_override
+            if provider_override is not None
+            else (self._default_provider_override or self.config.provider)
+        )
+        complexity_reordered = False
+        if (
+            str(effective_provider or "").strip().lower() == "auto"
+            and self.config.complexity_routing
+            and len(chain) > 1
+            and any(p.name.lower() in LOCAL_PROVIDER_NAMES for p in chain)
+        ):
+            assessment = score_query_complexity(clean_user, has_tools=bool(tool_schemas))
+            chain = order_providers_by_complexity(
+                chain,
+                assessment,
+                local_first=self.config.local_first_simple,
+            )
+            complexity_reordered = True
+
         errors: list[str] = []
+        hedged_initial_res: Optional[StreamResult] = None
+        hedged_saved = False
+        if self.config.hedged_failover and len(chain) >= 2:
+            init_messages = (
+                self.session.build_messages(system_prompt, clean_user)
+                if save_to_session
+                else [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": clean_user},
+                ]
+            )
+
+            def _hedged_call(
+                cand: ResolvedProvider,
+                child_cancel: threading.Event,
+            ) -> StreamResult:
+                if cand.name == "apple-fm":
+                    res_cand = self._get_apple_fm_client().stream_chat(
+                        init_messages,
+                        on_delta=None,
+                        cancel_event=child_cancel,
+                        timeout=self.config.timeout_seconds,
+                    )
+                else:
+                    res_cand = self.client.stream_chat(
+                        cand,
+                        init_messages,
+                        tools=tool_schemas,
+                        temperature=self.config.temperature,
+                        max_tokens=self.config.max_tokens,
+                        timeout=self.config.timeout_seconds,
+                        on_token=None,
+                        cancel_event=child_cancel,
+                    )
+                if res_cand.cancelled:
+                    raise RuntimeError("hedged_candidate_cancelled")
+                return res_cand
+
+            try:
+                winner_provider, hedged_initial_res, hedged_saved = self._hedged_race.run_with_meta(
+                    chain,
+                    _hedged_call,
+                    patience_ms=self.config.hedged_patience_ms,
+                    cancel_event=cancel_event,
+                    promote_preferred=not complexity_reordered,
+                )
+                chain = [winner_provider]
+            except RuntimeError as exc:
+                if "hedged_race_cancelled" in str(exc) or (
+                    cancel_event is not None and cancel_event.is_set()
+                ):
+                    cancelled_res = BrainTurnResult(
+                        provider=chain[0].name,
+                        model=chain[0].model,
+                        cancelled=True,
+                        total_ms=round((time.monotonic() - t0) * 1000.0, 1),
+                    )
+                    if on_done is not None:
+                        on_done(cancelled_res)
+                    return cancelled_res
+                errors.append(redact_secrets(str(exc)))
+                chain = []
+            except (
+                RateLimitError,
+                ProviderUnavailableError,
+                AuthError,
+                BrainClientError,
+                ValueError,
+                OSError,
+                TimeoutError,
+            ) as exc:
+                err_msg = redact_secrets(str(exc))
+                errors.append(err_msg)
+                log_event(
+                    "brain_error",
+                    level="ERROR",
+                    provider="hedged",
+                    status_code=getattr(exc, "status_code", None),
+                    error=err_msg,
+                )
+                chain = []
+
         for idx, provider in enumerate(chain):
             if cancel_event is not None and cancel_event.is_set():
                 cancelled_res = BrainTurnResult(
@@ -269,6 +408,8 @@ class StandaloneBrain:
                     on_done(cancelled_res)
                 return cancelled_res
 
+            taint = TaintTracker()
+            loop_guard = LoopGuard()
             messages = (
                 self.session.build_messages(system_prompt, clean_user)
                 if save_to_session
@@ -308,7 +449,12 @@ class StandaloneBrain:
                             if on_clause is not None:
                                 on_clause(clause)
 
-                    if provider.name == "apple-fm":
+                    if _round == 0 and hedged_initial_res is not None:
+                        stream_res = hedged_initial_res
+                        hedged_initial_res = None
+                        if stream_res.content:
+                            _handle_token(stream_res.content)
+                    elif provider.name == "apple-fm":
                         stream_res = self._get_apple_fm_client().stream_chat(
                             messages,
                             on_delta=_handle_token,
@@ -377,8 +523,51 @@ class StandaloneBrain:
                             fn = tc.get("function") or {}
                             tool_name = str(fn.get("name") or "")
                             tool_args = fn.get("arguments") or "{}"
-                            tools_used.append(tool_name)
-                            tool_output = self.tools.execute(tool_name, tool_args)
+                            parsed_args = (
+                                self.tools._parse_args(tool_args)
+                                if hasattr(self.tools, "_parse_args")
+                                else (tool_args if isinstance(tool_args, dict) else {})
+                            )
+
+                            blocked_output: Optional[str] = None
+                            if self.config.loop_guard:
+                                lg_ok, lg_reason = loop_guard.check_and_record(tool_name, parsed_args)
+                                if not lg_ok:
+                                    log_event(
+                                        "brain_loop_guard_blocked",
+                                        level="WARNING",
+                                        tool=tool_name,
+                                        reason=lg_reason,
+                                    )
+                                    blocked_output = (
+                                        f"LoopGuard blocked tool '{tool_name}' ({lg_reason}): "
+                                        "stop repeating tool calls and answer the user directly."
+                                    )
+
+                            if blocked_output is None and self.config.taint_tracking:
+                                taint_ok, taint_reason = taint.check_sink(tool_name, parsed_args)
+                                if not taint_ok:
+                                    log_event(
+                                        "taint_sink_blocked",
+                                        level="WARNING",
+                                        tool=tool_name,
+                                        reason=taint_reason,
+                                    )
+                                    blocked_output = (
+                                        f"Security policy blocked tool '{tool_name}' ({taint_reason}): "
+                                        "sensitive secret or PII data cannot be sent to outbound sinks."
+                                    )
+
+                            if blocked_output is not None:
+                                tool_output = blocked_output
+                            else:
+                                tools_used.append(tool_name)
+                                tool_output = self.tools.execute(tool_name, tool_args)
+                                if self.config.taint_tracking:
+                                    taint.record_tool_output(tool_name, tool_output)
+                                if self.config.tool_output_compression:
+                                    tool_output = compress_tool_output(tool_output, max_chars=2400)
+
                             messages.append(
                                 {
                                     "role": "tool",
@@ -481,6 +670,18 @@ class StandaloneBrain:
                     drill_followup=drill_followup,
                     drill_completed=drill_completed,
                 )
+                if not cancelled_now:
+                    try:
+                        self.savings_telemetry.record_turn(
+                            provider=provider.name,
+                            is_local=(provider.name.lower() in LOCAL_PROVIDER_NAMES),
+                            input_chars=len(system_prompt) + len(clean_user),
+                            output_chars=len(full_text),
+                            latency_ms=result.total_ms,
+                            hedged_saved=hedged_saved,
+                        )
+                    except Exception as exc:
+                        logger.debug("SavingsTelemetry record_turn skipped: %s", exc)
                 log_event(
                     "brain_turn",
                     provider=provider.name,
@@ -495,7 +696,15 @@ class StandaloneBrain:
                     on_done(result)
                 return result
 
-            except (RateLimitError, ProviderUnavailableError, AuthError, BrainClientError) as exc:
+            except (
+                RateLimitError,
+                ProviderUnavailableError,
+                AuthError,
+                BrainClientError,
+                ValueError,
+                OSError,
+                TimeoutError,
+            ) as exc:
                 err_msg = redact_secrets(str(exc))
                 errors.append(f"{provider.name}: {err_msg}")
                 has_next = (idx + 1) < len(chain)
@@ -510,7 +719,7 @@ class StandaloneBrain:
                     level="WARNING" if has_next else "ERROR",
                     provider=provider.name,
                     model=provider.model,
-                    status_code=exc.status_code,
+                    status_code=getattr(exc, "status_code", None),
                     error=err_msg,
                 )
                 # Do not retry/failover if we already spoke part of the reply to the user

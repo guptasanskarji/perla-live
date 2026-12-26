@@ -65,6 +65,7 @@ class BrainToolRegistry:
         worker_pool: Optional[Any] = None,
         delegate_fn: Optional[Callable[[str, str, str], dict[str, Any]]] = None,
         allowed_tools: Optional[frozenset[str] | set[str] | tuple[str, ...]] = None,
+        gmail_client: Optional[Any] = None,
     ) -> None:
         self.memory = memory or PersonalMemoryManager()
         self.notes_timers = notes_timers or NotesAndTimersManager()
@@ -76,6 +77,7 @@ class BrainToolRegistry:
         self.mentor: Optional[Any] = mentor
         self.worker_pool: Optional[Any] = worker_pool
         self.delegate_fn: Optional[Callable[[str, str, str], dict[str, Any]]] = delegate_fn
+        self.gmail_client: Optional[Any] = gmail_client
         self.allowed_tools: Optional[frozenset[str]] = (
             frozenset(allowed_tools) if allowed_tools is not None else None
         )
@@ -90,6 +92,12 @@ class BrainToolRegistry:
         else:
             self.browser_guard = browser_guard or BrowserActionGuard()
             self.mcp_manager = None
+
+    def _gmail_enabled(self) -> bool:
+        return bool(
+            self.gmail_client is not None
+            and getattr(self.gmail_client, "is_configured", False)
+        )
 
     def close(self) -> None:
         if self.mcp_manager is not None:
@@ -563,6 +571,90 @@ class BrainToolRegistry:
                                     }
                                 },
                                 "required": ["task_id"],
+                            },
+                        },
+                    },
+                ]
+            )
+        if self._gmail_enabled():
+            builtin.extend(
+                [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "read_gmail_inbox",
+                            "description": (
+                                "Read-only fetch of recent or unread Gmail messages from INBOX "
+                                "(never marks emails as read)."
+                            ),
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "limit": {
+                                        "type": "integer",
+                                        "description": "Maximum messages to return (1-20, default 5).",
+                                        "default": 5,
+                                    },
+                                    "unread_only": {
+                                        "type": "boolean",
+                                        "description": "If true, fetch only unread emails (default true).",
+                                        "default": True,
+                                    },
+                                    "query": {
+                                        "type": "string",
+                                        "description": "Optional IMAP text search filter.",
+                                        "default": "",
+                                    },
+                                },
+                            },
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "draft_gmail_email",
+                            "description": (
+                                "Create a pending single-use Gmail draft WITHOUT sending it. "
+                                "Always show the draft preview and draft_id to the user and ask "
+                                "for explicit confirmation before calling confirm_gmail_send."
+                            ),
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "to": {
+                                        "type": "string",
+                                        "description": "Recipient email address.",
+                                    },
+                                    "subject": {
+                                        "type": "string",
+                                        "description": "Email subject line.",
+                                    },
+                                    "body": {
+                                        "type": "string",
+                                        "description": "Plain-text email body (never include secrets/passwords/OTPs).",
+                                    },
+                                },
+                                "required": ["to", "subject", "body"],
+                            },
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "confirm_gmail_send",
+                            "description": (
+                                "Send a previously created single-use Gmail draft by draft_id "
+                                "ONLY after the user has explicitly confirmed the draft preview."
+                            ),
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "draft_id": {
+                                        "type": "string",
+                                        "description": "Single-use draft_id returned by draft_gmail_email.",
+                                    }
+                                },
+                                "required": ["draft_id"],
                             },
                         },
                     },
@@ -1144,6 +1236,66 @@ class BrainToolRegistry:
                     {"ok": cancelled, "task_id": tid, "status": status, "message": msg},
                     ensure_ascii=False,
                 )
+
+        if name in ("read_gmail_inbox", "draft_gmail_email", "confirm_gmail_send"):
+            if not self._gmail_enabled():
+                return (
+                    "Gmail is not configured. Set GMAIL_ADDRESS and GMAIL_APP_PASSWORD "
+                    "in ~/.perla/secrets.env."
+                )
+
+            if name == "read_gmail_inbox":
+                try:
+                    raw_limit = args.get("limit")
+                    limit = 5 if isinstance(raw_limit, bool) else max(1, min(20, int(raw_limit or 5)))
+                except (TypeError, ValueError):
+                    limit = 5
+                raw_unread = args.get("unread_only")
+                unread_only = True if raw_unread is None else bool(raw_unread)
+                query = str(args.get("query") or "").strip()
+                messages = self.gmail_client.fetch_recent(
+                    limit=limit,
+                    unread_only=unread_only,
+                    query=query,
+                )
+                if not messages:
+                    return (
+                        "No unread Gmail messages found."
+                        if unread_only
+                        else "No matching Gmail messages found."
+                    )
+                lines = [
+                    f"Gmail inbox ({len(messages)} {'unread ' if unread_only else ''}message(s)):"
+                ]
+                for idx, msg in enumerate(messages, start=1):
+                    date_part = f" [{msg.date}]" if msg.date else ""
+                    snip_part = f" — {msg.snippet}" if msg.snippet else ""
+                    lines.append(
+                        f"{idx}. From: {msg.sender}{date_part} | Subject: {msg.subject}{snip_part}"
+                    )
+                return "\n".join(lines)
+
+            if name == "draft_gmail_email":
+                to_addr = str(args.get("to") or "").strip()
+                subject = str(args.get("subject") or "").strip()
+                body = str(args.get("body") or "")
+                draft = self.gmail_client.create_draft(to=to_addr, subject=subject, body=body)
+                preview_body = _clip(draft.body, limit=400)
+                return (
+                    f"Draft created (NOT sent yet).\n"
+                    f"draft_id: {draft.draft_id}\n"
+                    f"To: {draft.to}\n"
+                    f"Subject: {draft.subject}\n"
+                    f"Preview: {preview_body}\n"
+                    f"Please ask the user to confirm before calling confirm_gmail_send(draft_id='{draft.draft_id}')."
+                )
+
+            if name == "confirm_gmail_send":
+                draft_id = str(args.get("draft_id") or "").strip()
+                if not draft_id:
+                    return "draft_id is required to confirm sending a Gmail draft."
+                ok, msg = self.gmail_client.confirm_and_send(draft_id)
+                return msg if ok else f"Send blocked/failed: {msg}"
 
         if name.startswith("mcp__") and self.mcp_manager is not None:
             if is_browser_tool(name):

@@ -426,6 +426,63 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
         <div class="row-sub">No background worker tasks yet.</div>
       </div>
     </div>
+    <div class="card" id="jarvis-telemetry-card" style="margin-bottom:18px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:10px;flex-wrap:wrap;">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <h2 style="margin:0;">Intelligence Per Watt &amp; Skills</h2>
+            <span class="badge ok" id="jarvis-local-badge">0% local</span>
+          </div>
+          <div class="row-sub" id="jarvis-telemetry-summary">Loading cloud savings, open skills &amp; local connectors…</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" onclick="loadJarvisTelemetry(); loadSkills(); loadConnectors();">Refresh</button>
+          <button type="button" class="primary" id="connectors-sync-btn" onclick="syncConnectors()">Sync Connectors</button>
+        </div>
+      </div>
+      <div class="grid" id="jarvis-kpi-grid" style="margin-bottom:14px;">
+        <div class="card" style="padding:12px 14px;box-shadow:none;background:var(--bg-input);">
+          <div class="row-sub">Estimated $ Saved</div>
+          <div class="metric-val" id="jarvis-kpi-usd">$0.00</div>
+          <div class="metric-sub" id="jarvis-kpi-usd-sub">Local LLM offload vs cloud baseline</div>
+        </div>
+        <div class="card" style="padding:12px 14px;box-shadow:none;background:var(--bg-input);">
+          <div class="row-sub">Local Offload %</div>
+          <div class="metric-val" id="jarvis-kpi-local-pct">0.0%</div>
+          <div class="metric-sub" id="jarvis-kpi-local-sub">0 local · 0 cloud</div>
+        </div>
+        <div class="card" style="padding:12px 14px;box-shadow:none;background:var(--bg-input);">
+          <div class="row-sub">Total Turns</div>
+          <div class="metric-val" id="jarvis-kpi-turns">0</div>
+          <div class="metric-sub" id="jarvis-kpi-hedged">Hedged Wins: 0</div>
+        </div>
+        <div class="card" style="padding:12px 14px;box-shadow:none;background:var(--bg-input);">
+          <div class="row-sub">p50 / p95 Latency</div>
+          <div class="metric-val" id="jarvis-kpi-latency">— / —</div>
+          <div class="metric-sub">Rolling router turn latency</div>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;">
+            <h3 style="margin:0;">Open SKILL.md Skills</h3>
+            <span class="row-sub" id="skills-summary">0 loaded</span>
+          </div>
+          <div class="list" id="skills-list">
+            <div class="row-sub">No SKILL.md skills installed yet.</div>
+          </div>
+        </div>
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;">
+            <h3 style="margin:0;">Local Connectors (Apple Notes &amp; Obsidian)</h3>
+            <span class="row-sub" id="connectors-summary">Checking…</span>
+          </div>
+          <div class="list" id="connectors-list">
+            <div class="row-sub">Loading connector status…</div>
+          </div>
+        </div>
+      </div>
+    </div>
     <div class="card" id="telemetry-card" style="margin-bottom:18px;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
         <div>
@@ -851,6 +908,9 @@ async function loadOverview() {
       `<div class="row"><div class="row-left"><div class="row-title">${esc(c.name)}</div><div class="row-sub">${esc(c.detail)}</div></div><span class="badge ${c.ok ? 'ok' : 'warn'}">${c.ok ? 'OK' : 'WARN'}</span></div>`
     ).join('');
     loadWorkers();
+    loadJarvisTelemetry();
+    loadSkills();
+    loadConnectors();
     loadTelemetry();
     loadPlugins();
     loadClipboard();
@@ -2774,6 +2834,286 @@ async function deleteCustomPersona(name, btn) {
   }
 }
 
+// ------------------------------------------------------------------
+// Intelligence Per Watt ($ Saved), Open Skills & Local Connectors
+// (100% XSS-safe DOM: createElement + textContent only)
+// ------------------------------------------------------------------
+
+let __lastHeartbeatUsdSaved = null;
+let __lastHeartbeatLocalPct = null;
+
+function formatUsdSaved(val) {
+  const num = Number(val || 0);
+  if (!Number.isFinite(num) || num <= 0) return '$0.00';
+  if (num < 0.01) return '$' + num.toFixed(4);
+  return '$' + num.toFixed(2);
+}
+
+function updateJarvisHeartbeatKpis(usdSaved, localRatioPct) {
+  const usdEl = document.getElementById('jarvis-kpi-usd');
+  const pctEl = document.getElementById('jarvis-kpi-local-pct');
+  const badgeEl = document.getElementById('jarvis-local-badge');
+  const pct = Number.isFinite(Number(localRatioPct)) ? Number(localRatioPct) : 0;
+  if (usdEl) usdEl.textContent = formatUsdSaved(usdSaved);
+  if (pctEl) pctEl.textContent = pct.toFixed(1) + '%';
+  if (badgeEl) {
+    badgeEl.textContent = pct.toFixed(1) + '% local';
+    badgeEl.className = 'badge ' + (pct >= 50 ? 'ok' : (pct > 0 ? 'warn' : 'off'));
+  }
+}
+
+function renderJarvisTelemetry(data) {
+  const sumEl = document.getElementById('jarvis-telemetry-summary');
+  const localSubEl = document.getElementById('jarvis-kpi-local-sub');
+  const turnsEl = document.getElementById('jarvis-kpi-turns');
+  const hedgedEl = document.getElementById('jarvis-kpi-hedged');
+  const latEl = document.getElementById('jarvis-kpi-latency');
+
+  const usd = Number((data && data.estimated_usd_saved) || 0);
+  const ratio = Number((data && data.local_ratio_pct) || 0);
+  const totalTurns = Number((data && data.total_turns) || 0);
+  const localTurns = Number((data && data.local_turns) || 0);
+  const cloudTurns = Number((data && data.cloud_turns) || 0);
+  const hedgedWins = Number((data && data.hedged_wins) || 0);
+  const p50 = Number((data && data.latency_p50_ms) || 0);
+  const p95 = Number((data && data.latency_p95_ms) || 0);
+
+  updateJarvisHeartbeatKpis(usd, ratio);
+  if (localSubEl) localSubEl.textContent = localTurns + ' local · ' + cloudTurns + ' cloud';
+  if (turnsEl) turnsEl.textContent = String(totalTurns);
+  if (hedgedEl) hedgedEl.textContent = 'Hedged Wins: ' + String(hedgedWins);
+  if (latEl) {
+    latEl.textContent = (p50 > 0 || p95 > 0)
+      ? (Math.round(p50) + ' ms / ' + Math.round(p95) + ' ms')
+      : '— / —';
+  }
+  if (sumEl) {
+    sumEl.textContent = 'Saved ' + formatUsdSaved(usd) + ' · ' + ratio.toFixed(1) + '% local · ' + totalTurns + ' turn(s) · ' + hedgedWins + ' hedged win(s)';
+  }
+}
+
+async function loadJarvisTelemetry() {
+  try {
+    const data = await api('/api/telemetry/savings');
+    renderJarvisTelemetry(data);
+  } catch (e) { toast(e.message, true); }
+}
+
+function renderSkillsList(data) {
+  const sumEl = document.getElementById('skills-summary');
+  const listEl = document.getElementById('skills-list');
+  if (!listEl) return;
+
+  const skills = Array.isArray(data && data.skills) ? data.skills : [];
+  const safeCount = Number((data && data.safe_count) || 0);
+  const quarCount = Number((data && data.quarantined_count) || 0);
+
+  if (sumEl) {
+    sumEl.textContent = safeCount + ' safe · ' + quarCount + ' quarantined';
+  }
+
+  listEl.textContent = '';
+  if (!skills.length) {
+    const empty = document.createElement('div');
+    empty.className = 'row-sub';
+    empty.textContent = 'No SKILL.md skills installed in ~/.perla/skills yet.';
+    listEl.appendChild(empty);
+    return;
+  }
+
+  for (const s of skills) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.style.flexWrap = 'wrap';
+
+    const left = document.createElement('div');
+    left.className = 'row-left';
+
+    const nameKey = String(s.name || '');
+    const isSafe = Boolean(s.safe) && String(s.trust_tier || 'local') === 'local';
+    const findings = Array.isArray(s.findings) ? s.findings : [];
+
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'row-title';
+    titleWrap.style.display = 'flex';
+    titleWrap.style.alignItems = 'center';
+    titleWrap.style.gap = '6px';
+    titleWrap.style.flexWrap = 'wrap';
+
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = nameKey || 'skill';
+    titleWrap.appendChild(nameSpan);
+
+    const tierBadge = document.createElement('span');
+    tierBadge.className = 'badge ' + (isSafe ? 'ok' : 'danger');
+    tierBadge.textContent = isSafe ? 'local' : 'quarantined';
+    titleWrap.appendChild(tierBadge);
+    left.appendChild(titleWrap);
+
+    const sub = document.createElement('div');
+    sub.className = 'row-sub';
+    if (!isSafe && findings.length) {
+      sub.textContent = 'Blocked findings: ' + findings.map(f => String(f)).join('; ');
+    } else {
+      const desc = String(s.description || '').trim();
+      const trigs = Array.isArray(s.triggers) && s.triggers.length
+        ? ('Triggers: ' + s.triggers.map(t => String(t)).join(', '))
+        : '';
+      sub.textContent = [desc, trigs].filter(Boolean).join(' · ') || 'Local skill guidance';
+    }
+    left.appendChild(sub);
+
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.alignItems = 'center';
+    actions.style.gap = '6px';
+
+    if (nameKey) {
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'danger';
+      rmBtn.textContent = 'Remove';
+      rmBtn.addEventListener('click', () => removeSkill(nameKey, rmBtn));
+      actions.appendChild(rmBtn);
+    }
+
+    row.appendChild(left);
+    row.appendChild(actions);
+    listEl.appendChild(row);
+  }
+}
+
+async function loadSkills() {
+  try {
+    const data = await api('/api/skills');
+    renderSkillsList(data);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function removeSkill(name, btn) {
+  if (!name) return;
+  if (btn) btn.disabled = true;
+  try {
+    const data = await api('/api/skills/remove', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+    toast(data.removed ? ('Removed skill: ' + name) : ('Skill not found: ' + name));
+    if (data && data.summary) {
+      renderSkillsList(data.summary);
+    } else {
+      await loadSkills();
+    }
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    toast(e.message, true);
+  }
+}
+
+function renderConnectorsList(data) {
+  const sumEl = document.getElementById('connectors-summary');
+  const listEl = document.getElementById('connectors-list');
+  if (!listEl) return;
+
+  const conns = (data && data.connectors && typeof data.connectors === 'object') ? data.connectors : {};
+  const entries = [
+    { key: 'apple_notes', label: 'Apple Notes', info: conns.apple_notes || null },
+    { key: 'obsidian', label: 'Obsidian Vaults', info: conns.obsidian || null },
+  ];
+
+  let totalCached = 0;
+  let availCount = 0;
+  for (const item of entries) {
+    if (item.info) {
+      totalCached += Number(item.info.cached_docs || 0);
+      if (item.info.enabled && item.info.available) availCount += 1;
+    }
+  }
+  if (sumEl) {
+    sumEl.textContent = availCount + '/2 ready · ' + totalCached + ' cached doc(s)';
+  }
+
+  listEl.textContent = '';
+  for (const item of entries) {
+    const info = item.info || {};
+    const enabled = Boolean(info.enabled);
+    const available = Boolean(info.available);
+    const cached = Number(info.cached_docs || 0);
+    const lastErr = String(info.last_error || '').trim();
+
+    const row = document.createElement('div');
+    row.className = 'row';
+
+    const left = document.createElement('div');
+    left.className = 'row-left';
+
+    const title = document.createElement('div');
+    title.className = 'row-title';
+    title.textContent = item.label;
+    left.appendChild(title);
+
+    const sub = document.createElement('div');
+    sub.className = 'row-sub';
+    const meta = [cached + ' doc(s) mirrored'];
+    if (item.key === 'obsidian' && Array.isArray(info.vault_dirs)) {
+      meta.push(info.vault_dirs.length + ' vault(s)');
+    }
+    if (lastErr) meta.push('Error: ' + lastErr);
+    sub.textContent = meta.join(' · ');
+    left.appendChild(sub);
+
+    const badge = document.createElement('span');
+    if (enabled && available) {
+      badge.className = 'badge ok';
+      badge.textContent = 'Ready';
+    } else if (enabled) {
+      badge.className = 'badge warn';
+      badge.textContent = 'Unavailable';
+    } else {
+      badge.className = 'badge off';
+      badge.textContent = 'Disabled';
+    }
+
+    row.appendChild(left);
+    row.appendChild(badge);
+    listEl.appendChild(row);
+  }
+}
+
+async function loadConnectors() {
+  try {
+    const data = await api('/api/connectors');
+    renderConnectorsList(data);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function syncConnectors() {
+  const btn = document.getElementById('connectors-sync-btn');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Syncing…';
+  }
+  try {
+    const data = await api('/api/connectors/sync', { method: 'POST', body: '{}' });
+    const synced = Number(data.synced_docs || 0);
+    const chunks = Number(data.total_indexed_chunks || 0);
+    toast('Synced ' + synced + ' doc(s) into Second Brain (' + chunks + ' chunks)');
+    if (data && data.status) {
+      renderConnectorsList(data.status);
+    } else {
+      await loadConnectors();
+    }
+    loadRag();
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Sync Connectors';
+    }
+  }
+}
+
 // SSE Live Heartbeat
 function connectSSE() {
   try {
@@ -2798,6 +3138,19 @@ function connectSSE() {
             loadPersonas();
           }
           __lastHeartbeatPersona = d.active_persona;
+        }
+        if (d.estimated_usd_saved !== undefined || d.local_ratio_pct !== undefined) {
+          const usdVal = Number(d.estimated_usd_saved || 0);
+          const pctVal = Number(d.local_ratio_pct || 0);
+          updateJarvisHeartbeatKpis(usdVal, pctVal);
+          if (
+            (__lastHeartbeatUsdSaved !== null && __lastHeartbeatUsdSaved !== usdVal) ||
+            (__lastHeartbeatLocalPct !== null && __lastHeartbeatLocalPct !== pctVal)
+          ) {
+            loadJarvisTelemetry();
+          }
+          __lastHeartbeatUsdSaved = usdVal;
+          __lastHeartbeatLocalPct = pctVal;
         }
       } catch (_) {
         lbl.textContent = 'Live';
