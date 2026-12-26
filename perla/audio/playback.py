@@ -974,6 +974,11 @@ class _TurnAudioStream:
     ) -> bool:
         """Feed one clause's PCM chunks into the persistent turn stream without closing CoreAudio."""
         if self._finished or self.is_aborted(cancel_event):
+            if hasattr(chunk_iter, "close"):
+                try:
+                    chunk_iter.close()
+                except Exception:
+                    pass
             return False
 
         eff_edge_fade_ms = (
@@ -1153,53 +1158,60 @@ class _TurnAudioStream:
                     return False
             return not self.is_aborted(cancel_event)
 
-        for item in chunk_iter:
-            if self.is_aborted(cancel_event):
-                return False
-            if isinstance(item, tuple) and len(item) >= 2:
-                raw_samples = item[0]
-                chunk_sr = max(1, int(item[1])) if item[1] else self.sample_rate
-            elif isinstance(item, tuple):
-                raw_samples = item[0]
-                chunk_sr = self.sample_rate
-            else:
-                raw_samples = item
-                chunk_sr = self.sample_rate
+        try:
+            for item in chunk_iter:
+                if self.is_aborted(cancel_event):
+                    return False
+                if isinstance(item, tuple) and len(item) >= 2:
+                    raw_samples = item[0]
+                    chunk_sr = max(1, int(item[1])) if item[1] else self.sample_rate
+                elif isinstance(item, tuple):
+                    raw_samples = item[0]
+                    chunk_sr = self.sample_rate
+                else:
+                    raw_samples = item
+                    chunk_sr = self.sample_rate
 
-            f32 = _to_float32(raw_samples).reshape(-1)
-            if f32.size == 0:
-                continue
-
-            # If sample rate changes mid-clause, flush previous rate's trailing trimmer first
-            if tail_trimmer is not None and tail_trimmer.sample_rate != chunk_sr:
-                prev_tail = tail_trimmer.flush()
-                if prev_tail.size > 0:
-                    if not _emit_normalized_audio(prev_tail, target_sr=tail_trimmer.sample_rate, is_final=False):
-                        return False
-                tail_trimmer = None
-
-            if trim_silence:
-                if lead_trimmer is None or lead_trimmer.sample_rate != chunk_sr:
-                    lead_trimmer = _LeadingSilenceTrimmer(sample_rate=chunk_sr)
-                f32 = lead_trimmer.process(f32)
+                f32 = _to_float32(raw_samples).reshape(-1)
                 if f32.size == 0:
                     continue
 
-            if need_tail_holder:
-                if tail_trimmer is None or tail_trimmer.sample_rate != chunk_sr:
-                    tail_trimmer = _TrailingSilenceTrimmer(
-                        sample_rate=chunk_sr,
-                        threshold_db=_DEFAULT_SILENCE_TRIM_DB,
-                        keep_ms=_DEFAULT_TRAILING_KEEP_MS,
-                        hold_ms=hold_ms,
-                        trim_enabled=trim_silence,
-                    )
-                f32 = tail_trimmer.process(f32)
-                if f32.size == 0:
-                    continue
+                # If sample rate changes mid-clause, flush previous rate's trailing trimmer first
+                if tail_trimmer is not None and tail_trimmer.sample_rate != chunk_sr:
+                    prev_tail = tail_trimmer.flush()
+                    if prev_tail.size > 0:
+                        if not _emit_normalized_audio(prev_tail, target_sr=tail_trimmer.sample_rate, is_final=False):
+                            return False
+                    tail_trimmer = None
 
-            if not _emit_normalized_audio(f32, target_sr=chunk_sr, is_final=False):
-                return False
+                if trim_silence:
+                    if lead_trimmer is None or lead_trimmer.sample_rate != chunk_sr:
+                        lead_trimmer = _LeadingSilenceTrimmer(sample_rate=chunk_sr)
+                    f32 = lead_trimmer.process(f32)
+                    if f32.size == 0:
+                        continue
+
+                if need_tail_holder:
+                    if tail_trimmer is None or tail_trimmer.sample_rate != chunk_sr:
+                        tail_trimmer = _TrailingSilenceTrimmer(
+                            sample_rate=chunk_sr,
+                            threshold_db=_DEFAULT_SILENCE_TRIM_DB,
+                            keep_ms=_DEFAULT_TRAILING_KEEP_MS,
+                            hold_ms=hold_ms,
+                            trim_enabled=trim_silence,
+                        )
+                    f32 = tail_trimmer.process(f32)
+                    if f32.size == 0:
+                        continue
+
+                if not _emit_normalized_audio(f32, target_sr=chunk_sr, is_final=False):
+                    return False
+        finally:
+            if hasattr(chunk_iter, "close"):
+                try:
+                    chunk_iter.close()
+                except Exception:
+                    pass
 
         if not self.is_aborted(cancel_event):
             if lead_trimmer is not None and not clause_audio_started:
@@ -1410,7 +1422,15 @@ class AudioPlayback:
         Returns True if playback finished uninterrupted, False if interrupted by `stop()` or `cancel_event`.
         Falls back gracefully to `play_async` if `sounddevice.OutputStream` is unavailable.
         """
+        def _close_iter() -> None:
+            if hasattr(chunk_iter, "close"):
+                try:
+                    chunk_iter.close()
+                except Exception:
+                    pass
+
         if cancel_event is not None and cancel_event.is_set():
+            _close_iter()
             return False
 
         self.stop()
@@ -1418,6 +1438,7 @@ class AudioPlayback:
         call_stop_event = threading.Event()
         with self._lock:
             if cancel_event is not None and cancel_event.is_set():
+                _close_iter()
                 return False
             self._stream_gen += 1
             my_gen = self._stream_gen
@@ -1434,6 +1455,7 @@ class AudioPlayback:
             )
 
         if _aborted():
+            _close_iter()
             return False
 
         try:
@@ -1807,6 +1829,7 @@ class AudioPlayback:
             logger.warning("Streaming PCM playback error: %s", exc)
             return False
         finally:
+            _close_iter()
             if on_level is not None:
                 try:
                     on_level(0.0)
@@ -1844,16 +1867,23 @@ class AudioPlayback:
                 cancel_event is not None and cancel_event.is_set()
             )
 
-        for item in chunk_iter:
-            if _pre_aborted():
-                return False
-            if isinstance(item, tuple):
-                raw_samples, sr = item[0], int(item[1])
-            else:
-                raw_samples = item
-            arr = _to_float32(raw_samples).reshape(-1)
-            if arr.size > 0:
-                parts.append(arr)
+        try:
+            for item in chunk_iter:
+                if _pre_aborted():
+                    return False
+                if isinstance(item, tuple):
+                    raw_samples, sr = item[0], int(item[1])
+                else:
+                    raw_samples = item
+                arr = _to_float32(raw_samples).reshape(-1)
+                if arr.size > 0:
+                    parts.append(arr)
+        finally:
+            if hasattr(chunk_iter, "close"):
+                try:
+                    chunk_iter.close()
+                except Exception:
+                    pass
         if not parts:
             return True
         combined = parts[0] if len(parts) == 1 else np.concatenate(parts)

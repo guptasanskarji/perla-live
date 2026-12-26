@@ -11,7 +11,7 @@ from perla.tts.chatterbox_tts import ChatterboxTTSEngine
 from perla.tts.edge_tts_engine import EdgeTTSEngine
 from perla.tts.kokoro_tts import KokoroTTSEngine
 from perla.tts.macos_fallback import MacOSFallbackTTS
-from perla.tts.qwen3_tts import Qwen3TTSEngine
+from perla.tts.qwen3_tts import Qwen3TTSEngine, roman_hinglish_to_dual_script
 from perla.tts.sarvam_tts import (
     SarvamFallbackError,
     SarvamTTSEngine,
@@ -65,6 +65,7 @@ __all__ = [
     "MacOSFallbackTTS",
     "PersonaCommand",
     "Qwen3TTSEngine",
+    "roman_hinglish_to_dual_script",
     "SarvamFallbackError",
     "SarvamTTSEngine",
     "SherpaOfflineTTSEngine",

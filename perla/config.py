@@ -258,6 +258,11 @@ class TTSConfig:
     )
     qwen3_lang: str = "auto"
     qwen3_idle_unload_seconds: float = 0.0
+    qwen3_streaming_interval: float = 0.5
+    qwen3_dual_script_hinglish: bool = False
+    qwen3_temperature: Optional[float] = 0.6
+    qwen3_top_p: Optional[float] = 0.85
+    qwen3_repetition_penalty: Optional[float] = 1.08
     voice: str = "af_heart"
     speed: float = 1.05
     lang: str = "en-us"
@@ -285,6 +290,56 @@ class TTSConfig:
         self.personas_path = raw_personas if raw_personas else "~/.perla/personas.yaml"
         raw_voices = str(self.voices_dir).strip() if self.voices_dir else ""
         self.voices_dir = raw_voices if raw_voices else "~/.perla/voices"
+        try:
+            if self.qwen3_streaming_interval is None or isinstance(
+                self.qwen3_streaming_interval, bool
+            ):
+                self.qwen3_streaming_interval = 0.5
+            else:
+                val = float(self.qwen3_streaming_interval)
+                self.qwen3_streaming_interval = (
+                    max(0.1, min(10.0, val)) if math.isfinite(val) else 0.5
+                )
+        except (TypeError, ValueError):
+            self.qwen3_streaming_interval = 0.5
+        self.qwen3_dual_script_hinglish = (
+            False
+            if self.qwen3_dual_script_hinglish is None
+            else bool(self.qwen3_dual_script_hinglish)
+        )
+        if self.qwen3_temperature is not None:
+            try:
+                if isinstance(self.qwen3_temperature, bool):
+                    self.qwen3_temperature = 0.6
+                else:
+                    val = float(self.qwen3_temperature)
+                    self.qwen3_temperature = (
+                        max(0.0, min(2.0, val)) if math.isfinite(val) else 0.6
+                    )
+            except (TypeError, ValueError):
+                self.qwen3_temperature = 0.6
+        if self.qwen3_top_p is not None:
+            try:
+                if isinstance(self.qwen3_top_p, bool):
+                    self.qwen3_top_p = 0.85
+                else:
+                    val = float(self.qwen3_top_p)
+                    self.qwen3_top_p = (
+                        max(0.05, min(1.0, val)) if math.isfinite(val) else 0.85
+                    )
+            except (TypeError, ValueError):
+                self.qwen3_top_p = 0.85
+        if self.qwen3_repetition_penalty is not None:
+            try:
+                if isinstance(self.qwen3_repetition_penalty, bool):
+                    self.qwen3_repetition_penalty = 1.08
+                else:
+                    val = float(self.qwen3_repetition_penalty)
+                    self.qwen3_repetition_penalty = (
+                        max(1.0, min(2.0, val)) if math.isfinite(val) else 1.08
+                    )
+            except (TypeError, ValueError):
+                self.qwen3_repetition_penalty = 1.08
 
 
 @dataclass

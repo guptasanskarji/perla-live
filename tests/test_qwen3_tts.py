@@ -1,0 +1,642 @@
+"""Unit tests for Qwen3-TTS progressive streaming, cancellation, signature safety, and Dual-Script Hinglish."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import types
+from typing import Any
+
+import numpy as np
+import pytest
+
+from perla.tts import qwen3_tts as qwen3_mod
+from perla.tts.qwen3_tts import (
+    ENGLISH_HOMOGRAPH_HINDI_MAP,
+    ROMAN_HINDI_DUAL_SCRIPT_MAP,
+    Qwen3TTSEngine,
+    roman_hinglish_to_dual_script,
+)
+
+
+def _patch_clear_cache(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    cleared: list[bool] = []
+    monkeypatch.setattr(qwen3_mod, "clear_mlx_cache", lambda: cleared.append(True) or True)
+    return cleared
+
+
+class TestQwen3ProgressiveStreaming:
+    def test_true_progressive_chunk_streaming_and_default_decoding_kwargs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cleared = _patch_clear_cache(monkeypatch)
+        timeline: list[str] = []
+        captured_kwargs: list[dict[str, Any]] = []
+        reset_calls: list[bool] = []
+        now = [100.0]
+
+        class _StreamingQwenModel:
+            sample_rate = 24000
+            speech_tokenizer = types.SimpleNamespace(
+                decoder=types.SimpleNamespace(
+                    reset_streaming_state=lambda: reset_calls.append(True)
+                )
+            )
+
+            def generate(self, **kwargs):
+                captured_kwargs.append(kwargs)
+                for idx in (1, 2, 3):
+                    timeline.append(f"gen_{idx}")
+                    yield types.SimpleNamespace(
+                        audio=np.full(512, 0.1 * idx, dtype=np.float32),
+                        sample_rate=24000,
+                    )
+
+        eng = Qwen3TTSEngine(
+            model="mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-4bit",
+            instruct="Warm Indian female voice",
+            lang_code="auto",
+            clock_fn=lambda: now[0],
+        )
+        eng._model = _StreamingQwenModel()
+
+        received: list[tuple[np.ndarray, int]] = []
+        for idx, (audio, sr) in enumerate(eng.synthesize_stream("Single sentence streaming test."), start=1):
+            timeline.append(f"got_{idx}")
+            received.append((audio, sr))
+
+        # True progressive streaming: chunk 1 is yielded BEFORE chunk 2 is produced!
+        assert timeline == ["gen_1", "got_1", "gen_2", "got_2", "gen_3", "got_3"]
+        assert len(received) == 3
+        assert all(arr.dtype == np.float32 and arr.size == 512 and sr == 24000 for arr, sr in received)
+
+        assert len(captured_kwargs) == 1
+        kw = captured_kwargs[0]
+        assert kw["stream"] is True
+        assert kw["streaming_interval"] == pytest.approx(0.5)
+        assert kw["temperature"] == pytest.approx(0.6)
+        assert kw["top_p"] == pytest.approx(0.85)
+        assert kw["repetition_penalty"] == pytest.approx(1.08)
+        assert kw["verbose"] is False
+        assert kw["lang_code"] == "auto"
+
+        # Decoder streaming state reset on start and in finally
+        assert len(reset_calls) == 2
+        assert len(cleared) == 1
+        assert eng._last_used_at == pytest.approx(100.0)
+        assert eng._active_gen is None
+
+    def test_custom_streaming_and_optional_none_decoding_kwargs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_clear_cache(monkeypatch)
+        captured: list[dict[str, Any]] = []
+
+        class _FakeModel:
+            sample_rate = 24000
+
+            def generate(self, **kwargs):
+                captured.append(kwargs)
+                yield types.SimpleNamespace(audio=np.ones(256, dtype=np.float32), sample_rate=24000)
+
+        eng = Qwen3TTSEngine(
+            streaming_interval=0.3,
+            temperature=None,
+            top_p=None,
+            repetition_penalty=None,
+        )
+        eng._model = _FakeModel()
+        list(eng.synthesize_stream("Check optional decoding params."))
+
+        assert len(captured) == 1
+        assert captured[0]["stream"] is True
+        assert captured[0]["streaming_interval"] == pytest.approx(0.3)
+        assert "temperature" not in captured[0]
+        assert "top_p" not in captured[0]
+        assert "repetition_penalty" not in captured[0]
+
+    def test_instant_mid_stream_cancel_event_and_cleanup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cleared = _patch_clear_cache(monkeypatch)
+        generated_chunks: list[int] = []
+        gen_closed = [False]
+        now = [50.0]
+
+        class _CancellableModel:
+            sample_rate = 24000
+
+            def generate(self, **kwargs):
+                try:
+                    for idx in (1, 2, 3, 4):
+                        generated_chunks.append(idx)
+                        yield types.SimpleNamespace(
+                            audio=np.full(256, 0.2, dtype=np.float32),
+                            sample_rate=24000,
+                        )
+                finally:
+                    gen_closed[0] = True
+
+        eng = Qwen3TTSEngine(clock_fn=lambda: now[0])
+        eng._model = _CancellableModel()
+
+        cancel = threading.Event()
+        got: list[np.ndarray] = []
+        now[0] = 75.5
+        for audio, _sr in eng.synthesize_stream("One long sentence for instant barge-in.", cancel_event=cancel):
+            got.append(audio)
+            cancel.set()
+
+        # Stopped immediately after chunk 1: chunk 2 was never even generated!
+        assert len(got) == 1
+        assert generated_chunks == [1]
+        assert gen_closed[0] is True
+        assert len(cleared) == 1
+        assert eng._last_used_at == pytest.approx(75.5)
+
+        # Pre-set cancel_event skips model.generate entirely
+        generated_chunks.clear()
+        assert list(eng.synthesize_stream("Should not run.", cancel_event=cancel)) == []
+        assert generated_chunks == []
+
+    def test_early_caller_break_runs_finally_cleanup_and_releases_lock(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cleared = _patch_clear_cache(monkeypatch)
+        generated_chunks: list[int] = []
+        gen_closed = [False]
+        now = [123.0]
+
+        class _MultiChunkModel:
+            sample_rate = 24000
+
+            def generate(self, **kwargs):
+                try:
+                    for idx in (1, 2, 3):
+                        generated_chunks.append(idx)
+                        yield types.SimpleNamespace(
+                            audio=np.full(128, 0.05, dtype=np.float32),
+                            sample_rate=24000,
+                        )
+                finally:
+                    gen_closed[0] = True
+
+        eng = Qwen3TTSEngine(clock_fn=lambda: now[0])
+        eng._model = _MultiChunkModel()
+
+        stream = eng.synthesize_stream("Break early without cancel event.")
+        first_audio, first_sr = next(stream)
+        assert first_audio.size == 128 and first_sr == 24000
+        assert generated_chunks == [1]
+
+        # Closing the generator (equivalent to caller breaking out of for-loop) triggers finally
+        stream.close()
+        assert gen_closed[0] is True
+        assert len(cleared) == 1
+        assert eng._last_used_at == pytest.approx(123.0)
+        assert eng.unload() is True
+
+    def test_next_then_unload_does_not_deadlock_and_stops_stream(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_clear_cache(monkeypatch)
+        generated_chunks: list[int] = []
+        gen_closed = [False]
+        now = [200.0]
+
+        class _MultiChunkModel:
+            sample_rate = 24000
+
+            def generate(self, **kwargs):
+                try:
+                    for idx in (1, 2, 3):
+                        generated_chunks.append(idx)
+                        yield types.SimpleNamespace(
+                            audio=np.full(128, 0.1, dtype=np.float32),
+                            sample_rate=24000,
+                        )
+                finally:
+                    gen_closed[0] = True
+
+        eng = Qwen3TTSEngine(idle_unload_seconds=10.0, clock_fn=lambda: now[0])
+        eng._model = _MultiChunkModel()
+        eng._last_used_at = 100.0
+
+        gen = eng.synthesize_stream("Mid-stream unload must never deadlock.")
+        chunk1, sr1 = next(gen)
+        assert chunk1.size == 128 and sr1 == 24000
+        assert generated_chunks == [1]
+
+        # While stream is active, maybe_unload_if_idle() returns False without blocking or unloading
+        assert eng.maybe_unload_if_idle(now=500.0) is False
+        assert eng.is_loaded is True
+
+        # Explicit unload() while generator is suspended at yield must NOT deadlock!
+        assert eng.unload() is True
+        assert eng.is_loaded is False
+        assert gen_closed[0] is True
+
+        # Subsequent iteration stops cleanly with zero further chunks generated
+        assert list(gen) == []
+        assert generated_chunks == [1]
+
+    def test_exception_in_stream_loop_then_unload_in_except_does_not_deadlock(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_clear_cache(monkeypatch)
+        generated_chunks: list[int] = []
+        gen_closed = [False]
+
+        class _MultiChunkModel:
+            sample_rate = 24000
+
+            def generate(self, **kwargs):
+                try:
+                    for idx in (1, 2, 3):
+                        generated_chunks.append(idx)
+                        yield types.SimpleNamespace(
+                            audio=np.full(128, 0.1, dtype=np.float32),
+                            sample_rate=24000,
+                        )
+                finally:
+                    gen_closed[0] = True
+
+        eng = Qwen3TTSEngine()
+        eng._model = _MultiChunkModel()
+
+        unloaded_in_except = False
+        try:
+            for _chunk in eng.synthesize_stream("Consumer error mid-stream."):
+                raise RuntimeError("consumer playback boom")
+        except RuntimeError:
+            # Must not deadlock even if generator is still alive in the traceback frame!
+            unloaded_in_except = eng.unload()
+
+        assert unloaded_in_except is True
+        assert eng.is_loaded is False
+        assert gen_closed[0] is True
+        assert generated_chunks == [1]
+
+    def test_concurrent_two_thread_streaming_serializes_without_truncation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_clear_cache(monkeypatch)
+        assert Qwen3TTSEngine.supports_concurrent_prefetch is False
+
+        thread_a_chunk1_yielded = threading.Event()
+        thread_b_entered = threading.Event()
+        chunks_a: list[float] = []
+        chunks_b: list[float] = []
+        errors: list[BaseException] = []
+
+        class _FourChunkModel:
+            sample_rate = 24000
+
+            def generate(self, **kwargs):
+                tag = 1.0 if "Clause A" in kwargs["text"] else 2.0
+                for idx in range(1, 5):
+                    yield types.SimpleNamespace(
+                        audio=np.full(128, tag * 10.0 + idx, dtype=np.float32),
+                        sample_rate=24000,
+                    )
+
+        eng = Qwen3TTSEngine()
+        eng._model = _FourChunkModel()
+
+        def _run_a() -> None:
+            try:
+                for idx, (audio, _sr) in enumerate(eng.synthesize_stream("Clause A streams four chunks."), start=1):
+                    chunks_a.append(float(audio[0]))
+                    if idx == 1:
+                        thread_a_chunk1_yielded.set()
+                        # Wait briefly so Thread B is actively contending in _stream_sentence_chunks()
+                        thread_b_entered.wait(timeout=2.0)
+                        threading.Event().wait(timeout=0.06)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def _run_b() -> None:
+            try:
+                assert thread_a_chunk1_yielded.wait(timeout=2.0)
+                thread_b_entered.set()
+                for audio, _sr in eng.synthesize_stream("Clause B waits then streams four chunks."):
+                    chunks_b.append(float(audio[0]))
+            except BaseException as exc:
+                errors.append(exc)
+
+        ta = threading.Thread(target=_run_a)
+        tb = threading.Thread(target=_run_b)
+        ta.start()
+        tb.start()
+        ta.join(timeout=5.0)
+        tb.join(timeout=5.0)
+
+        assert not ta.is_alive() and not tb.is_alive()
+        assert errors == []
+        assert chunks_a == [11.0, 12.0, 13.0, 14.0]
+        assert chunks_b == [21.0, 22.0, 23.0, 24.0]
+        assert eng._active_gen is None
+        assert eng._active_owner_tid is None
+
+    def test_waiting_thread_b_unblocks_promptly_on_cancel_event(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_clear_cache(monkeypatch)
+        thread_a_chunk1_yielded = threading.Event()
+        allow_a_finish = threading.Event()
+        cancel_b = threading.Event()
+        chunks_a: list[int] = []
+        chunks_b: list[int] = []
+
+        class _FourChunkModel:
+            sample_rate = 24000
+
+            def generate(self, **kwargs):
+                for idx in range(1, 5):
+                    yield types.SimpleNamespace(
+                        audio=np.full(64, float(idx), dtype=np.float32),
+                        sample_rate=24000,
+                    )
+
+        eng = Qwen3TTSEngine()
+        eng._model = _FourChunkModel()
+
+        def _run_a() -> None:
+            for idx, (audio, _sr) in enumerate(eng.synthesize_stream("Clause A holds stream."), start=1):
+                chunks_a.append(int(audio[0]))
+                if idx == 1:
+                    thread_a_chunk1_yielded.set()
+                    allow_a_finish.wait(timeout=3.0)
+
+        def _run_b() -> None:
+            assert thread_a_chunk1_yielded.wait(timeout=2.0)
+            for audio, _sr in eng.synthesize_stream("Clause B cancelled while waiting.", cancel_event=cancel_b):
+                chunks_b.append(int(audio[0]))
+
+        ta = threading.Thread(target=_run_a)
+        tb = threading.Thread(target=_run_b)
+        ta.start()
+        tb.start()
+
+        assert thread_a_chunk1_yielded.wait(timeout=2.0)
+        threading.Event().wait(timeout=0.05)
+        cancel_b.set()
+        tb.join(timeout=1.0)
+        assert not tb.is_alive(), "Waiting Thread B did not unblock promptly when cancel_event was set"
+        assert chunks_b == []
+
+        allow_a_finish.set()
+        ta.join(timeout=2.0)
+        assert not ta.is_alive()
+        assert chunks_a == [1, 2, 3, 4]
+
+
+class TestQwen3SignatureCompatibility:
+    def test_minimal_mock_generate_signature_omits_unsupported_kwargs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_clear_cache(monkeypatch)
+        seen: list[tuple[str, str, bool]] = []
+
+        class _MinimalLegacyModel:
+            sample_rate = 24000
+
+            def generate(self, text: str, lang_code: str = "auto", verbose: bool = False):
+                seen.append((text, lang_code, verbose))
+                yield types.SimpleNamespace(
+                    audio=np.ones(320, dtype=np.float32),
+                    sample_rate=24000,
+                )
+
+        eng = Qwen3TTSEngine(
+            voice="vivian",
+            instruct="Warm style",
+            lang_code="english",
+            streaming_interval=0.4,
+            temperature=0.6,
+            top_p=0.85,
+            repetition_penalty=1.08,
+        )
+        eng._model = _MinimalLegacyModel()
+
+        audio, sr = eng.synthesize("Minimal mock works seamlessly.")
+        assert sr == 24000
+        assert audio.size == 320
+        assert seen == [("Minimal mock works seamlessly.", "english", False)]
+
+    def test_partial_signature_passes_only_supported_params_and_skips_positional_only(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_clear_cache(monkeypatch)
+        seen: list[dict[str, Any]] = []
+
+        class _PartialModel:
+            sample_rate = 24000
+
+            def generate(
+                self,
+                text: str,
+                lang_code: str = "auto",
+                verbose: bool = False,
+                stream: bool = False,
+                streaming_interval: float = 2.0,
+            ):
+                seen.append(
+                    {
+                        "text": text,
+                        "lang_code": lang_code,
+                        "verbose": verbose,
+                        "stream": stream,
+                        "streaming_interval": streaming_interval,
+                    }
+                )
+                yield types.SimpleNamespace(
+                    audio=np.ones(160, dtype=np.float32),
+                    sample_rate=24000,
+                )
+
+        eng = Qwen3TTSEngine(streaming_interval=0.5, temperature=0.6, top_p=0.85)
+        eng._model = _PartialModel()
+        list(eng.synthesize_stream("Partial signature test."))
+
+        assert len(seen) == 1
+        assert seen[0]["stream"] is True
+        assert seen[0]["streaming_interval"] == pytest.approx(0.5)
+
+        # Positional-only parameters must never be passed by keyword
+        def _pos_only_fn(text: str, temperature: float = 0.6, /, *, lang_code: str = "auto"):
+            return (text, temperature, lang_code)
+
+        kw = qwen3_mod._build_generate_kwargs(
+            _pos_only_fn,
+            text="hi",
+            lang_code="auto",
+            voice=None,
+            instruct="",
+            ref_audio=None,
+            ref_text=None,
+            streaming_interval=0.5,
+            temperature=0.6,
+            top_p=0.85,
+            repetition_penalty=1.08,
+        )
+        assert kw == {"lang_code": "auto"}
+
+
+class TestRomanHinglishDualScript:
+    def test_lexicon_size_and_homograph_disjointness(self) -> None:
+        assert len(ROMAN_HINDI_DUAL_SCRIPT_MAP) >= 150
+        # Anchor map and English homograph map must stay strictly disjoint
+        assert set(ROMAN_HINDI_DUAL_SCRIPT_MAP).isdisjoint(set(ENGLISH_HOMOGRAPH_HINDI_MAP))
+
+    def test_prompt_hinglish_interview_sentence(self) -> None:
+        text = "Hey Aarav, chalo aaj Python aur machine learning ke interview ki taiyaari karte hain!"
+        out = roman_hinglish_to_dual_script(text)
+        assert out == "Hey Aarav, चलो आज Python और machine learning के interview की तैयारी करते हैं!"
+
+    def test_laga_vs_lag_and_hindi_homograph_sentences(self) -> None:
+        assert roman_hinglish_to_dual_script("Kal subah chhah baje alarm laga do.") == (
+            "कल सुबह छह बजे alarm लगा दो."
+        )
+        assert roman_hinglish_to_dual_script("Mujhe lag raha hai model ready hai.") == (
+            "मुझे लग रहा है model ready है."
+        )
+        assert roman_hinglish_to_dual_script("laga diya") == "लगा दिया"
+        assert roman_hinglish_to_dual_script("lag raha") == "लग रहा"
+        assert roman_hinglish_to_dual_script("aaj lag raha hai ki door jana padega") == (
+            "आज लग रहा है की दूर जाना पड़ेगा"
+        )
+        assert roman_hinglish_to_dual_script("mere paas teen banana hain") == (
+            "मेरे पास तीन बनाना हैं"
+        )
+
+    @pytest.mark.parametrize(
+        "sentence",
+        [
+            "There is zero lag in the audio stream.",
+            "Open the door please.",
+            "We need the bare minimum setup for bare metal.",
+            "This is a mere 5ms overhead.",
+            "Go the extra mile for this feature.",
+            "It targets a niche market.",
+            "I ate a banana for breakfast.",
+            "The honey bees are buzzing.",
+            "There is a low hum from the speaker.",
+            "The teen years are tough.",
+            "It turned out to be a sham.",
+            "She lives in Maine.",
+            "The ship mast broke.",
+            "What a din!",
+            "Do an ab workout today.",
+            "Main lag is fixed.",
+            "Main banana split.",
+            "The door's lock",
+            "per se",
+            "chow mein",
+            "ne'er do well",
+            "don't stop the music",
+            "100 requests per second",
+            "That is on par with baseline",
+        ],
+    )
+    def test_pure_english_homographs_and_contractions_zero_corruption(
+        self, sentence: str
+    ) -> None:
+        assert roman_hinglish_to_dual_script(sentence) == sentence
+
+    def test_english_collocations_stay_english_inside_hinglish_clauses(self) -> None:
+        assert roman_hinglish_to_dual_script("Yeh bare metal server bahut fast hai.") == (
+            "यह bare metal server बहुत fast है."
+        )
+        assert roman_hinglish_to_dual_script("Aaj chow mein khana hai.") == (
+            "आज chow mein खाना है."
+        )
+        assert roman_hinglish_to_dual_script("Yeh per se galat nahi hai.") == (
+            "यह per se ग़लत नहीं है."
+        )
+        assert roman_hinglish_to_dual_script("Open door karo yaar, bahut garmi hai.") == (
+            "Open door करो यार, बहुत garmi है."
+        )
+
+    def test_ambiguous_main_and_hi_context_handling(self) -> None:
+        # English tech contexts: "main" MUST stay English
+        for eng_phrase in (
+            "Switch to main branch",
+            "Check the main function in main.py",
+            "Main server down hai",
+            "main thread blocked hai",
+            "main loop slow hai",
+            "main file check karo",
+            "main class refactor karna hai",
+            "main method update karo",
+            "main page reload ho gaya",
+            "main window band kar do",
+            "git checkout main",
+        ):
+            out = roman_hinglish_to_dual_script(eng_phrase)
+            assert "मैं" not in out, f"Unexpectedly converted 'main' in: {eng_phrase!r} -> {out!r}"
+            assert "main" in out.lower()
+
+        # Hindi pronoun contexts: "main" -> "मैं"
+        assert roman_hinglish_to_dual_script("main perla bol rahi hoon") == "मैं perla बोल रही हूँ"
+        assert roman_hinglish_to_dual_script("Main abhi Docker error fix kar raha hoon") == (
+            "मैं अभी Docker error fix कर रहा हूँ"
+        )
+        assert roman_hinglish_to_dual_script("Server par deploy kar do") == "Server पर deploy कर दो"
+
+        # English "Hi" greeting stays untouched; Hindi particle "hi" converts
+        assert roman_hinglish_to_dual_script("Hi Aarav, kaise ho?") == "Hi Aarav, कैसे हो?"
+        assert roman_hinglish_to_dual_script("Aaj hi karna hai") == "आज ही करना है"
+
+    def test_slash_and_ellipsis_not_mistaken_for_paths(self) -> None:
+        assert roman_hinglish_to_dual_script("haan/nahi batao.") == "हाँ/नहीं बताओ."
+        assert roman_hinglish_to_dual_script("Hello...aaj kaam karte hain.") == (
+            "Hello...आज काम करते हैं."
+        )
+        # Real filesystem paths still stay protected!
+        assert roman_hinglish_to_dual_script("Check /usr/aaj/kal and ~/aaj/notes please") == (
+            "Check /usr/aaj/kal and ~/aaj/notes please"
+        )
+
+    def test_tech_terms_numbers_urls_and_existing_devanagari_untouched(self) -> None:
+        tech = (
+            "Python Docker API GPU Aarav Perla alarm interview machine learning "
+            "ready model loss code error 42 3.14 https://example.com/aaj/kal "
+            "user_ka_name fast-api main.py"
+        )
+        assert roman_hinglish_to_dual_script(tech) == tech
+
+        # Text already containing Devanagari is preserved verbatim (mixed Dual-Script safe)
+        mixed = "Hey Aarav, आज Python का model ready है and main branch clean है!"
+        assert roman_hinglish_to_dual_script(mixed) == mixed
+
+    def test_engine_opt_in_dual_script_and_never_logs_devanagari_at_info(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _patch_clear_cache(monkeypatch)
+        seen_texts: list[str] = []
+
+        class _CapturingModel:
+            sample_rate = 24000
+
+            def generate(self, **kwargs):
+                seen_texts.append(kwargs["text"])
+                yield types.SimpleNamespace(audio=np.ones(128, dtype=np.float32), sample_rate=24000)
+
+        sample = "Namaste Aarav, aaj Python code check karte hain."
+
+        # Default (dual_script_hinglish=False): sends Roman Hinglish untouched
+        eng_off = Qwen3TTSEngine()
+        eng_off._model = _CapturingModel()
+        list(eng_off.synthesize_stream(sample))
+        assert seen_texts[-1] == sample
+
+        # Opt-in (dual_script_hinglish=True): sends Dual-Script to model, never logs Devanagari at INFO
+        eng_on = Qwen3TTSEngine(dual_script_hinglish=True)
+        eng_on._model = _CapturingModel()
+        with caplog.at_level(logging.INFO, logger=qwen3_mod.__name__):
+            list(eng_on.synthesize_stream(sample))
+
+        assert seen_texts[-1] == "नमस्ते Aarav, आज Python code check करते हैं."
+        for record in caplog.records:
+            assert not any("\u0900" <= ch <= "\u097f" for ch in record.getMessage())

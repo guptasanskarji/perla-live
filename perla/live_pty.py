@@ -400,6 +400,11 @@ def _tts_signature(config: PerlaConfig) -> tuple:
         t.qwen3_instruct,
         t.qwen3_lang,
         t.qwen3_idle_unload_seconds,
+        t.qwen3_streaming_interval,
+        t.qwen3_dual_script_hinglish,
+        t.qwen3_temperature,
+        t.qwen3_top_p,
+        t.qwen3_repetition_penalty,
         t.offline_model_dir,
         t.offline_tts_speaker,
         t.pty_backchannels,
@@ -1334,16 +1339,18 @@ class _PrefetchedClauseStream:
         self._is_cancelled = self._effective_cancel.is_set
 
         def _worker() -> None:
+            src: Any = None
             try:
                 if self._effective_cancel.is_set():
                     return
-                for samples, sr in _iter_tts_stream(
+                src = _iter_tts_stream(
                     tts_engine,
                     text,
                     cancel_event=self._effective_cancel,  # type: ignore[arg-type]
                     rate=rate,
                     pitch=pitch,
-                ):
+                )
+                for samples, sr in src:
                     if self._effective_cancel.is_set():
                         return
                     while not self._effective_cancel.is_set():
@@ -1359,6 +1366,11 @@ class _PrefetchedClauseStream:
                     except queue.Full:
                         pass
             finally:
+                if src is not None and hasattr(src, "close"):
+                    try:
+                        src.close()
+                    except Exception:
+                        pass
                 self._done.set()
                 try:
                     self._queue.put_nowait(("eof", None))
@@ -2039,6 +2051,11 @@ class PerlaLivePTY:
                 instruct=cfg.tts.qwen3_instruct,
                 lang_code=cfg.tts.qwen3_lang,
                 idle_unload_seconds=cfg.tts.qwen3_idle_unload_seconds,
+                streaming_interval=cfg.tts.qwen3_streaming_interval,
+                dual_script_hinglish=cfg.tts.qwen3_dual_script_hinglish,
+                temperature=cfg.tts.qwen3_temperature,
+                top_p=cfg.tts.qwen3_top_p,
+                repetition_penalty=cfg.tts.qwen3_repetition_penalty,
             )
         if engine == "kokoro":
             return KokoroTTSEngine(
@@ -5064,6 +5081,7 @@ class PerlaLivePTY:
                                         use_lookahead
                                         and idx + 1 < len(chunks)
                                         and getattr(tts_engine, "is_loaded", True)
+                                        and getattr(tts_engine, "supports_concurrent_prefetch", True)
                                         and not _turn_aborted()
                                     ):
                                         n_rate, n_pitch = self._resolve_clause_prosody(chunks[idx + 1])
@@ -5099,18 +5117,25 @@ class PerlaLivePTY:
                                                 pitch=p,
                                             )
                                         )
-                                        for samples, sr in src:
-                                            if _turn_aborted():
-                                                if pre_stream is not None:
-                                                    pre_stream.cancel()
-                                                return
-                                            arr = np.asarray(samples)
-                                            if arr.size > 0:
-                                                chunk_produced_audio = True
-                                                if record_latency and not first_audio_recorded:
-                                                    first_audio_recorded = True
-                                                    self._record_turn_latency(tts_t0)
-                                            yield samples, sr
+                                        try:
+                                            for samples, sr in src:
+                                                if _turn_aborted():
+                                                    if pre_stream is not None:
+                                                        pre_stream.cancel()
+                                                    return
+                                                arr = np.asarray(samples)
+                                                if arr.size > 0:
+                                                    chunk_produced_audio = True
+                                                    if record_latency and not first_audio_recorded:
+                                                        first_audio_recorded = True
+                                                        self._record_turn_latency(tts_t0)
+                                                yield samples, sr
+                                        finally:
+                                            if hasattr(src, "close"):
+                                                try:
+                                                    src.close()
+                                                except Exception:
+                                                    pass
 
                                     if turn_stream is not None:
                                         ok = turn_stream.feed_clause(
@@ -5182,20 +5207,28 @@ class PerlaLivePTY:
                                 p: Optional[str] = c_pitch,
                             ):
                                 nonlocal first_audio_recorded, chunk_produced_audio
-                                for samples, sr in _iter_tts_stream(
+                                src = _iter_tts_stream(
                                     tts_engine,
                                     sentence,
                                     cancel_event=self._barge_in_event,
                                     rate=r,
                                     pitch=p,
-                                ):
-                                    arr = np.asarray(samples)
-                                    if arr.size > 0:
-                                        chunk_produced_audio = True
-                                        if record_latency and not first_audio_recorded:
-                                            first_audio_recorded = True
-                                            self._record_turn_latency(tts_t0)
-                                    yield samples, sr
+                                )
+                                try:
+                                    for samples, sr in src:
+                                        arr = np.asarray(samples)
+                                        if arr.size > 0:
+                                            chunk_produced_audio = True
+                                            if record_latency and not first_audio_recorded:
+                                                first_audio_recorded = True
+                                                self._record_turn_latency(tts_t0)
+                                        yield samples, sr
+                                finally:
+                                    if hasattr(src, "close"):
+                                        try:
+                                            src.close()
+                                        except Exception:
+                                            pass
 
                             ok = self.playback.play_pcm_stream(
                                 _wrapped_chunks(),
@@ -5480,14 +5513,21 @@ class PerlaLivePTY:
                                     pitch=eff_pitch,
                                 )
                             )
-                            for samples, sr in src:
-                                if _is_superseded():
-                                    return
-                                arr = np.asarray(samples)
-                                if arr.size > 0:
-                                    produced_audio = True
-                                    _record_first_audio_latency()
-                                yield samples, sr
+                            try:
+                                for samples, sr in src:
+                                    if _is_superseded():
+                                        return
+                                    arr = np.asarray(samples)
+                                    if arr.size > 0:
+                                        produced_audio = True
+                                        _record_first_audio_latency()
+                                    yield samples, sr
+                            finally:
+                                if hasattr(src, "close"):
+                                    try:
+                                        src.close()
+                                    except Exception:
+                                        pass
 
                         if usable_turn_stream is not None and not getattr(
                             usable_turn_stream, "is_aborted", lambda: False
@@ -5738,6 +5778,7 @@ class PerlaLivePTY:
                                             eng_pre is not None
                                             and hasattr(eng_pre, "synthesize_stream")
                                             and getattr(eng_pre, "is_loaded", True)
+                                            and getattr(eng_pre, "supports_concurrent_prefetch", True)
                                             and nxt_clean
                                         ):
                                             cur_gen = active_turn_gen

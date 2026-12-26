@@ -120,6 +120,14 @@ tts:
   qwen3_lang: "auto"
   # Auto-unload Qwen3-TTS MLX weights after N idle seconds (0 = keep warm in memory)
   qwen3_idle_unload_seconds: 0.0
+  # Progressive chunk streaming interval in seconds (~0.5s gives ~288ms TTFA on 4-bit MLX)
+  qwen3_streaming_interval: 0.5
+  # Opt-in invisible 1ms Roman-Hinglish -> Dual-Script pre-processor for clearer Hindi pronunciation
+  qwen3_dual_script_hinglish: false
+  # Cleaner Qwen3-TTS decoding defaults (set null to use mlx-audio model defaults)
+  qwen3_temperature: 0.6
+  qwen3_top_p: 0.85
+  qwen3_repetition_penalty: 1.08
   # Kokoro offline voice options: "af_heart" (female), "bf_emma" (British female), "bm_george" (male)
   voice: "af_heart"
   speed: 1.05
