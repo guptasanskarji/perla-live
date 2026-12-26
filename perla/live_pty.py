@@ -2572,27 +2572,57 @@ class PerlaLivePTY:
         *,
         mode: Optional[str] = None,
     ) -> None:
+        muted_ev = getattr(self, "_muted_event", None)
+        if state != "muted" and muted_ev is not None and muted_ev.is_set():
+            return
+
         lock = getattr(self, "_hud_reset_lock", None)
         gen = 0
         prev_timer: Optional[threading.Timer] = None
         if lock is not None:
             with lock:
+                if state != "muted" and muted_ev is not None and muted_ev.is_set():
+                    return
                 self._hud_state_gen = getattr(self, "_hud_state_gen", 0) + 1
                 gen = self._hud_state_gen
                 prev_timer = getattr(self, "_hud_reset_timer", None)
                 self._hud_reset_timer = None
+                if mode is not None:
+                    self.hud.update(
+                        state=state,
+                        title=title,
+                        subtitle=subtitle,
+                        backend=self.backend,
+                        mode=mode,
+                    )
+                else:
+                    self.hud.update(
+                        state=state,
+                        title=title,
+                        subtitle=subtitle,
+                        backend=self.backend,
+                    )
+        else:
+            if mode is not None:
+                self.hud.update(
+                    state=state,
+                    title=title,
+                    subtitle=subtitle,
+                    backend=self.backend,
+                    mode=mode,
+                )
+            else:
+                self.hud.update(
+                    state=state,
+                    title=title,
+                    subtitle=subtitle,
+                    backend=self.backend,
+                )
         if prev_timer is not None:
             try:
                 prev_timer.cancel()
             except Exception:
                 pass
-
-        if mode is not None:
-            self.hud.update(
-                state=state, title=title, subtitle=subtitle, backend=self.backend, mode=mode
-            )
-        else:
-            self.hud.update(state=state, title=title, subtitle=subtitle, backend=self.backend)
 
         reset_sec = float(getattr(self, "_hud_action_reset_sec", 0.0) or 0.0)
         if state == "action" and lock is not None and reset_sec > 0.0:
@@ -3012,6 +3042,8 @@ class PerlaLivePTY:
             self._clear_inflight_query()
             self._consecutive_empty_follow_ups = 0
             self._follow_up_event.clear()
+            self._ptt_event.clear()
+            self._dictate_event.clear()
             self._barge_in_audio = None
             self._speech_gen += 1
             self._barge_in_event.set()
@@ -7069,6 +7101,9 @@ class PerlaLivePTY:
             if not recorded:
                 return None
 
+            if self._muted_event.is_set():
+                return None
+
             audio = np.concatenate(recorded)
             # Final Silero VAD utterance check so non-speech noise never reaches STT
             if cfg.conversation.vad_enabled and self.vad.is_loaded:
@@ -7397,6 +7432,9 @@ class PerlaLivePTY:
                         hud_title="Perla · Dictating",
                     )
                     self._dictate_stop_event.clear()
+                    if self._muted_event.is_set():
+                        self.dictation.cancel()
+                        continue
                     if audio is None:
                         self.dictation.cancel()
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥D dictate')
@@ -7404,6 +7442,9 @@ class PerlaLivePTY:
                     preview = self._last_stream_final
                     self._hud("processing", "Perla · Polishing Dictation...", "Formatting for active app...")
                     raw_text = self._transcribe_utterance(audio, sample_rate=sr, stream_final=preview)
+                    if self._muted_event.is_set():
+                        self.dictation.cancel()
+                        continue
                     if not raw_text:
                         self.dictation.cancel()
                         self._hud("action", "Perla · Dictation Empty", "Kuch sunai nahi diya")
@@ -7451,6 +7492,8 @@ class PerlaLivePTY:
                         wait_timeout=conv_cfg.initial_timeout,
                         silence_duration=conv_cfg.silence_duration,
                     )
+                    if self._muted_event.is_set():
+                        continue
                     if audio is None:
                         logger.warning("Dropped utterance (%s)", "ptt_no_speech_recorded")
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
@@ -7461,6 +7504,8 @@ class PerlaLivePTY:
                     stt_t0 = time.monotonic()
                     query = self._transcribe_utterance(audio, sample_rate=sr, stream_final=preview)
                     stt_ms = fin_ms + (time.monotonic() - stt_t0) * 1000.0
+                    if self._muted_event.is_set():
+                        continue
                     if not query:
                         logger.warning(
                             "Dropped utterance (%s)",
@@ -7503,6 +7548,8 @@ class PerlaLivePTY:
                         initial_chunks=barge_chunks,
                     )
                     self._follow_up_event.clear()
+                    if self._muted_event.is_set():
+                        continue
                     if audio is None:
                         self._consecutive_empty_follow_ups += 1
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
@@ -7511,12 +7558,16 @@ class PerlaLivePTY:
                         self._consecutive_empty_follow_ups += 1
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
                         continue
+                    if self._muted_event.is_set():
+                        continue
                     preview = self._last_stream_final
                     fin_ms = self._last_stream_finalize_ms or 0.0
                     self._hud("processing", "Perla · Transcribing...", preview or "Typing your prompt...")
                     stt_t0 = time.monotonic()
                     text = self._transcribe_utterance(audio, sample_rate=sr, stream_final=preview)
                     stt_ms = fin_ms + (time.monotonic() - stt_t0) * 1000.0
+                    if self._muted_event.is_set():
+                        continue
                     if not text:
                         self._consecutive_empty_follow_ups += 1
                         logger.warning(
@@ -7630,11 +7681,15 @@ class PerlaLivePTY:
                             initial_chunks=handoff_pre_roll,
                             patient_mode=True,
                         )
+                        if self._muted_event.is_set():
+                            continue
                         if audio is None:
                             continue
                         if not self._check_owner_voiceprint(
                             audio, sr, context="inflight_continuation"
                         ):
+                            continue
+                        if self._muted_event.is_set():
                             continue
                         preview = self._last_stream_final
                         fin_ms = self._last_stream_finalize_ms or 0.0
@@ -7648,6 +7703,8 @@ class PerlaLivePTY:
                             audio, sample_rate=sr, stream_final=preview
                         )
                         query_stt_ms = fin_ms + (time.monotonic() - stt_t0) * 1000.0
+                        if self._muted_event.is_set():
+                            continue
                         if not query:
                             self._restore_inflight_hud()
                             continue
@@ -7778,6 +7835,8 @@ class PerlaLivePTY:
                         silence_duration=conv_cfg.silence_duration,
                         pre_roll_chunks=handoff_pre_roll,
                     )
+                    if self._muted_event.is_set():
+                        continue
                     if audio is None:
                         logger.warning("Dropped utterance (%s)", "kws_post_wake_no_speech")
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
@@ -7785,12 +7844,16 @@ class PerlaLivePTY:
                     if not self._check_owner_voiceprint(audio, sr, context="kws_wake"):
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
                         continue
+                    if self._muted_event.is_set():
+                        continue
                     preview = self._last_stream_final
                     fin_ms = self._last_stream_finalize_ms or 0.0
                     self._hud("processing", "Perla · Transcribing...", preview or "Typing your prompt...")
                     stt_t0 = time.monotonic()
                     query = self._transcribe_utterance(audio, sample_rate=sr, stream_final=preview)
                     query_stt_ms = fin_ms + (time.monotonic() - stt_t0) * 1000.0
+                    if self._muted_event.is_set():
+                        continue
                     if not query:
                         if not self._muted_event.is_set():
                             self._hud("action", "Perla · Didn't catch that", "Dobara bol do...")
@@ -7851,6 +7914,8 @@ class PerlaLivePTY:
                 stt_t0 = time.monotonic()
                 text = self.stt.transcribe(audio, sample_rate=sr, fast_wake=True)
                 wake_stt_ms = (time.monotonic() - stt_t0) * 1000.0
+                if self._muted_event.is_set():
+                    continue
                 if not text:
                     logger.warning("Dropped utterance (%s)", f"wake_empty_stt stt_ms={int(wake_stt_ms)}")
                     if wake_stt_ms > 400:
@@ -7921,6 +7986,8 @@ class PerlaLivePTY:
                         audio, sample_rate=sr, fast_remainder=remainder
                     )
                     wake_stt_ms += extra_ms
+                    if self._muted_event.is_set():
+                        continue
                     if refined_remainder != remainder and self._handle_quick_command(refined_remainder):
                         continue
                     self._dispatch_user_query(refined_remainder, stt_ms=wake_stt_ms)
@@ -7937,6 +8004,8 @@ class PerlaLivePTY:
                         wait_timeout=conv_cfg.initial_timeout,
                         silence_duration=conv_cfg.silence_duration,
                     )
+                    if self._muted_event.is_set():
+                        continue
                     if audio is None:
                         logger.warning("Dropped utterance (%s)", "post_wake_no_speech_recorded")
                         self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}" · ⌥Space talk')
@@ -7947,6 +8016,8 @@ class PerlaLivePTY:
                     stt_t0 = time.monotonic()
                     query = self._transcribe_utterance(audio, sample_rate=sr, stream_final=preview)
                     query_stt_ms = fin_ms + (time.monotonic() - stt_t0) * 1000.0
+                    if self._muted_event.is_set():
+                        continue
                     if not query:
                         logger.warning(
                             "Dropped utterance (%s)",
