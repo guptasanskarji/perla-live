@@ -428,6 +428,161 @@ def apply_tts_pronunciation_lexicon(
     return _WHITESPACE_RE.sub(" ", out).strip()
 
 
+# Speech entity normalizer (currency, units, 24h times, Big-O, versions, tech jargon)
+_ENTITY_PROTECTED_SPAN_RE = re.compile(
+    r"https?://\S+"
+    r"|www\.\S+"
+    r"|(?<!\S)[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+    r"|(?<![A-Za-z0-9_./])(?:~/|\.\.?/|/)[\w./-]+"
+)
+_ENTITY_SPACED_ARROW_RE = re.compile(r"\s+->\s+")
+_ENTITY_BIG_O_RE = re.compile(r"\bO\(([^()]{1,24})\)")
+_ENTITY_BIG_O_ATOM = r"(?:[A-Za-z]|\d+)"
+_ENTITY_BIG_O_TERM = (
+    rf"(?:log\s+){{0,2}}{_ENTITY_BIG_O_ATOM}(?:\s*\^\s*{_ENTITY_BIG_O_ATOM})?"
+)
+_ENTITY_BIG_O_INNER_VALID_RE = re.compile(
+    rf"^{_ENTITY_BIG_O_TERM}(?:(?:\s*[+\-*/]\s*|\s+){_ENTITY_BIG_O_TERM})*$"
+)
+_ENTITY_NUM_PATTERN = r"(?:\d{1,3}(?:,\d{2,3})*,\d{3}|\d+)(?:\.\d+)?"
+_ENTITY_RUPEE_RE = re.compile(rf"₹\s*({_ENTITY_NUM_PATTERN})\b")
+_ENTITY_DOLLAR_RE = re.compile(rf"(?<![A-Za-z0-9_])\$({_ENTITY_NUM_PATTERN})\b")
+_ENTITY_PERCENT_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.,])({_ENTITY_NUM_PATTERN})\s*%(?!\w)"
+)
+_ENTITY_UNIT_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.,])({_ENTITY_NUM_PATTERN})\s*(ms|khz|mhz|ghz|hz|kb|mb|gb|tb)\b",
+    flags=re.IGNORECASE,
+)
+_ENTITY_UNIT_NAMES: dict[str, tuple[str, str]] = {
+    "ms": ("millisecond", "milliseconds"),
+    "khz": ("kilohertz", "kilohertz"),
+    "mhz": ("megahertz", "megahertz"),
+    "ghz": ("gigahertz", "gigahertz"),
+    "hz": ("hertz", "hertz"),
+    "kb": ("kilobyte", "kilobytes"),
+    "mb": ("megabyte", "megabytes"),
+    "gb": ("gigabyte", "gigabytes"),
+    "tb": ("terabyte", "terabytes"),
+}
+_ENTITY_TIME_24H_RE = re.compile(
+    r"(?<![0-9.:/])(\d{2}):(\d{2})(?!\s*(?:AM|PM|am|pm)\b|[:0-9]|\.\d)"
+)
+_ENTITY_VERSION_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])[vV](\d+(?:\.\d+)*)(?![A-Za-z0-9_-]|\.\w)"
+)
+_SPEECH_ENTITY_TECH_LEXICON: dict[str, str] = {
+    "nginx": "engine-x",
+    "kubectl": "kube-control",
+    "pypi": "pie P I",
+    "deque": "deck",
+    "tmux": "tee-mux",
+    "bf16": "B F 16",
+    "fp16": "F P 16",
+    "fp32": "F P 32",
+}
+_SPEECH_ENTITY_TECH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])\b("
+    + "|".join(sorted(_SPEECH_ENTITY_TECH_LEXICON.keys(), key=len, reverse=True))
+    + r")\b(?![A-Za-z0-9_-]|\.[A-Za-z0-9])",
+    flags=re.IGNORECASE,
+)
+
+
+def _replace_big_o(match: re.Match[str]) -> str:
+    inner = _WHITESPACE_RE.sub(" ", match.group(1)).strip()
+    if not inner or not _ENTITY_BIG_O_INNER_VALID_RE.fullmatch(inner):
+        return match.group(0)
+    spoken = re.sub(r"\s*\^\s*2\b", " squared", inner)
+    spoken = re.sub(r"\s*\^\s*3\b", " cubed", spoken)
+    spoken = re.sub(r"\s*\^\s*([A-Za-z0-9]+)", r" to the \1", spoken)
+    spoken = re.sub(r"\s*\+\s*", " plus ", spoken)
+    spoken = re.sub(r"\s*\*\s*", " times ", spoken)
+    spoken = _WHITESPACE_RE.sub(" ", spoken).strip()
+    return f"O of {spoken}"
+
+
+def _replace_rupee(match: re.Match[str]) -> str:
+    num = match.group(1).replace(",", "")
+    unit = "rupee" if num == "1" else "rupees"
+    return f"{num} {unit}"
+
+
+def _replace_dollar(match: re.Match[str]) -> str:
+    num = match.group(1).replace(",", "")
+    unit = "dollar" if num == "1" else "dollars"
+    return f"{num} {unit}"
+
+
+def _replace_unit(match: re.Match[str]) -> str:
+    num = match.group(1)
+    raw_unit = match.group(2).lower()
+    singular, plural = _ENTITY_UNIT_NAMES[raw_unit]
+    unit = singular if num == "1" else plural
+    return f"{num} {unit}"
+
+
+def _replace_time_24h(match: re.Match[str]) -> str:
+    hour = int(match.group(1))
+    minute = int(match.group(2))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return match.group(0)
+    mm = match.group(2)
+    if hour == 0:
+        return f"12:{mm} AM"
+    if hour < 12:
+        return f"{hour}:{mm} AM"
+    if hour == 12:
+        return f"12:{mm} PM"
+    return f"{hour - 12}:{mm} PM"
+
+
+def _replace_version(match: re.Match[str]) -> str:
+    ver = match.group(1).replace(".", " point ")
+    return f"version {ver}"
+
+
+def _normalize_speech_entities_plain(segment: str) -> str:
+    if not segment:
+        return segment
+    out = _ENTITY_SPACED_ARROW_RE.sub(" to ", segment)
+    out = _ENTITY_BIG_O_RE.sub(_replace_big_o, out)
+    out = _ENTITY_RUPEE_RE.sub(_replace_rupee, out)
+    out = _ENTITY_DOLLAR_RE.sub(_replace_dollar, out)
+    out = _ENTITY_PERCENT_RE.sub(r"\1 percent", out)
+    out = _ENTITY_UNIT_RE.sub(_replace_unit, out)
+    out = _ENTITY_TIME_24H_RE.sub(_replace_time_24h, out)
+    out = _ENTITY_VERSION_RE.sub(_replace_version, out)
+    out = _SPEECH_ENTITY_TECH_RE.sub(
+        lambda m: _SPEECH_ENTITY_TECH_LEXICON[m.group(0).lower()],
+        out,
+    )
+    return out
+
+
+def normalize_speech_entities(text: str) -> str:
+    """Normalize currency, units, 24h times, Big-O, versions, arrows, and tech jargon for TTS.
+
+    Pure-Python, deterministic, and idempotent. Preserves URLs, emails, and
+    filesystem paths verbatim. Intended strictly for spoken TTS input (never
+    console captions).
+    """
+    if not text:
+        return ""
+
+    out_parts: list[str] = []
+    cursor = 0
+    for match in _ENTITY_PROTECTED_SPAN_RE.finditer(text):
+        start, end = match.span()
+        if start > cursor:
+            out_parts.append(_normalize_speech_entities_plain(text[cursor:start]))
+        out_parts.append(match.group(0))
+        cursor = end
+    if cursor < len(text):
+        out_parts.append(_normalize_speech_entities_plain(text[cursor:]))
+    return "".join(out_parts)
+
+
 def clean_for_speech(text: str, *, apply_lexicon: bool = False) -> str:
     """Strip markdown formatting, code blocks, UUIDs, and URLs so TTS reads cleanly.
 

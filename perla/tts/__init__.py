@@ -22,6 +22,7 @@ from perla.tts.text_cleaner import (
     classify_speech_prosody,
     clean_for_speech,
     condense_for_speech,
+    normalize_speech_entities,
     split_sentences,
 )
 
@@ -75,6 +76,7 @@ __all__ = [
     "classify_speech_prosody",
     "clean_for_speech",
     "condense_for_speech",
+    "normalize_speech_entities",
     "parse_persona_command",
     "resolve_sarvam_api_key",
     "split_sentences",

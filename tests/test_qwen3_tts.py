@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 import types
 from typing import Any
 
@@ -17,6 +18,7 @@ from perla.tts.qwen3_tts import (
     Qwen3TTSEngine,
     roman_hinglish_to_dual_script,
 )
+from perla.tts.text_cleaner import normalize_speech_entities
 
 
 def _patch_clear_cache(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
@@ -580,7 +582,7 @@ class TestRomanHinglishDualScript:
             "There is zero lag in the audio stream.",
             "Open the door please.",
             "We need the bare minimum setup for bare metal.",
-            "This is a mere 5ms overhead.",
+            "This is a mere 5 seconds overhead.",
             "Go the extra mile for this feature.",
             "It targets a niche market.",
             "I ate a banana for breakfast.",
@@ -704,3 +706,377 @@ class TestRomanHinglishDualScript:
         assert seen_texts[-1] == "नमस्ते Aarav, आज Python code check करते हैं."
         for record in caplog.records:
             assert not any("\u0900" <= ch <= "\u097f" for ch in record.getMessage())
+
+    def test_tier1_homographs_hindi_vs_english_contexts(self) -> None:
+        # 1. "use" -> "उसे" (Hindi pronoun) vs English "use"
+        assert roman_hinglish_to_dual_script("Main abhi use band karwa rahi hoon") == (
+            "मैं अभी उसे band karwa रही हूँ"
+        )
+        assert roman_hinglish_to_dual_script("use bhej do") == "उसे भेज दो"
+        assert roman_hinglish_to_dual_script("use check kar lo") == "उसे check कर लो"
+        assert roman_hinglish_to_dual_script("Main Python use kar raha hoon") == (
+            "मैं Python use कर रहा हूँ"
+        )
+        assert roman_hinglish_to_dual_script("Python use kar lo yaar") == "Python use कर लो यार"
+        assert roman_hinglish_to_dual_script("Iska use case kya hai?") == "इसका use case क्या है?"
+        assert roman_hinglish_to_dual_script("Please use Docker for this.") == (
+            "Please use Docker for this."
+        )
+        assert roman_hinglish_to_dual_script("How to use LoRA in MLX?") == (
+            "How to use LoRA in MLX?"
+        )
+
+        # 2. "the" -> "थे" (Hindi past plural) vs English "the"
+        assert roman_hinglish_to_dual_script("hum log kar rahe the") == "हम लोग कर रहे थे"
+        assert roman_hinglish_to_dual_script("wo aaye the") == "वो आए थे"
+        assert roman_hinglish_to_dual_script("check the server") == "check the server"
+        assert roman_hinglish_to_dual_script("Yaar check the server abhi") == (
+            "यार check the server अभी"
+        )
+
+        # 3. "do" -> "दो" (Hindi verb/number) vs English "do"
+        assert roman_hinglish_to_dual_script("kar do") == "कर दो"
+        assert roman_hinglish_to_dual_script("Isko fix do yaar") == "इसको fix दो यार"
+        assert roman_hinglish_to_dual_script("Bas do minute ruko") == "बस दो minute रुको"
+        assert roman_hinglish_to_dual_script("do research") == "do research"
+        assert roman_hinglish_to_dual_script("Yaar please do research") == (
+            "यार please do research"
+        )
+        assert roman_hinglish_to_dual_script("Yaar how do you fix this?") == (
+            "यार how do you fix this?"
+        )
+
+        # 4. "to" -> "तो" (Hindi particle) vs English "to"
+        assert roman_hinglish_to_dual_script("agar error aaye to batao") == (
+            "अगर error आए तो बताओ"
+        )
+        assert roman_hinglish_to_dual_script("wo to theek hai") == "वो तो ठीक है"
+        assert roman_hinglish_to_dual_script("to chalo start karein") == "तो चलो start karein"
+        assert roman_hinglish_to_dual_script("go to sleep") == "go to sleep"
+        assert roman_hinglish_to_dual_script("Yaar switch to Claude kar lo") == (
+            "यार switch to Claude कर लो"
+        )
+        assert roman_hinglish_to_dual_script("Isko upload to Hugging Face kar do") == (
+            "इसको upload to Hugging Face कर दो"
+        )
+        assert roman_hinglish_to_dual_script("Yaar how to use Python batao") == (
+            "यार how to use Python बताओ"
+        )
+
+        # 5. "me" -> "में" (Hindi postposition) vs English "me"
+        assert roman_hinglish_to_dual_script("code me bug hai") == "code में bug है"
+        assert roman_hinglish_to_dual_script("terminal me check karo") == "terminal में check करो"
+        assert roman_hinglish_to_dual_script("tell me") == "tell me"
+        assert roman_hinglish_to_dual_script("Yaar tell me kya hua") == "यार tell me क्या hua"
+        assert roman_hinglish_to_dual_script("Help me please yaar") == "Help me please यार"
+        assert roman_hinglish_to_dual_script("Let me know jab ready hai") == (
+            "Let me know जब ready है"
+        )
+        assert roman_hinglish_to_dual_script("For me yeh theek hai") == "For me यह ठीक है"
+
+        # 6. "is" -> "इस" (Hindi demonstrative) vs English "is"
+        assert roman_hinglish_to_dual_script("is file me error hai") == "इस file में error है"
+        assert roman_hinglish_to_dual_script("is baar perfect hoga") == "इस बार perfect होगा"
+        assert roman_hinglish_to_dual_script("this is ready") == "this is ready"
+        assert roman_hinglish_to_dual_script("Perla is running") == "Perla is running"
+        assert roman_hinglish_to_dual_script("what is LoRA") == "what is LoRA"
+        assert roman_hinglish_to_dual_script("Yaar what is LoRA batao") == (
+            "यार what is LoRA बताओ"
+        )
+
+        # 7. "in" -> "इन" (Hindi plural demonstrative) vs English "in"
+        assert roman_hinglish_to_dual_script("in sabko fix kar do") == "इन सबको fix कर दो"
+        assert roman_hinglish_to_dual_script("in dono me kya farq hai") == (
+            "इन dono में क्या farq है"
+        )
+        assert roman_hinglish_to_dual_script("in Python code likho") == "in Python code लिखो"
+        assert roman_hinglish_to_dual_script("in background chal raha hai") == (
+            "in background चल रहा है"
+        )
+        assert roman_hinglish_to_dual_script("in the terminal check karo") == (
+            "in the terminal check करो"
+        )
+
+        # 8. "or" -> "और" (Hindi conjunction) vs English "or"
+        assert roman_hinglish_to_dual_script("or kuch batao") == "और कुछ बताओ"
+        assert roman_hinglish_to_dual_script("or phir kya hoga") == "और फिर क्या होगा"
+        assert roman_hinglish_to_dual_script("or bhi options hain") == "और भी options हैं"
+        assert roman_hinglish_to_dual_script("or achha lagega") == "और अच्छा lagega"
+        assert roman_hinglish_to_dual_script("yes or no") == "yes or no"
+        assert roman_hinglish_to_dual_script("Yaar yes or no batao") == "यार yes or no बताओ"
+        assert roman_hinglish_to_dual_script("4-bit or 8-bit chahiye") == "4-bit or 8-bit चाहिए"
+
+        # 9. "are" -> "अरे" (Hindi interjection) vs English "are"
+        assert roman_hinglish_to_dual_script("are yaar") == "अरे यार"
+        assert roman_hinglish_to_dual_script("are waah") == "अरे वाह"
+        assert roman_hinglish_to_dual_script("tests are passing") == "tests are passing"
+        assert roman_hinglish_to_dual_script("we are ready") == "we are ready"
+        assert roman_hinglish_to_dual_script("Bhai tests are passing abhi") == (
+            "भाई tests are passing अभी"
+        )
+
+        # 10. "he" -> "ही" (Hindi emphatic) vs English "he"
+        assert roman_hinglish_to_dual_script("ek he baar me") == "एक ही बार में"
+        assert roman_hinglish_to_dual_script("he said") == "he said"
+        assert roman_hinglish_to_dual_script("he is ready") == "he is ready"
+        assert roman_hinglish_to_dual_script("Yaar he said ki ready hai") == (
+            "यार he said की ready है"
+        )
+
+        # 11. "us" -> "उस" (Hindi demonstrative) vs English "us"
+        assert roman_hinglish_to_dual_script("us file me error hai") == "उस file में error है"
+        assert roman_hinglish_to_dual_script("us ke liye") == "उस के लिए"
+        assert roman_hinglish_to_dual_script("tell us yaar") == "tell us यार"
+        assert roman_hinglish_to_dual_script("for us time kam hai") == "for us time कम है"
+        assert roman_hinglish_to_dual_script("US server ready hai") == "US server ready है"
+
+        # 12. "un" -> "उन" (Hindi plural demonstrative) vs English/acronym "UN"
+        assert roman_hinglish_to_dual_script("un sabko bhej do") == "उन सबको भेज दो"
+        assert roman_hinglish_to_dual_script("un logon ke liye") == "उन logon के लिए"
+        assert roman_hinglish_to_dual_script("UN report aa gayi") == "UN report aa गई"
+
+    def test_tier2_homographs_hindi_vs_english_collocations(self) -> None:
+        # Hindi contexts -> Devanagari
+        assert roman_hinglish_to_dual_script("sab log aa gaye") == "सब लोग aa गए"
+        assert roman_hinglish_to_dual_script("ek bar try karo") == "एक बार try करो"
+        assert roman_hinglish_to_dual_script("bhool mat jana") == "भूल मत जाना"
+        assert roman_hinglish_to_dual_script("kaam ban gaya") == "काम बन गया"
+        assert roman_hinglish_to_dual_script("meri baat sun bhai") == "मेरी बात सुन भाई"
+        assert roman_hinglish_to_dual_script("thodi der bad milte hain") == (
+            "थोड़ी देर बाद मिलते हैं"
+        )
+        assert roman_hinglish_to_dual_script("bus karo yaar") == "बस करो यार"
+        assert roman_hinglish_to_dual_script("mera man nahi hai") == "मेरा मन नहीं है"
+        assert roman_hinglish_to_dual_script("mere pass time nahi hai") == (
+            "मेरे पास time नहीं है"
+        )
+        assert roman_hinglish_to_dual_script("char baje milte hain") == "चार बजे मिलते हैं"
+        assert roman_hinglish_to_dual_script("ab age kya karna hai") == "अब आगे क्या करना है"
+        assert roman_hinglish_to_dual_script("main so raha hoon") == "मैं सो रहा हूँ"
+        assert roman_hinglish_to_dual_script("sahi bat hai") == "सही बात है"
+        assert roman_hinglish_to_dual_script("kal rat bahut der ho gayi") == (
+            "कल रात बहुत देर हो गई"
+        )
+        assert roman_hinglish_to_dual_script("sat baje milte hain") == "सात बजे मिलते हैं"
+        assert roman_hinglish_to_dual_script("mera sir dard kar raha hai") == (
+            "मेरा सिर dard कर रहा है"
+        )
+
+        # English & tech collocations inside Hinglish clauses -> stay Latin English!
+        english_collocations = [
+            ("error log check karo", "log", "लोग"),
+            ("log file open karo", "log", "लोग"),
+            ("git log dekho", "log", "लोग"),
+            ("console log hata do", "log", "लोग"),
+            ("log in kar lo", "log", "लोग"),
+            ("progress bar atak gaya", "bar", "बार"),
+            ("status bar check karo", "bar", "बार"),
+            ("menu bar hide ho gaya", "bar", "बार"),
+            ("search bar open karo", "bar", "बार"),
+            ("yoga mat rakh do", "mat", "मत"),
+            ("door mat saaf karo", "mat", "मत"),
+            ("account ban ho gaya", "ban", "बन"),
+            ("Aaj sun shine bahut tez hai", "sun", "सुन"),
+            ("The sun bahut bright hai", "sun", "सुन"),
+            ("bad request error aa raha hai", "bad", "बाद"),
+            ("Yeh not bad hai yaar", "bad", "बाद"),
+            ("Itna so bad lag raha hai", "bad", "बाद"),
+            ("bus stop par milte hain", "bus", "बस"),
+            ("good man hai wo", "man", "मन"),
+            ("old man bol rahe the", "man", "मन"),
+            ("tests pass ho gaye", "pass", "पास"),
+            ("Yeh arg pass karo", "pass", "पास"),
+            ("single pass me ho jayega", "pass", "पास"),
+            ("all pass ho gaye", "pass", "पास"),
+            ("char array use karo", "char", "चार"),
+            ("char pointer pass karna hai", "char", "चार"),
+            ("your age kya hai", "age", "आगे"),
+            ("old age me", "age", "आगे"),
+            ("my age 25 hai", "age", "आगे"),
+            ("Yeh model so fast hai", "so", "सो"),
+            ("So good lag raha hai", "so", "सो"),
+            ("So we can test kar sakte hain", "so", "सो"),
+            ("cricket bat le aao", "bat", "बात"),
+            ("rat race se bahar niklo", "rat", "रात"),
+            ("Main quietly sat down ho gaya", "sat", "सात"),
+            ("yes sir kar deta hoon", "sir", "सिर"),
+            ("thank you sir bahut madad mili", "sir", "सिर"),
+            ("hello sir kaise ho", "sir", "सिर"),
+        ]
+        for phrase, eng_word, dev_word in english_collocations:
+            out = roman_hinglish_to_dual_script(phrase)
+            assert dev_word not in out, (
+                f"Unexpectedly converted {eng_word!r} in {phrase!r} -> {out!r}"
+            )
+            assert eng_word in out.lower(), (
+                f"Missing {eng_word!r} in {phrase!r} -> {out!r}"
+            )
+
+    def test_p1_and_p2_regression_edge_cases(self) -> None:
+        # P1 #1: Numeric ranges at clause boundaries keep English "to" (never "तो")
+        assert roman_hinglish_to_dual_script("100 -> 50 ho gaya") == "100 to 50 हो गया"
+        assert roman_hinglish_to_dual_script("5 -> 10 baje tak") == "5 to 10 बजे तक"
+        assert roman_hinglish_to_dual_script("Aaj 10 -> 20") == "आज 10 to 20"
+
+        # P1 #6: Digit-flanked ':' and '.' do not split clauses or lose leading Hindi context
+        assert roman_hinglish_to_dual_script("Main 14:30 par free hoon") == (
+            "मैं 2:30 PM पर free हूँ"
+        )
+        assert roman_hinglish_to_dual_script("Kal 14:30 par milte hain") == (
+            "कल 2:30 PM पर मिलते हैं"
+        )
+        assert roman_hinglish_to_dual_script("Hum 1.5 GB model download kar rahe hain") == (
+            "हम 1.5 gigabytes model download कर रहे हैं"
+        )
+        assert roman_hinglish_to_dual_script("Wo 99.5% ready hai") == "वो 99.5 percent ready है"
+
+        # P2 #7: Already-Devanagari input still runs speech entity normalization
+        assert roman_hinglish_to_dual_script("आज 14:30 पर meeting है") == (
+            "आज 2:30 PM पर meeting है"
+        )
+        assert roman_hinglish_to_dual_script("यह 243ms लेता है") == (
+            "यह 243 milliseconds लेता है"
+        )
+
+        # P2 #8: Additional high-frequency mixed-Hinglish collocation guards
+        assert roman_hinglish_to_dual_script("Python use mat karo") == "Python use मत करो"
+        assert roman_hinglish_to_dual_script("GPU memory use kam hai") == (
+            "GPU memory use कम है"
+        )
+        assert roman_hinglish_to_dual_script("Yaar it is me, daro mat") == (
+            "यार it is me, daro मत"
+        )
+        assert roman_hinglish_to_dual_script("Bhai me too aa raha hoon") == (
+            "भाई me too aa रहा हूँ"
+        )
+        assert roman_hinglish_to_dual_script("Mujhe DM me kar dena yaar") == (
+            "मुझे DM me कर देना यार"
+        )
+        assert roman_hinglish_to_dual_script("Yaar tag me kar do") == "यार tag me कर दो"
+        assert roman_hinglish_to_dual_script("Please contact us abhi") == (
+            "Please contact us अभी"
+        )
+        assert roman_hinglish_to_dual_script("Yeh pass or fail test hai") == (
+            "यह pass or fail test है"
+        )
+        assert roman_hinglish_to_dual_script("Good morning sir kaise ho") == (
+            "Good morning sir कैसे हो"
+        )
+        assert roman_hinglish_to_dual_script("Cache age zyada ho gaya") == (
+            "Cache age ज़्यादा हो गया"
+        )
+        assert roman_hinglish_to_dual_script("Iska bad UX lag raha hai") == (
+            "इसका bad UX लग रहा है"
+        )
+        assert roman_hinglish_to_dual_script("Come on man chalo chalte hain") == (
+            "Come on man चलो चलते हैं"
+        )
+        assert roman_hinglish_to_dual_script("Sat Sun off hai yaar") == (
+            "Sat Sun off है यार"
+        )
+
+
+class TestSpeechEntityNormalization:
+    def test_currency_units_times_big_o_versions_and_tech_jargon(self) -> None:
+        assert normalize_speech_entities("₹8,750") == "8750 rupees"
+        assert normalize_speech_entities("$20") == "20 dollars"
+        assert normalize_speech_entities("243ms") == "243 milliseconds"
+        assert normalize_speech_entities("243 ms") == "243 milliseconds"
+        assert normalize_speech_entities("442 MB") == "442 megabytes"
+        assert normalize_speech_entities("1.5 GB") == "1.5 gigabytes"
+        assert normalize_speech_entities("64 KB") == "64 kilobytes"
+        assert normalize_speech_entities("99.5%") == "99.5 percent"
+        assert normalize_speech_entities("16kHz") == "16 kilohertz"
+        assert normalize_speech_entities("24 kHz") == "24 kilohertz"
+
+        # 24-hour times & non-time safety guards (including sentence-final period)
+        assert normalize_speech_entities("14:30") == "2:30 PM"
+        assert normalize_speech_entities("At 14:30.") == "At 2:30 PM."
+        assert normalize_speech_entities("09:15") == "9:15 AM"
+        assert normalize_speech_entities("00:30") == "12:30 AM"
+        assert normalize_speech_entities("12:30") == "12:30 PM"
+        assert normalize_speech_entities("14:30.5") == "14:30.5"
+        assert normalize_speech_entities("127.0.0.1:7788") == "127.0.0.1:7788"
+        assert normalize_speech_entities("14:30:05") == "14:30:05"
+        assert normalize_speech_entities("ratio 1:2") == "ratio 1:2"
+
+        # Big-O notation (including generalized expressions)
+        assert normalize_speech_entities("O(log n)") == "O of log n"
+        assert normalize_speech_entities("O(n log n)") == "O of n log n"
+        assert normalize_speech_entities("O(k log k)") == "O of k log k"
+        assert normalize_speech_entities("O(m + n)") == "O of m plus n"
+        assert normalize_speech_entities("O(n^2)") == "O of n squared"
+        assert normalize_speech_entities("O(1)") == "O of 1"
+        assert normalize_speech_entities("O(n)") == "O of n"
+        assert normalize_speech_entities("O(hello)") == "O(hello)"
+        bad_big_o = "O(11111111111111111111111!)"
+        t_big_o = time.perf_counter()
+        assert normalize_speech_entities(bad_big_o) == bad_big_o
+        assert (time.perf_counter() - t_big_o) < 0.05
+
+        # Version numbers (and hex hash guard)
+        assert normalize_speech_entities("v3.12") == "version 3 point 12"
+        assert normalize_speech_entities("Perla v4.") == "Perla version 4."
+        assert normalize_speech_entities("commit a9v4f1c2") == "commit a9v4f1c2"
+
+        # Developer pronunciation lexicon
+        assert normalize_speech_entities("Nginx") == "engine-x"
+        assert normalize_speech_entities("kubectl") == "kube-control"
+        assert normalize_speech_entities("PyPI") == "pie P I"
+        assert normalize_speech_entities("deque") == "deck"
+        assert normalize_speech_entities("tmux") == "tee-mux"
+        assert normalize_speech_entities("BF16") == "B F 16"
+        assert normalize_speech_entities("fp16") == "F P 16"
+        assert normalize_speech_entities("fp32") == "F P 32"
+        assert normalize_speech_entities("daemon") == "daemon"
+
+        # Spaced arrow
+        assert normalize_speech_entities("86.40% -> 42.15%") == (
+            "86.40 percent to 42.15 percent"
+        )
+
+        # URLs, emails, and filesystem paths (including ~/...) stay untouched
+        for protected in (
+            "https://pypi.org/project/tmux/",
+            "https://example.com/api?t=14:30",
+            "/etc/nginx/nginx.conf",
+            "/usr/local/bin/kubectl",
+            "~/.perla/models/v3",
+            "~/projects/perla",
+        ):
+            assert normalize_speech_entities(protected) == protected
+
+        # ReDoS & malformed comma-list safety
+        assert normalize_speech_entities("1,2,3,4,5ms") == "1,2,3,4,5ms"
+        adversarial = "1," * 2000 + "x"
+        t0 = time.perf_counter()
+        assert normalize_speech_entities(adversarial) == adversarial
+        assert (time.perf_counter() - t0) < 0.05
+
+        # Idempotent
+        sample = (
+            "Nginx v3.12 at 14:30 takes 243ms (O(log n)) "
+            "for ₹8,750: 86.40% -> 42.15% in BF16."
+        )
+        once = normalize_speech_entities(sample)
+        assert normalize_speech_entities(once) == once
+
+    def test_dual_script_wires_speech_entities_before_devanagari(self) -> None:
+        assert roman_hinglish_to_dual_script("This is a mere 5ms overhead.") == (
+            "This is a mere 5 milliseconds overhead."
+        )
+        assert roman_hinglish_to_dual_script("Iska complexity O(log n) hai.") == (
+            "इसका complexity O of log n है."
+        )
+        assert roman_hinglish_to_dual_script("Iska complexity O(k log k) hai.") == (
+            "इसका complexity O of k log k है."
+        )
+        assert roman_hinglish_to_dual_script("Loss 86.40% -> 42.15% ho gaya.") == (
+            "Loss 86.40 percent to 42.15 percent हो गया."
+        )
+        assert roman_hinglish_to_dual_script("Nginx v3.12 server 14:30 par ready hai.") == (
+            "engine-x version 3 point 12 server 2:30 PM पर ready है."
+        )
+        assert roman_hinglish_to_dual_script("127.0.0.1:7788 par model chal raha hai.") == (
+            "127.0.0.1:7788 पर model चल रहा है."
+        )
