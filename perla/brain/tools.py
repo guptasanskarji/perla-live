@@ -66,6 +66,7 @@ class BrainToolRegistry:
         delegate_fn: Optional[Callable[[str, str, str], dict[str, Any]]] = None,
         allowed_tools: Optional[frozenset[str] | set[str] | tuple[str, ...]] = None,
         gmail_client: Optional[Any] = None,
+        pointer_overlay: Optional[Any] = None,
     ) -> None:
         self.memory = memory or PersonalMemoryManager()
         self.notes_timers = notes_timers or NotesAndTimersManager()
@@ -78,6 +79,7 @@ class BrainToolRegistry:
         self.worker_pool: Optional[Any] = worker_pool
         self.delegate_fn: Optional[Callable[[str, str, str], dict[str, Any]]] = delegate_fn
         self.gmail_client: Optional[Any] = gmail_client
+        self.pointer_overlay: Optional[Any] = pointer_overlay
         self.allowed_tools: Optional[frozenset[str]] = (
             frozenset(allowed_tools) if allowed_tools is not None else None
         )
@@ -102,6 +104,8 @@ class BrainToolRegistry:
     def close(self) -> None:
         if self.mcp_manager is not None:
             self.mcp_manager.close()
+        if self.pointer_overlay is not None and hasattr(self.pointer_overlay, "stop"):
+            self.pointer_overlay.stop()
 
     def schemas(self) -> list[dict[str, Any]]:
         """Return OpenAI-compatible function tool definitions (local + discovered MCP tools)."""
@@ -275,6 +279,78 @@ class BrainToolRegistry:
                                 "type": "string",
                                 "description": "What to inspect or explain on the screen.",
                             }
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "point_on_screen",
+                    "description": (
+                        "Display Perla's click-through visual teaching spotlight (glowing AI pointer, "
+                        "pulsing sonar ring, and floating callout pill) at exact top-left screen "
+                        "coordinates (x, y) or across a multi-step guided walkthrough (steps). "
+                        "Pure visual guidance — never clicks, types, or mutates OS state."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "x": {
+                                "type": "number",
+                                "description": "Top-left screen X coordinate in points (for single-point mode).",
+                            },
+                            "y": {
+                                "type": "number",
+                                "description": "Top-left screen Y coordinate in points (for single-point mode).",
+                            },
+                            "label": {
+                                "type": "string",
+                                "description": "Short instructional callout text shown next to the pointer (<=180 chars).",
+                                "default": "",
+                            },
+                            "badge": {
+                                "type": "string",
+                                "description": "Optional pill header badge (e.g. 'PERLA · TEACH MODE', <=64 chars).",
+                                "default": "",
+                            },
+                            "duration": {
+                                "type": "number",
+                                "description": "How long to display the pointer in seconds (0.2-30.0, default 4.5).",
+                                "default": 4.5,
+                            },
+                            "style": {
+                                "type": "string",
+                                "enum": ["teach", "spotlight", "pilot"],
+                                "description": "Visual spotlight theme ('teach'/'spotlight' cyan or 'pilot' coral).",
+                                "default": "teach",
+                            },
+                            "glide": {
+                                "type": "number",
+                                "description": "Glide animation duration in seconds (0.05-3.0, default 0.65).",
+                                "default": 0.65,
+                            },
+                            "steps": {
+                                "type": "array",
+                                "description": "Optional multi-step guided tour (max 12 steps), each with x, y, label, badge, duration, style.",
+                                "maxItems": 12,
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "x": {"type": "number"},
+                                        "y": {"type": "number"},
+                                        "label": {"type": "string"},
+                                        "badge": {"type": "string"},
+                                        "duration": {"type": "number"},
+                                        "style": {
+                                            "type": "string",
+                                            "enum": ["teach", "spotlight", "pilot"],
+                                        },
+                                        "glide": {"type": "number"},
+                                    },
+                                    "required": ["x", "y"],
+                                },
+                            },
                         },
                     },
                 },
@@ -841,6 +917,72 @@ class BrainToolRegistry:
             vclient = self.vision_client or VisionClient(config=self.brain_config)
             vres = vclient.analyze_image(img_bytes, question, mime_type=mime_type)
             return vres.text or vres.error or "No visual response returned."
+
+        if name == "point_on_screen":
+            from perla.ui.pointer import (
+                PerlaPointerOverlay,
+                normalize_pointer_style,
+                normalize_tour_steps,
+            )
+
+            if self.pointer_overlay is None:
+                self.pointer_overlay = PerlaPointerOverlay()
+            overlay = self.pointer_overlay
+
+            style = normalize_pointer_style(args.get("style"))
+            raw_steps = args.get("steps")
+            raw_x = args.get("x")
+            raw_y = args.get("y")
+
+            if raw_steps is not None:
+                if not isinstance(raw_steps, list):
+                    return "Invalid steps: provide a non-empty list of {x, y, label} step objects."
+                if len(raw_steps) > 0:
+                    valid_steps = normalize_tour_steps(raw_steps, default_style=style)
+                    if not valid_steps:
+                        return (
+                            "Visual pointer tour could not be displayed "
+                            "(no valid step coordinates)."
+                        )
+                    ok = bool(overlay.tour(raw_steps, style=style))
+                    if not ok:
+                        return (
+                            "Visual pointer tour could not be displayed "
+                            "(macOS pointer overlay unavailable or invalid step coordinates)."
+                        )
+                    return f"Displayed visual teaching pointer tour ({len(valid_steps)} step(s), style={style})."
+                if raw_x is None or raw_y is None:
+                    return (
+                        "Invalid steps: provide a non-empty list of {x, y, label} step objects "
+                        "or numeric (x, y) coordinates."
+                    )
+
+            if raw_x is None or raw_y is None:
+                return "Provide numeric (x, y) screen coordinates or a non-empty steps list."
+            label = str(args.get("label") or "").strip()
+            badge = str(args.get("badge") or "").strip()
+            raw_duration = args.get("duration")
+            duration = 4.5 if raw_duration is None else raw_duration
+            raw_glide = args.get("glide")
+            glide = 0.65 if raw_glide is None else raw_glide
+            ok = bool(
+                overlay.point(
+                    raw_x,
+                    raw_y,
+                    label=label,
+                    badge=badge,
+                    duration=duration,
+                    style=style,
+                    glide=glide,
+                )
+            )
+            if not ok:
+                return (
+                    "Visual pointer could not be displayed "
+                    "(macOS pointer overlay unavailable or invalid coordinates)."
+                )
+            suffix = f" — {label[:80]}" if label else ""
+            return f"Showing visual pointer at ({raw_x}, {raw_y}) [style={style}]{suffix}."
 
         if name == "search_second_brain":
             from perla.rag import SecondBrainIndex, format_citations

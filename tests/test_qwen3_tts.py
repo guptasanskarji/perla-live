@@ -79,6 +79,7 @@ class TestQwen3ProgressiveStreaming:
         assert kw["temperature"] == pytest.approx(0.6)
         assert kw["top_p"] == pytest.approx(0.85)
         assert kw["repetition_penalty"] == pytest.approx(1.08)
+        assert kw["max_tokens"] == 96
         assert kw["verbose"] is False
         assert kw["lang_code"] == "auto"
 
@@ -547,6 +548,118 @@ class TestQwen3SignatureCompatibility:
             repetition_penalty=1.08,
         )
         assert kw == {"lang_code": "auto"}
+
+    def test_estimate_max_tokens_bounds(self) -> None:
+        # Empty / whitespace / short 1-word clip -> clamped to floor 96 (8s at 12Hz)
+        assert qwen3_mod._estimate_max_tokens("") == 96
+        assert qwen3_mod._estimate_max_tokens("   ") == 96
+        assert qwen3_mod._estimate_max_tokens("Free.") == 96
+        assert qwen3_mod._estimate_max_tokens("   Free.   ") == 96
+        assert qwen3_mod._estimate_max_tokens("a" * 34) == 96
+
+        # Medium sentence -> proportional ceil(len * 2.8)
+        assert qwen3_mod._estimate_max_tokens("a" * 35) == 98
+        medium = "The server is free right now and ready to run your training job."
+        assert len(medium) == 64
+        assert qwen3_mod._estimate_max_tokens(medium) == 180
+        assert qwen3_mod._estimate_max_tokens("a" * 100) == 280
+        assert qwen3_mod._estimate_max_tokens("a" * 171) == 479
+
+        # Very long text -> capped at ceiling 480 (40s at 12Hz)
+        assert qwen3_mod._estimate_max_tokens("a" * 172) == 480
+        assert qwen3_mod._estimate_max_tokens("a" * 500) == 480
+
+    def test_build_generate_kwargs_max_tokens_and_max_new_tokens_handling(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_clear_cache(monkeypatch)
+        sample = "This is a medium length sentence for proportional token capping."
+        expected = qwen3_mod._estimate_max_tokens(sample)
+        assert expected == 180
+
+        base_args = dict(
+            text=sample,
+            lang_code="auto",
+            voice=None,
+            instruct="",
+            ref_audio=None,
+            ref_text=None,
+            streaming_interval=0.5,
+            temperature=0.6,
+            top_p=0.85,
+            repetition_penalty=1.08,
+        )
+
+        # 1. Explicit max_tokens (no **kwargs) -> passes max_tokens only
+        def _explicit_max_tokens(text: str, max_tokens: int | None = None):
+            return (text, max_tokens)
+
+        kw_mt = qwen3_mod._build_generate_kwargs(_explicit_max_tokens, **base_args)
+        assert kw_mt == {"text": sample, "max_tokens": expected}
+
+        # 2. Explicit max_new_tokens (no **kwargs) -> passes max_new_tokens only
+        def _explicit_max_new_tokens(text: str, max_new_tokens: int | None = None):
+            return (text, max_new_tokens)
+
+        kw_mnt = qwen3_mod._build_generate_kwargs(_explicit_max_new_tokens, **base_args)
+        assert kw_mnt == {"text": sample, "max_new_tokens": expected}
+
+        # 3. Explicit max_new_tokens WITH **kwargs -> maps to max_new_tokens (not duplicate max_tokens)
+        def _max_new_tokens_with_varkw(text: str, max_new_tokens: int | None = None, **kwargs):
+            return (text, max_new_tokens, kwargs)
+
+        kw_mnt_var = qwen3_mod._build_generate_kwargs(_max_new_tokens_with_varkw, **base_args)
+        assert kw_mnt_var["max_new_tokens"] == expected
+        assert "max_tokens" not in kw_mnt_var
+
+        # 4. mlx_audio-style explicit max_tokens WITH **kwargs -> passes max_tokens only
+        def _mlx_audio_style(text: str, max_tokens: int | None = None, **kwargs):
+            return (text, max_tokens, kwargs)
+
+        kw_mlx = qwen3_mod._build_generate_kwargs(_mlx_audio_style, **base_args)
+        assert kw_mlx["max_tokens"] == expected
+        assert "max_new_tokens" not in kw_mlx
+
+        # 5. Pure **kwargs -> forwards max_tokens
+        def _pure_varkw(**kwargs):
+            return kwargs
+
+        kw_var = qwen3_mod._build_generate_kwargs(_pure_varkw, **base_args)
+        assert kw_var["max_tokens"] == expected
+        assert "max_new_tokens" not in kw_var
+
+        # 6. Neither max_tokens, max_new_tokens, nor **kwargs -> omits both
+        def _no_cap(text: str, lang_code: str = "auto"):
+            return (text, lang_code)
+
+        kw_none = qwen3_mod._build_generate_kwargs(_no_cap, **base_args)
+        assert kw_none == {"text": sample, "lang_code": "auto"}
+
+        # 7. Positional-only max_tokens -> omitted
+        def _pos_only_cap(text: str, max_tokens: int = 2048, /, *, lang_code: str = "auto"):
+            return (text, max_tokens, lang_code)
+
+        kw_pos = qwen3_mod._build_generate_kwargs(_pos_only_cap, **base_args)
+        assert kw_pos == {"lang_code": "auto"}
+
+        # 8. End-to-end through Qwen3TTSEngine with explicit max_tokens signature
+        captured_caps: list[int | None] = []
+
+        class _CappedModel:
+            sample_rate = 24000
+
+            def generate(self, text: str, max_tokens: int | None = None):
+                captured_caps.append(max_tokens)
+                yield types.SimpleNamespace(
+                    audio=np.ones(128, dtype=np.float32),
+                    sample_rate=24000,
+                )
+
+        eng = Qwen3TTSEngine()
+        eng._model = _CappedModel()
+        list(eng.synthesize_stream("Free."))
+        list(eng.synthesize_stream(sample))
+        assert captured_caps == [96, 180]
 
 
 class TestRomanHinglishDualScript:

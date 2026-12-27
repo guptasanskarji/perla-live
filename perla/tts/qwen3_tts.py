@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import inspect
 import logging
+import math
 import os
 import re
 import threading
@@ -3769,6 +3770,17 @@ def roman_hinglish_to_dual_script(text: str) -> str:
     return "".join(out_parts)
 
 
+def _estimate_max_tokens(text: str) -> int:
+    """Estimate a safe proportional 12Hz codec token cap for Qwen3-TTS.
+
+    Qwen3-TTS emits 12 codec frames/sec while natural speech runs ~10-15 chars/sec
+    (~0.8-1.2 tokens/char). Scaling at 2.8 tokens/char clamped to [96, 480]
+    (8s-40s) provides ~2.5x headroom so normal speech is never clipped while
+    preventing runaway EOS-miss repetition loops (default 2048 tokens ≈ 170s).
+    """
+    return min(480, max(96, int(math.ceil(len((text or "").strip()) * 2.8))))
+
+
 def _build_generate_kwargs(
     gen_fn: Any,
     *,
@@ -3782,14 +3794,19 @@ def _build_generate_kwargs(
     temperature: Optional[float],
     top_p: Optional[float],
     repetition_penalty: Optional[float],
+    max_tokens: Optional[int] = None,
 ) -> dict[str, Any]:
     """Filter generation kwargs safely against `model.generate` signature."""
+    resolved_max_tokens = (
+        _estimate_max_tokens(text) if max_tokens is None else int(max_tokens)
+    )
     candidates: dict[str, Any] = {
         "text": text,
         "lang_code": lang_code,
         "verbose": False,
         "stream": True,
         "streaming_interval": float(streaming_interval),
+        "max_tokens": resolved_max_tokens,
     }
     if voice:
         candidates["voice"] = voice
@@ -3812,8 +3829,6 @@ def _build_generate_kwargs(
         return candidates
 
     params = sig.parameters
-    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        return candidates
     keyword_params = {
         name
         for name, p in params.items()
@@ -3823,6 +3838,12 @@ def _build_generate_kwargs(
             inspect.Parameter.KEYWORD_ONLY,
         )
     }
+    if "max_tokens" not in keyword_params and "max_new_tokens" in keyword_params:
+        candidates.pop("max_tokens", None)
+        candidates["max_new_tokens"] = resolved_max_tokens
+
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return candidates
     return {k: v for k, v in candidates.items() if k in keyword_params}
 
 
@@ -4034,6 +4055,7 @@ class Qwen3TTSEngine:
                     temperature=self.temperature,
                     top_p=self.top_p,
                     repetition_penalty=self.repetition_penalty,
+                    max_tokens=_estimate_max_tokens(spoken),
                 )
                 started = True
                 with suppress_library_stdio(logger=logger):

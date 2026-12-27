@@ -76,6 +76,10 @@ jobs:
           swiftc -O ui/PerlaHUD.swift -o "$OUT_DIR/perla-hud" \
             -framework Cocoa -framework Carbon -framework QuartzCore
 
+          echo "==> Compiling ui/PerlaPointer.swift..."
+          swiftc -O ui/PerlaPointer.swift -o "$OUT_DIR/perla-pointer" \
+            -framework AppKit -framework QuartzCore -framework Foundation
+
           echo "==> Compiling ui/PerlaAEC.swift..."
           swiftc -O ui/PerlaAEC.swift -o "$OUT_DIR/perla-aec" \
             -framework AudioToolbox -framework CoreAudio -framework Foundation

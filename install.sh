@@ -97,6 +97,8 @@ if [[ "$(uname -s)" == "Darwin" ]] && command -v swiftc >/dev/null 2>&1; then
     echo "==> Compiling native macOS Swift helpers..."
     compile_swift_helper "Floating HUD" "ui/PerlaHUD.swift" "ui/perla-hud" \
         -O -framework Cocoa -framework Carbon -framework QuartzCore
+    compile_swift_helper "Visual Pointer" "ui/PerlaPointer.swift" "ui/perla-pointer" \
+        -O -framework AppKit -framework QuartzCore -framework Foundation
     compile_swift_helper "Hardware AEC" "ui/PerlaAEC.swift" "ui/perla-aec" \
         -O -framework AudioToolbox -framework CoreAudio -framework Foundation
     compile_swift_helper "SpeechAnalyzer STT" "ui/PerlaSTT.swift" "ui/perla-stt" \

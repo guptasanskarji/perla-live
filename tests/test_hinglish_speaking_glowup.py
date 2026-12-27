@@ -961,7 +961,8 @@ class TestSkepticQAWave5Regressions:
                         cancelled_clauses.append(text)
                         return
                     yield np.full(512, 0.2, dtype=np.float32), 24000
-                    time.sleep(0.01)
+                    if cancel_event is not None:
+                        cancel_event.wait(0.01)
 
         feed_calls = {"n": 0}
 

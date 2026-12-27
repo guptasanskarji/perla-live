@@ -74,6 +74,7 @@ packages = ["perla"]
 "config.yaml" = "perla/_bundled/config.yaml"
 "assets" = "perla/_bundled/assets"
 "ui/PerlaHUD.swift" = "perla/_bundled/ui/PerlaHUD.swift"
+"ui/PerlaPointer.swift" = "perla/_bundled/ui/PerlaPointer.swift"
 "ui/PerlaAEC.swift" = "perla/_bundled/ui/PerlaAEC.swift"
 "ui/PerlaSTT.swift" = "perla/_bundled/ui/PerlaSTT.swift"
 "ui/PerlaMeetingAudio.swift" = "perla/_bundled/ui/PerlaMeetingAudio.swift"

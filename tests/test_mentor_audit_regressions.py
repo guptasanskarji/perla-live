@@ -706,12 +706,17 @@ class TestP2AndP3AuditFixes:
             mentor_daily_quiz_time="09:00",
             mentor_weekly_report_day="sun",
         )
-        now_sun = datetime(2026, 12, 27, 10, 30, tzinfo=timezone.utc)
+        base = datetime.now(timezone.utc) + timedelta(days=1)
+        days_until_sun = (6 - base.weekday()) % 7
+        now_sun = (base + timedelta(days=days_until_sun)).replace(
+            hour=10, minute=30, second=0, microsecond=0
+        )
         first = sched.check_mentor_schedules(now=now_sun)
         assert len(first) == 2
         # Both daily and weekly state stamped on first tick (zero 30s re-query spin!)
-        assert sched._state.get("last_mentor_daily_quiz_date") == "2026-12-27"
-        assert sched._state.get("last_mentor_weekly_radar_week") == "2026-W52"
+        iso_y, iso_w, _ = now_sun.isocalendar()
+        assert sched._state.get("last_mentor_daily_quiz_date") == now_sun.strftime("%Y-%m-%d")
+        assert sched._state.get("last_mentor_weekly_radar_week") == f"{iso_y}-W{iso_w:02d}"
         second = sched.check_mentor_schedules(now=now_sun)
         assert second == []
 
