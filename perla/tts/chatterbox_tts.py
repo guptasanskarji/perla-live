@@ -33,6 +33,7 @@ from perla.stt.whisper_mlx import (
     configure_mlx_cache_limit,
 )
 from perla.tts.text_cleaner import split_sentences
+from perla.utils.stdio_guard import suppress_library_stdio
 
 logger = logging.getLogger(__name__)
 
@@ -179,7 +180,8 @@ class ChatterboxTTSEngine:
 
                 configure_mlx_cache_limit(DEFAULT_MLX_CACHE_LIMIT_MB * 1024 * 1024)
                 logger.info("Loading Chatterbox MLX model: %s", self.model_id)
-                model = loader(self.model_id)
+                with suppress_library_stdio(logger=logger):
+                    model = loader(self.model_id)
                 clear_mlx_cache()
             except Exception as exc:
                 logger.warning("ChatterboxTTSEngine failed to load %s: %s", self.model_id, exc)
@@ -267,16 +269,17 @@ class ChatterboxTTSEngine:
         chunks: list[np.ndarray] = []
         sr = self._sample_rate
         try:
-            for result in self._model.generate(**kwargs):
-                if cancel_event is not None and cancel_event.is_set():
-                    break
-                res_sr = getattr(result, "sample_rate", None)
-                if res_sr:
-                    sr = int(res_sr)
-                raw_audio = getattr(result, "audio", result)
-                audio = np.asarray(raw_audio, dtype=np.float32).reshape(-1)
-                if audio.size > 0:
-                    chunks.append(audio)
+            with suppress_library_stdio(logger=logger):
+                for result in self._model.generate(**kwargs):
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    res_sr = getattr(result, "sample_rate", None)
+                    if res_sr:
+                        sr = int(res_sr)
+                    raw_audio = getattr(result, "audio", result)
+                    audio = np.asarray(raw_audio, dtype=np.float32).reshape(-1)
+                    if audio.size > 0:
+                        chunks.append(audio)
         finally:
             self._last_used_at = float(self._clock_fn())
             clear_mlx_cache()

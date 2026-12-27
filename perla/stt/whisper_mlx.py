@@ -12,6 +12,8 @@ from typing import Any, Optional
 
 import numpy as np
 
+from perla.utils.stdio_guard import suppress_library_stdio
+
 logger = logging.getLogger(__name__)
 
 # Pure-Python Devanagari-to-Roman phonetic tables (for clean Hinglish output)
@@ -453,10 +455,11 @@ class _DualModelCache:
                         holder_cls.model = cached
                         holder_cls.model_path = model_path
                         return cached
-                if callable(load_fn):
-                    loaded = load_fn(model_path, dtype=dtype)
-                else:
-                    loaded = orig_get(model_path, dtype)
+                with suppress_library_stdio(logger=logger):
+                    if callable(load_fn):
+                        loaded = load_fn(model_path, dtype=dtype)
+                    else:
+                        loaded = orig_get(model_path, dtype)
                 with cls._lock:
                     cached = cls._models.setdefault(key, loaded)
                     holder_cls.model = cached
@@ -611,7 +614,8 @@ class WhisperMLXEngine:
                         warm_kwargs["language"] = self.language
                     self._primary_loaded = True
                     try:
-                        mlx_whisper.transcribe(silent, **warm_kwargs)
+                        with suppress_library_stdio(logger=logger):
+                            mlx_whisper.transcribe(silent, **warm_kwargs)
                         self._primary_last_used_at = now
                     except Exception as exc:
                         logger.debug("Primary Whisper warmup skipped: %s", exc)
@@ -619,14 +623,15 @@ class WhisperMLXEngine:
                 if warm_wake and self._wake_model_path:
                     self._wake_loaded = True
                     try:
-                        mlx_whisper.transcribe(
-                            silent,
-                            path_or_hf_repo=self._wake_model_path,
-                            language="en",
-                            task="transcribe",
-                            temperature=0.0,
-                            condition_on_previous_text=False,
-                        )
+                        with suppress_library_stdio(logger=logger):
+                            mlx_whisper.transcribe(
+                                silent,
+                                path_or_hf_repo=self._wake_model_path,
+                                language="en",
+                                task="transcribe",
+                                temperature=0.0,
+                                condition_on_previous_text=False,
+                            )
                         self._wake_last_used_at = now
                     except Exception as exc:
                         logger.debug("Wake Whisper warmup skipped: %s", exc)
@@ -787,7 +792,8 @@ class WhisperMLXEngine:
                     kwargs["initial_prompt"] = self.initial_prompt
 
             try:
-                result = self._mlx_whisper.transcribe(audio_f32, **kwargs)
+                with suppress_library_stdio(logger=logger):
+                    result = self._mlx_whisper.transcribe(audio_f32, **kwargs)
             finally:
                 # Reclaim transient Metal buffers immediately so standby/STT never balloons GPU RAM
                 clear_mlx_cache()

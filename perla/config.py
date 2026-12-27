@@ -271,7 +271,7 @@ class TTSConfig:
     fallback_to_macos_say: bool = True
     offline_model_dir: Optional[str] = None
     offline_tts_speaker: Optional[str] = None
-    pty_backchannels: bool = True
+    pty_backchannels: bool = False
     default_persona: str = "perla"
     personas_path: str = "~/.perla/personas.yaml"
     voices_dir: str = "~/.perla/voices"
@@ -434,7 +434,7 @@ class BrainConfig:
     timeout_seconds: float = 30.0
     max_history_turns: int = 12
     max_tool_rounds: int = 3
-    backchannels_enabled: bool = True
+    backchannels_enabled: bool = False
     backchannel_delay_ms: int = 750
     secrets_file: str = "~/.perla/secrets.env"
     sessions_dir: str = "~/.perla/sessions"

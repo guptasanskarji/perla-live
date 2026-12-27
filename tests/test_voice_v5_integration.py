@@ -213,7 +213,8 @@ class TestExportsAndConfigV5:
         assert cfg.tts.chatterbox_idle_unload_seconds == pytest.approx(120.0)
         assert cfg.tts.qwen3_idle_unload_seconds == pytest.approx(0.0)
         assert cfg.tts.offline_tts_speaker is None
-        assert cfg.tts.pty_backchannels is True
+        assert cfg.tts.pty_backchannels is False
+        assert cfg.brain.backchannels_enabled is False
 
         # Custom YAML overrides
         custom_yaml = tmp_path / "custom.yaml"
@@ -231,7 +232,9 @@ class TestExportsAndConfigV5:
             "  chatterbox_idle_unload_seconds: 60.0\n"
             "  qwen3_idle_unload_seconds: 180.0\n"
             "  offline_tts_speaker: hf_alpha\n"
-            "  pty_backchannels: false\n",
+            "  pty_backchannels: true\n"
+            "brain:\n"
+            "  backchannels_enabled: true\n",
             encoding="utf-8",
         )
         custom = load_config(custom_yaml)
@@ -247,7 +250,8 @@ class TestExportsAndConfigV5:
         assert custom.tts.chatterbox_idle_unload_seconds == pytest.approx(60.0)
         assert custom.tts.qwen3_idle_unload_seconds == pytest.approx(180.0)
         assert custom.tts.offline_tts_speaker == "hf_alpha"
-        assert custom.tts.pty_backchannels is False
+        assert custom.tts.pty_backchannels is True
+        assert custom.brain.backchannels_enabled is True
 
         # _tts_signature detects every new field for live hot-reload
         base_sig = _tts_signature(cfg)
@@ -263,7 +267,7 @@ class TestExportsAndConfigV5:
             ("chatterbox_idle_unload_seconds", 45.0),
             ("qwen3_idle_unload_seconds", 90.0),
             ("offline_tts_speaker", "hf_beta"),
-            ("pty_backchannels", False),
+            ("pty_backchannels", True),
         ):
             mutated = load_config(repo_cfg)
             setattr(mutated.tts, field_name, alt_val)
@@ -611,6 +615,15 @@ class TestPTYBackchannelLifecycle:
         r_fd, w_fd = os.pipe()
         app._master_fd = w_fd
         try:
+            # 0. Default pty_backchannels=False NEVER arms a PTY backchannel
+            assert app.config.tts.pty_backchannels is False
+            app._inject_prompt("Run pytest and check git diff for this bug")
+            assert app._active_backchannel is None
+            os.read(r_fd, 4096)
+
+            # Opt-in to PTY backchannels for lifecycle tests
+            app.config.tts.pty_backchannels = True
+
             # 1. Voice PTY inject -> arms BackchannelTimer with delay_ms=1400 & "coding" intent
             app._inject_prompt("Run pytest and check git diff for this bug")
             timer = app._active_backchannel
@@ -869,6 +882,13 @@ class TestVoiceV5QARegressions:
             app._get_edge_fallback_tts = lambda: fake_edge  # type: ignore[method-assign]
             app.backchannels.warm_async = lambda eng, **kw: warmed_with.append(eng)  # type: ignore[method-assign]
             try:
+                # Default disabled state skips warming completely
+                app._warm_backchannels_async()
+                assert warmed_with == []
+                assert srv.requests == []
+
+                # Opt-in enables warming via free Edge fallback (still 0 Sarvam calls)
+                app.config.tts.pty_backchannels = True
                 app._warm_backchannels_async()
                 assert warmed_with == [fake_edge]
                 assert srv.requests == []

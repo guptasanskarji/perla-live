@@ -19,10 +19,32 @@ from perla.utils import latency as latency_mod
 from perla.utils import logging_manager
 from perla.utils import model_provisioner as model_provisioner_mod
 
+_PERLA_CONFIG_ENV_VARS: tuple[str, ...] = (
+    "PERLA_BACKEND",
+    "PERLA_STT_ENGINE",
+    "PERLA_STT_MODEL",
+    "PERLA_TTS_ENGINE",
+    "PERLA_TTS_OFFLINE_MODEL_DIR",
+    "PERLA_TTS_VOICE",
+    "PERLA_QWEN3_MODEL",
+    "PERLA_QWEN3_VOICE",
+    "PERLA_QWEN3_DUAL_SCRIPT_HINGLISH",
+    "PERLA_QWEN3_STREAMING_INTERVAL",
+    "PERLA_WAKE_PHRASE",
+    "PERLA_LOG_LEVEL",
+    "PERLA_LOG_DIR",
+    "PERLA_BRAIN_PROVIDER",
+    "PERLA_BRAIN_MODEL",
+    "PERLA_AGY_CONVERSATION",
+)
+
 
 @pytest.fixture(autouse=True)
 def _isolate_perla_runtime_logs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """Redirect active log dir, latency log, Telegram chat log, automations, models & Brain sessions into tmp_path."""
+    for env_key in _PERLA_CONFIG_ENV_VARS:
+        monkeypatch.delenv(env_key, raising=False)
+
     iso_logs = tmp_path / "_pytest_logs"
     iso_cache = tmp_path / "_pytest_cache"
     iso_perla = tmp_path / "_pytest_perla"

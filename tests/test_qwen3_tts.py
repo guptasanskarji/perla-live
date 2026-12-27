@@ -423,6 +423,37 @@ class TestQwen3ProgressiveStreaming:
         assert eng_hf.load() is True
         assert seen_paths[-1] == hf_repo
 
+    def test_load_suppresses_raw_mlx_audio_stdout_and_stderr(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        import sys
+
+        _patch_clear_cache(monkeypatch)
+        monkeypatch.setattr(qwen3_mod, "configure_mlx_cache_limit", lambda _limit: True)
+
+        class _StubModel:
+            sample_rate = 24000
+
+        def _noisy_loader(_src: str) -> _StubModel:
+            print("  Initialized encoder codebooks")
+            print("Loaded speech tokenizer from /Users/test/.perla/models/speech_tokenizer")
+            print("Warning: benign stderr notice", file=sys.stderr)
+            return _StubModel()
+
+        fake_utils = types.SimpleNamespace(load_model=_noisy_loader)
+        monkeypatch.setitem(sys.modules, "mlx_audio", types.SimpleNamespace())
+        monkeypatch.setitem(sys.modules, "mlx_audio.tts", types.SimpleNamespace())
+        monkeypatch.setitem(sys.modules, "mlx_audio.tts.utils", fake_utils)
+
+        eng = Qwen3TTSEngine(model="mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-4bit")
+        assert eng.load() is True
+
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == ""
+
 
 class TestQwen3SignatureCompatibility:
     def test_minimal_mock_generate_signature_omits_unsupported_kwargs(

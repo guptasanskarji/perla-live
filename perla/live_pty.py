@@ -4806,7 +4806,7 @@ class PerlaLivePTY:
         """Arm a 0ms cached intent-bucketed backchannel for slow voice-initiated live PTY turns."""
         if (
             self.is_standalone
-            or not getattr(self.config.tts, "pty_backchannels", True)
+            or not getattr(self.config.tts, "pty_backchannels", False)
             or self._muted_event.is_set()
             or self._stop_event.is_set()
             or self._remote_reply_active

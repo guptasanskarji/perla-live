@@ -137,8 +137,8 @@ tts:
   fallback_to_macos_say: true
   # Optional explicit speaker name for sherpa-onnx Kokoro multi-lang (e.g. "hf_alpha", "hf_beta")
   offline_tts_speaker: null
-  # Play subtle 0ms cached Roman-Hinglish backchannels on slow voice-initiated live PTY turns
-  pty_backchannels: true
+  # Opt-in: play subtle 0ms cached Roman-Hinglish backchannels on slow voice-initiated live PTY turns (set true to enable)
+  pty_backchannels: false
   # Multi-Persona Voice Studio (100% free offline voice presets + optional custom voice-cloned personas)
   default_persona: "perla"
   personas_path: "~/.perla/personas.yaml"
@@ -265,7 +265,8 @@ brain:
   timeout_seconds: 30.0
   max_history_turns: 12
   max_tool_rounds: 3
-  backchannels_enabled: true
+  # Opt-in: spoken filler backchannels while standalone brain is thinking (set true to enable)
+  backchannels_enabled: false
   backchannel_delay_ms: 750
   secrets_file: "~/.perla/secrets.env"
   sessions_dir: "~/.perla/sessions"

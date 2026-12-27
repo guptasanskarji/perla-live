@@ -19,6 +19,7 @@ from perla.stt.whisper_mlx import (
     configure_mlx_cache_limit,
 )
 from perla.tts.text_cleaner import split_sentences
+from perla.utils.stdio_guard import suppress_library_stdio
 
 logger = logging.getLogger(__name__)
 
@@ -1277,7 +1278,8 @@ def _build_generate_kwargs(
 def _safe_close_gen(gen: Any) -> None:
     if gen is not None and hasattr(gen, "close"):
         try:
-            gen.close()
+            with suppress_library_stdio(logger=logger):
+                gen.close()
         except Exception:
             pass
 
@@ -1363,7 +1365,8 @@ class Qwen3TTSEngine:
                     else self.model_name
                 )
                 logger.info("Loading Qwen3-TTS MLX model: %s", model_source)
-                model = load_model(model_source)
+                with suppress_library_stdio(logger=logger):
+                    model = load_model(model_source)
                 clear_mlx_cache()
             except Exception as exc:
                 logger.warning("Qwen3-TTS MLX model failed to load %s: %s", self.model_name, exc)
@@ -1482,7 +1485,8 @@ class Qwen3TTSEngine:
                     repetition_penalty=self.repetition_penalty,
                 )
                 started = True
-                gen = iter(model.generate(**kwargs))
+                with suppress_library_stdio(logger=logger):
+                    gen = iter(model.generate(**kwargs))
                 self._active_gen = gen
                 self._active_owner_tid = my_tid
 
@@ -1498,7 +1502,8 @@ class Qwen3TTSEngine:
                     ):
                         break
                     try:
-                        result = next(gen)
+                        with suppress_library_stdio(logger=logger):
+                            result = next(gen)
                     except StopIteration:
                         break
                     if getattr(result, "sample_rate", None):
