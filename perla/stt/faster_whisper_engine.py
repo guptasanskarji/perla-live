@@ -51,9 +51,13 @@ def map_mlx_model_to_faster_whisper(model_name: str) -> str:
     if not cleaned:
         return "small"
 
-    # Preserve existing local filesystem directories/models verbatim
-    if Path(cleaned).exists():
-        return cleaned
+    # Preserve existing local filesystem directories/models (with `~` expansion)
+    try:
+        expanded = Path(cleaned).expanduser()
+        if expanded.exists():
+            return str(expanded)
+    except (OSError, RuntimeError):
+        pass
 
     lowered = cleaned.lower()
     if lowered in _EXPLICIT_MLX_MODEL_MAP:

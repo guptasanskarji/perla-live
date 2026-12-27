@@ -4,6 +4,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10–3.13](https://img.shields.io/badge/Python-3.10%E2%80%933.13-3776AB.svg)](pyproject.toml)
 [![Platform: macOS & Windows](https://img.shields.io/badge/Platform-macOS%20%26%20Windows-informational.svg)](#quick-start)
+[![Perla Voice v3](https://img.shields.io/badge/Perla%20Voice%20v3-Qwen3--TTS%20Hinglish-FFD21E.svg)](https://huggingface.co/ramanprasad/perla-qwen3-tts-0.6b-hinglish)
+[![Perla Ears v1](https://img.shields.io/badge/Perla%20Ears%20v1-Whisper%20Hinglish-FFD21E.svg)](https://huggingface.co/ramanprasad/perla-whisper-large-v3-turbo-hinglish)
 
 A lightweight, hands-free, Gemini-Live style personal voice assistant for **macOS (Apple Silicon)** and **Windows 10/11** — built for natural **English & Hinglish** voice interaction, ultra-low idle CPU (~0.3%–1%), and 100% local-first privacy.
 
@@ -17,6 +19,7 @@ Run Perla with its built-in **Standalone Streaming Brain** (free tiers on Groq, 
 - [Highlights](#highlights)
 - [Quick Start](#quick-start)
 - [Using Perla Without Any Paid Subscription (macOS & Windows)](#using-perla-without-any-paid-subscription-macos--windows)
+- [Custom Open-Source Hinglish Voice & Ears Models (Apple Silicon MLX)](#custom-open-source-hinglish-voice--ears-models-apple-silicon-mlx)
 - [CLI Modes & Flags](#cli-modes--flags)
 - [Feature Guide](#feature-guide)
 - [Voice Commands & Hotkeys Cheat Sheet](#voice-commands--hotkeys-cheat-sheet)
@@ -32,7 +35,8 @@ Run Perla with its built-in **Standalone Streaming Brain** (free tiers on Groq, 
 
 | Category | What You Get Out of the Box |
 |---|---|
-| **Hands-Free Voice & Wake Engine (Waves 1–3)** | Hardware AEC (`VoiceProcessingIO`), ~2 ms adaptive barge-in, Silero VAD, zero-training `sherpa-onnx` KWS + hybrid speech wake fallback (Indian-English/Hinglish tuned), macOS 26 `SpeechAnalyzer` + MLX / Faster-Whisper STT, Acoustic Smart Turn, dynamic Hinglish prosody (question/empathy/upbeat) + 40 Roman-Hindi pronunciation fixes, gapless audio DSP (trailing-silence trim, 9ms cosine edge fades/crossfade, punctuation-aware pauses), 12 intent-bucketed normalized backchannels (also active on live `agy`/`claude` PTY turns), zero-disk Edge Neural TTS, offline **Chatterbox Multilingual MLX** (10s `~/.perla/voice_ref.wav` voice clone + idle auto-unload), incremental streaming **Qwen3-TTS** + auto-reload, **Kokoro Multi-Lang Hindi** (`hf_alpha`/`hf_beta`), optional **Sarvam AI Bulbul** (`SARVAM_API_KEY` with instant silent failover to Edge-TTS), and mute-releases-mic privacy (`0%` CPU, orange mic dot OFF). |
+| **Hands-Free Voice & Wake Engine (Waves 1–3)** | Hardware AEC (`VoiceProcessingIO`), ~2 ms adaptive barge-in, Silero VAD, zero-training `sherpa-onnx` KWS + hybrid speech wake fallback (Indian-English/Hinglish tuned), macOS 26 `SpeechAnalyzer` + MLX / Faster-Whisper STT, Acoustic Smart Turn, dynamic Hinglish prosody (question/empathy/upbeat) + 40 Roman-Hindi pronunciation fixes, gapless audio DSP (trailing-silence trim, 9ms cosine edge fades/crossfade, punctuation-aware pauses), 12 intent-bucketed normalized backchannels (also active on live `agy`/`claude` PTY turns), zero-disk Edge Neural TTS, offline **Chatterbox Multilingual MLX** (10s `~/.perla/voice_ref.wav` voice clone + idle auto-unload), true chunk-streaming **Qwen3-TTS** (~243 ms TTFA) + opt-in Roman-to-Dual-Script Hinglish bridge + auto-reload, **Kokoro Multi-Lang Hindi** (`hf_alpha`/`hf_beta`), optional **Sarvam AI Bulbul** (`SARVAM_API_KEY` with instant silent failover to Edge-TTS), and mute-releases-mic privacy (`0%` CPU, orange mic dot OFF). |
+| **Custom Hinglish Voice & Ears (Open-Source MLX)** | 100% offline Apple Silicon 4-bit MLX custom fine-tuned models on Hugging Face: **[Perla Voice v3](https://huggingface.co/ramanprasad/perla-qwen3-tts-0.6b-hinglish)** (`Qwen3-TTS-12Hz-0.6B-Base`, ~960 MB, **~243 ms TTFA**, `RTF ~0.43x` >2× real-time, Dual-Script Hinglish bridge) and **[Perla Ears v1](https://huggingface.co/ramanprasad/perla-whisper-large-v3-turbo-hinglish)** (`whisper-large-v3-turbo` LoRA, ~442 MB, 3.6× smaller than FP16, `MUCS-Hinglish` WER **86.40% -> 42.15%**, clean pure Roman Hinglish output). |
 | **Perla Voice-First Orchestrator (Phase 1 & 2)** | Non-blocking `WorkerPool` (max 4 concurrent workers, per-repo write-lock serialization, process-tree cancellation), smart `OrchestratorRouter` (direct fast chat vs background worker delegation via `"background mein karo"` or multi-step coding/research tasks), voice & Telegram commands (`"workers status"`, `"running tasks"`, `"cancel task 1"`, `"sab tasks cancel karo"`, `"task 1 ka result batao"`, `/workers` — personal todos `"my tasks"` untouched), Brain tools (`delegate_task`, `list_worker_tasks`, `cancel_worker_task`), and Dashboard **Live Workers** panel (`/api/workers*`, SSE `workers_active`, CSRF-locked Cancel/Cancel-All). |
 | **Live PTY & Standalone AI Brains** | Wrap live interactive **`agy`** or **`claude`** TUI (with scoped Claude Code session watching), run the built-in **Standalone Streaming Brain** (`auto` failover across Groq, Gemini, NVIDIA NIM, Apple `FoundationModels`, and local Ollama), or use **Zero-LLM Local-Only Mode** — plain `perla-live` auto-enables both Dashboard and Telegram Bridge when credentials exist. |
 | **Perla Flow Dictation** | Global push-to-dictate (**`⌥D`** on macOS / **`Alt+Shift+D`** on Windows) into any focused app with app-aware formatting (Slack, Email, IDE, Terminal), personal dictionary, fail-closed password/secure-field refusal, atomic clipboard preservation, and `"undo dictation"`. |
@@ -52,7 +56,8 @@ Run Perla with its built-in **Standalone Streaming Brain** (free tiers on Groq, 
 - **Living Pearl Orb HUD & Smart Menu Bar** — Compiled Cocoa/Carbon/QuartzCore floating orb (`ui/perla-hud`, ~0% idle CPU) with real-time syllable ripples, auto-flipping glass reply bubble (live streaming captions, 4-bar voice waveform / thinking dots, click-to-copy, hover pause), magnetic edge snapping across restarts, Pearl/Midnight/Aurora themes, contextual emoji badges, responsive hover mini-buttons (**Mic**, **Mute**, **Stop** cancelling >20s PTY turns without re-arming mic, **Screenshot** with screen bubble), and global **`⌥Space`** / **`⌥⇧M`** / **`⌥⇧S`** hotkeys.
 - **Hardware AEC, Adaptive Barge-In, Zero-Training KWS, Voiceprint Lock & Smart Turn** — Uses native macOS CoreAudio `VoiceProcessingIO` (`ui/perla-aec`, automatic PortAudio fallback) + adaptive speaker echo calibration so you can interrupt Perla mid-sentence in ~2 ms on earbuds or speakers. Two-stage RMS + **Silero ONNX VAD** (~5 MB RAM), **zero-training `sherpa-onnx` custom KWS** via plain-text `~/.perla/keywords.txt` (`wake`/`sleep`/`stop`, with `openWakeWord` and Silero/Whisper fallback saving ~480 MB RAM), optional **Owner Voiceprint Lock** (3D-Speaker CAM++ ONNX + offline DSP MFCC/pitch fallback so TV/YouTube/roommates don't hijack Perla), **Acoustic Semantic Smart Turn** (`pipecat-ai/smart-turn` INT8 ONNX + zero-dep Hinglish/English prosody fallback), macOS 26 **`SpeechAnalyzer`** live captions (`ui/perla-stt`) with smart hybrid routing to MLX Whisper (`large-v3-turbo`), Bluetooth A2DP-safe `prefer_builtin_mic`, and optional `stt.idle_unload_seconds`.
 - **Mute/Unmute Privacy & Auto-Healing Capture** — Muting releases the hardware microphone completely (`0%` capture CPU, macOS orange mic dot **OFF**); unmuting or pressing Push-to-Talk restarts a fresh capture stream and resets VAD/KWS state cleanly, backed by a 5-second capture stall auto-heal watchdog.
-- **Standalone Streaming Brain + Voice Upgrade (Waves 1–3) Multi-Engine TTS** — Pure-stdlib SSE streaming straight into an incremental `ClauseSplitter` -> dynamic context prosody (question/empathy/upbeat) & 40 Roman-Hindi pronunciation fixes -> **zero-disk streaming Edge Neural TTS** (`en-IN-NeerjaExpressiveNeural` + automatic Devanagari `hi-IN-SwaraNeural`) with gapless audio DSP (trailing-silence trim, 9ms cosine edge fades/crossfade, punctuation-aware pauses) and 12 instant 0 ms intent-bucketed normalized backchannels (also active on live `agy`/`claude` PTY turns). Also supports 100% free offline **Chatterbox Multilingual MLX** (`tts.engine: "chatterbox"` + 10s `~/.perla/voice_ref.wav` voice clone + idle auto-unload), incremental streaming **Qwen3-TTS MLX** + auto-reload, **Kokoro Multi-Lang Hindi** (`hf_alpha`/`hf_beta`), optional **Sarvam AI Bulbul** (`SARVAM_API_KEY` with instant silent failover to Edge-TTS), and macOS `say`.
+- **Custom Open-Source Hinglish Voice & Ears (Apple Silicon 4-bit MLX)** — Run Perla 100% offline with our public Hugging Face Hinglish models: **[Perla Voice v3](https://huggingface.co/ramanprasad/perla-qwen3-tts-0.6b-hinglish)** (`Qwen3-TTS-12Hz-0.6B-Base` Dual-Script Hinglish + Same-Voice English replay fine-tune, ~960 MB local, **~243 ms TTFA**, true chunk streaming at `RTF ~0.43x`, >2× faster than real-time) paired with **[Perla Ears v1](https://huggingface.co/ramanprasad/perla-whisper-large-v3-turbo-hinglish)** (`whisper-large-v3-turbo` tech-Hinglish LoRA, ~442 MB local, 3.6× smaller than FP16, `MUCS-Hinglish` WER improved **86.40% -> 42.15% (+44.25 pts)** with clean pure Roman Hinglish output and zero English catastrophic forgetting).
+- **Standalone Streaming Brain + Voice Upgrade (Waves 1–3) Multi-Engine TTS** — Pure-stdlib SSE streaming straight into an incremental `ClauseSplitter` -> dynamic context prosody (question/empathy/upbeat) & 40 Roman-Hindi pronunciation fixes -> **zero-disk streaming Edge Neural TTS** (`en-IN-NeerjaExpressiveNeural` + automatic Devanagari `hi-IN-SwaraNeural`) with gapless audio DSP (trailing-silence trim, 9ms cosine edge fades/crossfade, punctuation-aware pauses) and 12 instant 0 ms intent-bucketed normalized backchannels (also active on live `agy`/`claude` PTY turns). Also supports 100% free offline **Chatterbox Multilingual MLX** (`tts.engine: "chatterbox"` + 10s `~/.perla/voice_ref.wav` voice clone + idle auto-unload), true chunk-streaming **Qwen3-TTS MLX** (~243 ms TTFA on 4-bit MLX, opt-in Roman-to-Dual-Script Hinglish bridge & auto-reload), **Kokoro Multi-Lang Hindi** (`hf_alpha`/`hf_beta`), optional **Sarvam AI Bulbul** (`SARVAM_API_KEY` with instant silent failover to Edge-TTS), and macOS `say`.
 - **Perla Voice-First Orchestrator (Phase 1 & 2)** — Non-blocking `WorkerPool` (max 4 concurrent background workers, per-repo write-lock serialization, full process-tree cancellation) paired with a smart `OrchestratorRouter` that keeps quick queries direct while delegating `"background mein karo"` or multi-step coding/research requests cleanly, managed via voice/Telegram commands (`/workers`, `"workers status"`, `"cancel task 1"`), Brain tools, and the Dashboard **Live Workers** panel.
 - **True Live PTY Mode (`agy` / `claude`) + Headless Mode (`--headless`)** — Talk hands-free or type normally inside live `agy` or `claude` (with native Claude Code `~/.claude/projects/**/*.jsonl` watcher), or run headless as a menu-bar/tray assistant with opt-in login autostart.
 - **Local Pearl Visual Control Center & "Second Brain" Folder RAG** — Zero-dependency localhost-only Pearl UI (`perla-dashboard` / `perla-live --dashboard` on `http://127.0.0.1:7788`, CSRF/Host/Origin-guarded, write-only `0600` secrets, dark/light themes) plus incremental **Local Second-Brain Folder RAG** (SQLite WAL + FTS5 + bilingual Hinglish↔English RRF search with exact file/section citations across PDF, PPTX, XLSX, CSV, Markdown & code, strict symlink root-containment, and secret exclusion).
@@ -219,6 +224,50 @@ Even with **no LLM backend, no subscription, and no API key at all**, Perla's ~1
 - **System Toggles & Window Tiling** (`"dark mode on"`, `"brightness up"`, `"window left half"`, `"volume up"`)
 - **Composable Voice Routines** (`"study time"`, `"work start"`, `"break time"`, `~/.perla/routines.yaml`)
 - **Zero-OAuth Google Calendar `.ics` Queries**, **Voice Self-Diagnostics**, and **Consent-First Meeting Recording** (local heuristic summary fallback)
+
+---
+
+## Custom Open-Source Hinglish Voice & Ears Models (Apple Silicon MLX)
+
+Perla ships with two custom fine-tuned open-source Hinglish speech models published publicly on Hugging Face, quantized to **4-bit Apple Silicon MLX** for fast, 100% offline speech synthesis and recognition:
+
+| Model | Hugging Face Repo | Base & Training | Local 4-bit MLX Footprint | Key Results |
+|---|---|---|---|---|
+| **Perla Voice v3 (TTS)** | [`ramanprasad/perla-qwen3-tts-0.6b-hinglish`](https://huggingface.co/ramanprasad/perla-qwen3-tts-0.6b-hinglish) | `Qwen3-TTS-12Hz-0.6B-Base` — Dual-Script Hinglish + Same-Voice English replay fine-tune (6,875 studio-cleaned clips up to 15.5s for natural long-form teaching & conversation) | **~960 MB** (100% offline) | **~243 ms Time-to-First-Audio (TTFA)** with true chunk streaming (`RTF ~0.43x`, >2× faster than real-time) |
+| **Perla Ears v1 (STT)** | [`ramanprasad/perla-whisper-large-v3-turbo-hinglish`](https://huggingface.co/ramanprasad/perla-whisper-large-v3-turbo-hinglish) | `openai/whisper-large-v3-turbo` — LoRA fine-tuned on 4,286 Indian developer tech-Hinglish + English + Perla voice command clips with room-noise augmentation | **~442 MB** (3.6× smaller than FP16) | Held-out `MUCS-Hinglish` WER improved **86.40% -> 42.15% (+44.25 pts)**; clean pure Roman Hinglish output (no Devanagari mangling of tech terms like Python, Docker, ML, binary search) & zero English catastrophic forgetting |
+
+### Invisible Roman-to-Dual-Script Hinglish Bridge (TTS)
+
+Enable `tts.qwen3_dual_script_hinglish: true` (or `PERLA_QWEN3_DUAL_SCRIPT_HINGLISH=true`) so your terminal, console, and HUD captions stay **100% Roman Hinglish** while Perla's speech synthesizer receives clean dual-script Hindi + English text under the hood for crystal-clear Hinglish pronunciation.
+
+### Enabling Local Hinglish Voice & Ears (`~/.perla/secrets.env` or `config.yaml`)
+
+Both `~/.perla/secrets.env` overrides and `config.yaml` model paths support **automatic `~/` tilde path expansion**. Place your local 4-bit MLX model folders under `~/.perla/models/` (or point directly to a Hugging Face repo ID) and activate via `~/.perla/secrets.env`:
+
+```bash
+# ~/.perla/secrets.env (chmod 600) — local overrides without modifying tracked config.yaml
+PERLA_TTS_ENGINE="qwen3"
+PERLA_QWEN3_MODEL="~/.perla/models/perla-qwen3-tts-0.6b-hinglish-4bit"
+PERLA_QWEN3_VOICE="perla"
+PERLA_QWEN3_DUAL_SCRIPT_HINGLISH="true"
+PERLA_QWEN3_STREAMING_INTERVAL="0.5"
+
+PERLA_STT_MODEL="~/.perla/models/perla-whisper-large-v3-turbo-hinglish-4bit"
+```
+
+Or configure the equivalent keys directly in `config.yaml`:
+
+```yaml
+stt:
+  model: "~/.perla/models/perla-whisper-large-v3-turbo-hinglish-4bit"
+
+tts:
+  engine: "qwen3"
+  qwen3_model: "~/.perla/models/perla-qwen3-tts-0.6b-hinglish-4bit"
+  qwen3_voice: "perla"
+  qwen3_dual_script_hinglish: true
+  qwen3_streaming_interval: 0.5
+```
 
 ---
 
@@ -474,7 +523,7 @@ Say `"diagnostics chalao"`, `"audio check karo"`, or `"run diagnostics"` anytime
 - **12 Intent-Bucketed Normalized Backchannels**: Zero-latency loudness-normalized Hinglish backchannels grouped across 12 conversational intents — now also active during live **`agy`** and **`claude`** PTY turns while your agent thinks.
 - **Offline & Cloud Neural Voice Engines**:
   - **Chatterbox Multilingual MLX (`tts.engine: "chatterbox"`)**: 100% free offline Apple Silicon multilingual neural TTS supporting 10-second zero-shot voice cloning via `~/.perla/voice_ref.wav` and automatic idle model unloading to reclaim unified memory.
-  - **Incremental Streaming Qwen3-TTS (`tts.engine: "qwen3"`)**: Low-TTFA incremental sentence streaming on Apple Silicon MLX with automatic model reload after idle unload.
+  - **True Chunk-Streaming Qwen3-TTS (`tts.engine: "qwen3"`)**: 100% offline Apple Silicon MLX synthesis with true chunk streaming (`qwen3_streaming_interval: 0.5`), automatic model reload after idle unload, and an opt-in **Roman-to-Dual-Script Hinglish bridge** (`qwen3_dual_script_hinglish: true`) that keeps terminal/HUD text in Roman Hinglish while giving speech synthesis crisp Hindi + English pronunciation. Pairs seamlessly with our custom open-source **[Perla Voice v3](https://huggingface.co/ramanprasad/perla-qwen3-tts-0.6b-hinglish)** 4-bit MLX model (~960 MB, **~243 ms TTFA**, `RTF ~0.43x`).
   - **Kokoro Multi-Lang Hindi (`tts.engine: "kokoro"`)**: Lightweight offline ONNX voices including Hindi presets `hf_alpha` and `hf_beta`.
   - **Sarvam AI Bulbul (`tts.engine: "sarvam"`, optional)**: High-naturalness Indian voice synthesis via `SARVAM_API_KEY` in `~/.perla/secrets.env`, with instant silent failover to Edge-TTS if rate-limited or offline.
 
@@ -711,7 +760,7 @@ perla-live/
 │   │   ├── edge_tts_engine.py        # Free Microsoft Edge Neural TTS (dynamic prosody + gapless DSP + zero-disk stream)
 │   │   ├── backchannels.py           # 12 intent-bucketed loudness-normalized backchannels (also active on live PTY turns)
 │   │   ├── chatterbox_tts.py         # 100% free offline Chatterbox Multilingual MLX (10s voice_ref.wav clone + idle unload)
-│   │   ├── qwen3_tts.py              # Offline Apple Silicon MLX Qwen3-TTS (incremental streaming + auto-reload)
+│   │   ├── qwen3_tts.py              # Offline Apple Silicon MLX Qwen3-TTS (true chunk streaming ~243ms TTFA, dual-script Hinglish bridge & auto-reload)
 │   │   ├── kokoro_tts.py             # Offline Kokoro ONNX TTS (incl. Multi-Lang Hindi `hf_alpha`/`hf_beta`)
 │   │   ├── sarvam_tts.py             # Optional Sarvam AI Bulbul TTS (`SARVAM_API_KEY`, silent failover to Edge-TTS)
 │   │   ├── sherpa_tts.py             # Offline sherpa-onnx TTS wrapper & Kokoro Multi-Lang Hindi integration
@@ -795,7 +844,7 @@ perla-live/
 │       ├── screen.py                 # Screen awareness trigger detection & silent capture
 │       └── subprocess_utils.py       # Cross-platform subprocess pipe cleanup, zombie reaping & Windows no-window helpers
 ├── assets/                           # Synthesized cue WAV sounds (ding, send, error)
-└── tests/                            # 1,180+ unit/UI/contract/Windows-parity/Swift-UI + 3 live E2E pytest suites
+└── tests/                            # 1,450+ unit/UI/contract/Windows-parity/Swift-UI + 3 live E2E pytest suites
 ```
 
 ---
@@ -808,7 +857,8 @@ All runtime settings live in [`config.yaml`](config.yaml) and **hot-reload autom
 
 | Path | Purpose |
 |---|---|
-| `~/.perla/secrets.env` | Private API keys (`GROQ_API_KEY`, `GEMINI_API_KEY`, `NVIDIA_API_KEY`, `SARVAM_API_KEY`), `GOOGLE_CALENDAR_ICS_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_CHAT_ID` (`chmod 600`, write-only via Dashboard) |
+| `~/.perla/secrets.env` | Private API keys (`GROQ_API_KEY`, `GEMINI_API_KEY`, `NVIDIA_API_KEY`, `SARVAM_API_KEY`), `GOOGLE_CALENDAR_ICS_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_CHAT_ID`, plus optional local model overrides (`PERLA_TTS_ENGINE`, `PERLA_QWEN3_*`, `PERLA_STT_*`) (`chmod 600`, write-only via Dashboard) |
+| `~/.perla/models/` | Local neural voice pack (`perla-doctor --setup-models`) and optional local 4-bit MLX Hinglish Voice (`Perla Voice v3`) & Ears (`Perla Ears v1`) models |
 | `~/.perla/voice_ref.wav` | Optional 10-second reference clip for offline Chatterbox Multilingual MLX voice cloning |
 | `~/.perla/keywords.txt` | Plain-text zero-training `sherpa-onnx` KWS keywords (`wake` / `sleep` / `stop`) |
 | `~/.perla/voiceprints/` | Multi-user local Voiceprint Lock profiles (`<name>.npy`, `<name>_anchor.npy`, `.json`, `chmod 600`) |
@@ -836,9 +886,13 @@ All runtime settings live in [`config.yaml`](config.yaml) and **hot-reload autom
 | `PERLA_BRAIN_PROVIDER` | `brain.provider` (`auto` / `groq` / `gemini` / `nvidia` / `ollama` / `openai-compat`) |
 | `PERLA_BRAIN_MODEL` | `brain.model` |
 | `PERLA_STT_ENGINE` | `stt.engine` (`hybrid` / `apple` / `whisper`) |
-| `PERLA_STT_MODEL` | `stt.model` |
+| `PERLA_STT_MODEL` | `stt.model` (supports Hugging Face repo IDs and local paths with automatic `~/` expansion, e.g., `~/.perla/models/perla-whisper-large-v3-turbo-hinglish-4bit`) |
 | `PERLA_TTS_ENGINE` | `tts.engine` (`edge` / `chatterbox` / `qwen3` / `kokoro` / `sarvam` / `macos`) |
 | `PERLA_TTS_VOICE` | `tts.edge_voice` / `tts.voice` |
+| `PERLA_QWEN3_MODEL` | `tts.qwen3_model` (supports Hugging Face repo IDs and local paths with automatic `~/` expansion, e.g., `~/.perla/models/perla-qwen3-tts-0.6b-hinglish-4bit`) |
+| `PERLA_QWEN3_VOICE` | `tts.qwen3_voice` (e.g., `perla`) |
+| `PERLA_QWEN3_DUAL_SCRIPT_HINGLISH` | `tts.qwen3_dual_script_hinglish` (`true` / `false` — invisible Roman-to-Dual-Script Hinglish bridge for Qwen3-TTS) |
+| `PERLA_QWEN3_STREAMING_INTERVAL` | `tts.qwen3_streaming_interval` (progressive chunk streaming interval in seconds, default `0.5`) |
 | `PERLA_WAKE_PHRASE` | `wake.phrase` |
 | `PERLA_LOG_LEVEL` | `logging.level` |
 | `PERLA_LOG_DIR` | `logging.dir` |
@@ -848,10 +902,10 @@ All runtime settings live in [`config.yaml`](config.yaml) and **hot-reload autom
 
 ## Testing & Verification
 
-Perla includes a comprehensive **1,180+ unit/UI + 3 live E2E** regression suite (covering V2–V4 waves, Voice Upgrade Waves 1–3, HUD mini-buttons, Perla Voice-First Orchestrator Phases 1 & 2, Senior SWE Mentor Phases 1–3, multi-user voiceprint, Focus Guardian, Claude live Telegram routing, mute/unmute recovery, QA hardening, cross-platform Windows parity, CI/CD contracts & compiled Swift UI smoke tests), **`19/19` `perla-doctor`** readiness checks, and `ruff` linting:
+Perla includes a comprehensive **1,450+ unit/UI + 3 live E2E** regression suite (covering V2–V4 waves, Voice Upgrade Waves 1–3, Qwen3-TTS chunk streaming & dual-script Hinglish bridge, HUD mini-buttons, Perla Voice-First Orchestrator Phases 1 & 2, Senior SWE Mentor Phases 1–3, multi-user voiceprint, Focus Guardian, Claude live Telegram routing, mute/unmute recovery, QA hardening, cross-platform Windows parity, CI/CD contracts & compiled Swift UI smoke tests), **`19/19` `perla-doctor`** readiness checks, and `ruff` linting:
 
 ```bash
-# Fast full regression guard (1,180+ unit/UI tests + config contracts + compiled Swift HUD smoke + ruff lint)
+# Fast full regression guard (1,450+ unit/UI tests + config contracts + compiled Swift HUD smoke + ruff lint)
 ./scripts/verify.sh
 
 # UI contracts & compiled Swift HUD binary smoke tests only

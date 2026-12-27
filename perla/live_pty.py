@@ -376,6 +376,11 @@ def _build_interactive_cmd(config: PerlaConfig, backend: str) -> list[str]:
     return [bin_path, *list(spec.get("extra_args") or [])]
 
 
+_STT_SECRETS_ENV_KEYS: tuple[str, ...] = (
+    "PERLA_STT_ENGINE",
+    "PERLA_STT_MODEL",
+)
+
 _TTS_SECRETS_ENV_KEYS: tuple[str, ...] = (
     "PERLA_TTS_ENGINE",
     "PERLA_QWEN3_MODEL",
@@ -384,11 +389,16 @@ _TTS_SECRETS_ENV_KEYS: tuple[str, ...] = (
     "PERLA_QWEN3_STREAMING_INTERVAL",
 )
 
+_VOICE_SECRETS_ENV_KEYS: tuple[str, ...] = (
+    *_STT_SECRETS_ENV_KEYS,
+    *_TTS_SECRETS_ENV_KEYS,
+)
 
-def _load_tts_overrides_from_secrets_env(
+
+def _load_voice_overrides_from_secrets_env(
     secrets_path: Optional[str | Path] = None,
 ) -> None:
-    """Seed `PERLA_TTS_ENGINE` / `PERLA_QWEN3_*` from `~/.perla/secrets.env` via `setdefault`.
+    """Seed `PERLA_STT_*` / `PERLA_TTS_*` / `PERLA_QWEN3_*` from `secrets.env` via `setdefault`.
 
     Explicit shell environment variables always take precedence over `secrets.env`.
     """
@@ -396,10 +406,14 @@ def _load_tts_overrides_from_secrets_env(
         secrets = load_secrets_env(secrets_path)
     except Exception:
         return
-    for key in _TTS_SECRETS_ENV_KEYS:
+    for key in _VOICE_SECRETS_ENV_KEYS:
         val = (secrets.get(key) or "").strip()
         if val:
             os.environ.setdefault(key, val)
+
+
+# Backwards-compatible alias kept for callers/tests importing the original helper name.
+_load_tts_overrides_from_secrets_env = _load_voice_overrides_from_secrets_env
 
 
 def _tts_signature(config: PerlaConfig) -> tuple:
@@ -2360,7 +2374,7 @@ class PerlaLivePTY:
             return False
         raw_sec = (self.config.brain.secrets_file or "").strip()
         sec_arg = None if (not raw_sec or raw_sec == "~/.perla/secrets.env") else raw_sec
-        _load_tts_overrides_from_secrets_env(sec_arg)
+        _load_voice_overrides_from_secrets_env(sec_arg)
         try:
             new_cfg = load_config(str(self.config_path))
         except Exception as e:
@@ -8778,7 +8792,7 @@ def main() -> None:
         Path(args.config).expanduser() if args.config else resolve_default_config_path()
     )
     base_dir = resolve_base_dir(config_path)
-    _load_tts_overrides_from_secrets_env()
+    _load_voice_overrides_from_secrets_env()
     config = apply_cli_overrides(load_config(str(config_path)), args)
     config = auto_enable_configured_telegram(config, args)
 

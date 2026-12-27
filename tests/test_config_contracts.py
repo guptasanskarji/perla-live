@@ -211,3 +211,194 @@ class TestQwen3ConfigContracts:
                 "PERLA_QWEN3_STREAMING_INTERVAL",
             ):
                 monkeypatch.delenv(key, raising=False)
+
+
+class TestSTTLocalModelAndSecretsContracts:
+    def test_whisper_mlx_resolve_local_model_expands_tilde_without_hf_hub(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import sys
+        import types
+
+        import numpy as np
+
+        from perla.stt import whisper_mlx as whisper_mod
+        from perla.stt.whisper_mlx import WhisperMLXEngine
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        model_dir = tmp_path / ".perla" / "models" / "perla-whisper-large-v3-turbo-hinglish-4bit"
+        model_dir.mkdir(parents=True)
+        wake_dir = tmp_path / ".perla" / "models" / "perla-whisper-wake-small"
+        wake_dir.mkdir(parents=True)
+        model_file = tmp_path / ".perla" / "models" / "single-file.safetensors"
+        model_file.write_bytes(b"weights")
+
+        hf_calls: list[tuple[tuple, dict]] = []
+
+        def _record_hf_download(*args, **kwargs):
+            hf_calls.append((args, kwargs))
+            return "/unexpected/hf/path"
+
+        monkeypatch.setitem(
+            sys.modules,
+            "huggingface_hub",
+            types.SimpleNamespace(snapshot_download=_record_hf_download),
+        )
+
+        tilde_dir = "~/.perla/models/perla-whisper-large-v3-turbo-hinglish-4bit"
+        resolved_dir = WhisperMLXEngine._resolve_local_model(tilde_dir)
+        assert resolved_dir == str(model_dir)
+        assert not resolved_dir.startswith("~")
+
+        tilde_file = "~/.perla/models/single-file.safetensors"
+        assert WhisperMLXEngine._resolve_local_model(tilde_file) == str(model_file)
+
+        # Empty/whitespace inputs must not resolve to "."
+        assert WhisperMLXEngine._resolve_local_model("") == ""
+        assert WhisperMLXEngine._resolve_local_model("   ") == "   "
+
+        # End-to-end WhisperMLXEngine.load() passes expanded filesystem paths to mlx_whisper
+        seen_paths: list[str] = []
+
+        def _fake_transcribe(_audio, **kwargs):
+            seen_paths.append(str(kwargs.get("path_or_hf_repo", "")))
+            return {"text": "hello perla", "segments": []}
+
+        monkeypatch.setitem(
+            sys.modules,
+            "mlx_whisper",
+            types.SimpleNamespace(transcribe=_fake_transcribe),
+        )
+        monkeypatch.setattr(whisper_mod, "configure_mlx_cache_limit", lambda _limit: None)
+        monkeypatch.setattr(whisper_mod, "clear_mlx_cache", lambda: False)
+
+        eng = WhisperMLXEngine(
+            model=tilde_dir,
+            wake_model="~/.perla/models/perla-whisper-wake-small",
+        )
+        eng.load()
+        assert eng._model_path == str(model_dir)
+        assert eng._wake_model_path == str(wake_dir)
+        assert str(model_dir) in seen_paths
+        assert str(wake_dir) in seen_paths
+        assert all(not p.startswith("~") for p in seen_paths)
+
+        seen_paths.clear()
+        assert eng.transcribe(np.zeros(1600, dtype=np.int16), fast_wake=False) == "hello perla"
+        assert seen_paths[-1] == str(model_dir)
+        assert hf_calls == []
+
+    def test_whisper_mlx_resolve_local_model_resolves_hf_repo_via_snapshot_download(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import sys
+        import types
+
+        from perla.stt.whisper_mlx import WhisperMLXEngine
+
+        calls: list[tuple[str, bool]] = []
+
+        def _fake_snapshot_download(repo_id: str, *, local_files_only: bool = False) -> str:
+            calls.append((repo_id, local_files_only))
+            return "/fake/hf/cache/whisper-large-v3-turbo"
+
+        monkeypatch.setitem(
+            sys.modules,
+            "huggingface_hub",
+            types.SimpleNamespace(snapshot_download=_fake_snapshot_download),
+        )
+
+        repo_id = "mlx-community/whisper-large-v3-turbo"
+        expected_snap = "/fake/hf/cache/whisper-large-v3-turbo"
+        assert WhisperMLXEngine._resolve_local_model(repo_id) == expected_snap
+        assert calls == [(repo_id, True)]
+
+        # Safe fallback to original repo ID when offline snapshot lookup raises
+        def _failing_snapshot_download(*_args, **_kwargs) -> str:
+            raise OSError("not cached locally")
+
+        monkeypatch.setitem(
+            sys.modules,
+            "huggingface_hub",
+            types.SimpleNamespace(snapshot_download=_failing_snapshot_download),
+        )
+        assert WhisperMLXEngine._resolve_local_model(repo_id) == repo_id
+
+    def test_faster_whisper_map_expands_tilde_local_model(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from perla.stt.faster_whisper_engine import map_mlx_model_to_faster_whisper
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        model_dir = tmp_path / ".perla" / "models" / "custom-ct2-whisper"
+        model_dir.mkdir(parents=True)
+
+        resolved = map_mlx_model_to_faster_whisper("~/.perla/models/custom-ct2-whisper")
+        assert resolved == str(model_dir)
+        assert not resolved.startswith("~")
+
+        # Unresolvable tilde username falls through cleanly without raising RuntimeError/OSError
+        bad_tilde = "~nonexistentuser_xyz_999/model"
+        assert map_mlx_model_to_faster_whisper(bad_tilde) == bad_tilde
+
+    def test_stt_secrets_env_seeding_and_shell_precedence(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os
+
+        from perla.live_pty import (
+            _STT_SECRETS_ENV_KEYS,
+            _TTS_SECRETS_ENV_KEYS,
+            _load_tts_overrides_from_secrets_env,
+            _load_voice_overrides_from_secrets_env,
+        )
+
+        assert _STT_SECRETS_ENV_KEYS == ("PERLA_STT_ENGINE", "PERLA_STT_MODEL")
+        assert "PERLA_TTS_ENGINE" in _TTS_SECRETS_ENV_KEYS
+        assert _load_tts_overrides_from_secrets_env is _load_voice_overrides_from_secrets_env
+
+        for key in ("PERLA_STT_ENGINE", "PERLA_STT_MODEL"):
+            monkeypatch.delenv(key, raising=False)
+
+        secrets_file = tmp_path / "secrets.env"
+        secrets_file.write_text(
+            "PERLA_STT_ENGINE=whisper\n"
+            "PERLA_STT_MODEL=~/.perla/models/perla-whisper-large-v3-turbo-hinglish-4bit\n",
+            encoding="utf-8",
+        )
+
+        # Case 1: Both STT keys seeded via setdefault from secrets.env
+        try:
+            _load_tts_overrides_from_secrets_env(secrets_file)
+            cfg = load_config()
+            assert cfg.stt.engine == "whisper"
+            assert cfg.stt.model == "~/.perla/models/perla-whisper-large-v3-turbo-hinglish-4bit"
+        finally:
+            for key in ("PERLA_STT_ENGINE", "PERLA_STT_MODEL"):
+                os.environ.pop(key, None)
+
+        # Case 2: Explicit shell env vars always win over secrets.env
+        with monkeypatch.context() as mp:
+            mp.setenv("PERLA_STT_ENGINE", "hybrid")
+            mp.setenv("PERLA_STT_MODEL", "mlx-community/whisper-large-v3-turbo")
+            _load_tts_overrides_from_secrets_env(secrets_file)
+            cfg_override = load_config()
+            assert cfg_override.stt.engine == "hybrid"
+            assert cfg_override.stt.model == "mlx-community/whisper-large-v3-turbo"
+
+        # Case 3: Partial shell override (only model set in shell, engine comes from secrets.env)
+        try:
+            with monkeypatch.context() as mp:
+                mp.setenv("PERLA_STT_MODEL", "~/custom/shell-model")
+                _load_voice_overrides_from_secrets_env(secrets_file)
+                cfg_partial = load_config()
+                assert cfg_partial.stt.engine == "whisper"
+                assert cfg_partial.stt.model == "~/custom/shell-model"
+        finally:
+            for key in ("PERLA_STT_ENGINE", "PERLA_STT_MODEL"):
+                os.environ.pop(key, None)
+
+        assert "PERLA_STT_ENGINE" not in os.environ
+        assert "PERLA_STT_MODEL" not in os.environ

@@ -550,15 +550,19 @@ class WhisperMLXEngine:
 
     @staticmethod
     def _resolve_local_model(repo_or_path: str) -> str:
-        """Resolve local HF snapshot directory once so live turns never touch the network."""
+        """Resolve local path (`~` expanded) or HF snapshot dir so live turns stay offline."""
+        cleaned = (repo_or_path or "").strip()
+        if not cleaned:
+            return repo_or_path
         try:
             from pathlib import Path
 
-            if Path(repo_or_path).exists():
-                return repo_or_path
+            expanded = Path(cleaned).expanduser()
+            if expanded.exists():
+                return str(expanded)
             from huggingface_hub import snapshot_download
 
-            return snapshot_download(repo_or_path, local_files_only=True)
+            return snapshot_download(cleaned, local_files_only=True)
         except Exception:
             return repo_or_path
 
