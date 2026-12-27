@@ -402,3 +402,124 @@ class TestSTTLocalModelAndSecretsContracts:
 
         assert "PERLA_STT_ENGINE" not in os.environ
         assert "PERLA_STT_MODEL" not in os.environ
+
+
+class TestVoiceprintEnvOverridesAndSecretsContracts:
+    def test_voiceprint_env_overrides_boolean_threshold_clamping_and_invalid_values(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Base YAML with explicit voiceprint_enabled: false and threshold: 0.72
+        base_yaml = tmp_path / "config.yaml"
+        base_yaml.write_text(
+            "wake:\n  voiceprint_enabled: false\n  voiceprint_threshold: 0.72\n",
+            encoding="utf-8",
+        )
+
+        # Truthy values enable voiceprint
+        for raw_true in ("true", "1", "on", "yes", " TRUE "):
+            monkeypatch.setenv("PERLA_VOICEPRINT_ENABLED", raw_true)
+            cfg = load_config(base_yaml)
+            assert cfg.wake.voiceprint_enabled is True
+
+        # Falsey values disable voiceprint even when YAML enables it
+        enabled_yaml = tmp_path / "enabled.yaml"
+        enabled_yaml.write_text(
+            "wake:\n  voiceprint_enabled: true\n  voiceprint_threshold: 0.72\n",
+            encoding="utf-8",
+        )
+        for raw_false in ("false", "0", "off", "no", " OFF "):
+            monkeypatch.setenv("PERLA_VOICEPRINT_ENABLED", raw_false)
+            cfg = load_config(enabled_yaml)
+            assert cfg.wake.voiceprint_enabled is False
+
+        # Unrecognized values are ignored cleanly (preserve YAML/default value)
+        for raw_bad in ("maybe", "", "2", "nope"):
+            monkeypatch.setenv("PERLA_VOICEPRINT_ENABLED", raw_bad)
+            assert load_config(base_yaml).wake.voiceprint_enabled is False
+            assert load_config(enabled_yaml).wake.voiceprint_enabled is True
+
+        monkeypatch.delenv("PERLA_VOICEPRINT_ENABLED", raising=False)
+
+        # Valid threshold parses cleanly
+        monkeypatch.setenv("PERLA_VOICEPRINT_THRESHOLD", "0.65")
+        assert load_config(base_yaml).wake.voiceprint_threshold == pytest.approx(0.65)
+
+        # Out-of-range thresholds clamp cleanly to [0.0, 1.0]
+        monkeypatch.setenv("PERLA_VOICEPRINT_THRESHOLD", "-0.25")
+        assert load_config(base_yaml).wake.voiceprint_threshold == pytest.approx(0.0)
+
+        monkeypatch.setenv("PERLA_VOICEPRINT_THRESHOLD", "1.75")
+        assert load_config(base_yaml).wake.voiceprint_threshold == pytest.approx(1.0)
+
+        # Invalid / non-finite thresholds are ignored cleanly
+        for bad_thresh in ("not-a-float", "", "nan", "NaN", "inf", "-inf"):
+            monkeypatch.setenv("PERLA_VOICEPRINT_THRESHOLD", bad_thresh)
+            assert load_config(base_yaml).wake.voiceprint_threshold == pytest.approx(0.72)
+
+    def test_voiceprint_secrets_env_seeding_and_shell_precedence(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os
+
+        from perla.live_pty import (
+            _STT_SECRETS_ENV_KEYS,
+            _TTS_SECRETS_ENV_KEYS,
+            _VOICE_SECRETS_ENV_KEYS,
+            _WAKE_SECRETS_ENV_KEYS,
+            _load_tts_overrides_from_secrets_env,
+            _load_voice_overrides_from_secrets_env,
+        )
+
+        assert _WAKE_SECRETS_ENV_KEYS == (
+            "PERLA_VOICEPRINT_ENABLED",
+            "PERLA_VOICEPRINT_THRESHOLD",
+        )
+        for key in _WAKE_SECRETS_ENV_KEYS:
+            assert key in _VOICE_SECRETS_ENV_KEYS
+        assert _STT_SECRETS_ENV_KEYS == ("PERLA_STT_ENGINE", "PERLA_STT_MODEL")
+        assert "PERLA_TTS_ENGINE" in _TTS_SECRETS_ENV_KEYS
+        assert _load_tts_overrides_from_secrets_env is _load_voice_overrides_from_secrets_env
+
+        for key in _WAKE_SECRETS_ENV_KEYS:
+            monkeypatch.delenv(key, raising=False)
+
+        secrets_file = tmp_path / "secrets.env"
+        secrets_file.write_text(
+            "PERLA_VOICEPRINT_ENABLED=true\n"
+            "PERLA_VOICEPRINT_THRESHOLD=0.68\n",
+            encoding="utf-8",
+        )
+
+        # Case 1: Both voiceprint keys seeded via setdefault from secrets.env
+        try:
+            _load_voice_overrides_from_secrets_env(secrets_file)
+            cfg = load_config()
+            assert cfg.wake.voiceprint_enabled is True
+            assert cfg.wake.voiceprint_threshold == pytest.approx(0.68)
+        finally:
+            for key in _WAKE_SECRETS_ENV_KEYS:
+                os.environ.pop(key, None)
+
+        # Case 2: Explicit shell env vars always win over secrets.env
+        with monkeypatch.context() as mp:
+            mp.setenv("PERLA_VOICEPRINT_ENABLED", "false")
+            mp.setenv("PERLA_VOICEPRINT_THRESHOLD", "0.85")
+            _load_voice_overrides_from_secrets_env(secrets_file)
+            cfg_override = load_config()
+            assert cfg_override.wake.voiceprint_enabled is False
+            assert cfg_override.wake.voiceprint_threshold == pytest.approx(0.85)
+
+        # Case 3: Partial shell override (threshold from shell, enabled from secrets.env)
+        try:
+            with monkeypatch.context() as mp:
+                mp.setenv("PERLA_VOICEPRINT_THRESHOLD", "0.55")
+                _load_voice_overrides_from_secrets_env(secrets_file)
+                cfg_partial = load_config()
+                assert cfg_partial.wake.voiceprint_enabled is True
+                assert cfg_partial.wake.voiceprint_threshold == pytest.approx(0.55)
+        finally:
+            for key in _WAKE_SECRETS_ENV_KEYS:
+                os.environ.pop(key, None)
+
+        assert "PERLA_VOICEPRINT_ENABLED" not in os.environ
+        assert "PERLA_VOICEPRINT_THRESHOLD" not in os.environ

@@ -889,6 +889,19 @@ def _apply_env_overrides(cfg: PerlaConfig) -> PerlaConfig:
             pass
     if val := os.environ.get("PERLA_WAKE_PHRASE"):
         cfg.wake.phrase = val
+    if (raw_vp := os.environ.get("PERLA_VOICEPRINT_ENABLED")) is not None:
+        low_vp = raw_vp.strip().lower()
+        if low_vp in ("1", "true", "yes", "on"):
+            cfg.wake.voiceprint_enabled = True
+        elif low_vp in ("0", "false", "no", "off"):
+            cfg.wake.voiceprint_enabled = False
+    if (raw_vpt := os.environ.get("PERLA_VOICEPRINT_THRESHOLD")) is not None:
+        try:
+            vpt_val = float(raw_vpt.strip())
+            if math.isfinite(vpt_val):
+                cfg.wake.voiceprint_threshold = max(0.0, min(1.0, vpt_val))
+        except ValueError:
+            pass
     if val := os.environ.get("PERLA_LOG_LEVEL"):
         cfg.logging.level = val
     if val := os.environ.get("PERLA_LOG_DIR"):

@@ -389,16 +389,22 @@ _TTS_SECRETS_ENV_KEYS: tuple[str, ...] = (
     "PERLA_QWEN3_STREAMING_INTERVAL",
 )
 
+_WAKE_SECRETS_ENV_KEYS: tuple[str, ...] = (
+    "PERLA_VOICEPRINT_ENABLED",
+    "PERLA_VOICEPRINT_THRESHOLD",
+)
+
 _VOICE_SECRETS_ENV_KEYS: tuple[str, ...] = (
     *_STT_SECRETS_ENV_KEYS,
     *_TTS_SECRETS_ENV_KEYS,
+    *_WAKE_SECRETS_ENV_KEYS,
 )
 
 
 def _load_voice_overrides_from_secrets_env(
     secrets_path: Optional[str | Path] = None,
 ) -> None:
-    """Seed `PERLA_STT_*` / `PERLA_TTS_*` / `PERLA_QWEN3_*` from `secrets.env` via `setdefault`.
+    """Seed `PERLA_STT_*` / `PERLA_TTS_*` / `PERLA_QWEN3_*` / `PERLA_VOICEPRINT_*` from `secrets.env` via `setdefault`.
 
     Explicit shell environment variables always take precedence over `secrets.env`.
     """

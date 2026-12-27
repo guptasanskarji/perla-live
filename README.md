@@ -857,7 +857,7 @@ All runtime settings live in [`config.yaml`](config.yaml) and **hot-reload autom
 
 | Path | Purpose |
 |---|---|
-| `~/.perla/secrets.env` | Private API keys (`GROQ_API_KEY`, `GEMINI_API_KEY`, `NVIDIA_API_KEY`, `SARVAM_API_KEY`), `GOOGLE_CALENDAR_ICS_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_CHAT_ID`, plus optional local model overrides (`PERLA_TTS_ENGINE`, `PERLA_QWEN3_*`, `PERLA_STT_*`) (`chmod 600`, write-only via Dashboard) |
+| `~/.perla/secrets.env` | Private API keys (`GROQ_API_KEY`, `GEMINI_API_KEY`, `NVIDIA_API_KEY`, `SARVAM_API_KEY`), `GOOGLE_CALENDAR_ICS_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_CHAT_ID`, plus optional local overrides (`PERLA_TTS_ENGINE`, `PERLA_QWEN3_*`, `PERLA_STT_*`, `PERLA_VOICEPRINT_*`) (`chmod 600`, write-only via Dashboard) |
 | `~/.perla/models/` | Local neural voice pack (`perla-doctor --setup-models`) and optional local 4-bit MLX Hinglish Voice (`Perla Voice v3`) & Ears (`Perla Ears v1`) models |
 | `~/.perla/voice_ref.wav` | Optional 10-second reference clip for offline Chatterbox Multilingual MLX voice cloning |
 | `~/.perla/keywords.txt` | Plain-text zero-training `sherpa-onnx` KWS keywords (`wake` / `sleep` / `stop`) |
@@ -894,6 +894,8 @@ All runtime settings live in [`config.yaml`](config.yaml) and **hot-reload autom
 | `PERLA_QWEN3_DUAL_SCRIPT_HINGLISH` | `tts.qwen3_dual_script_hinglish` (`true` / `false` — invisible Roman-to-Dual-Script Hinglish bridge for Qwen3-TTS) |
 | `PERLA_QWEN3_STREAMING_INTERVAL` | `tts.qwen3_streaming_interval` (progressive chunk streaming interval in seconds, default `0.5`) |
 | `PERLA_WAKE_PHRASE` | `wake.phrase` |
+| `PERLA_VOICEPRINT_ENABLED` | `wake.voiceprint_enabled` (`true` / `false` — enable local Voiceprint Lock without modifying `config.yaml`; also seeded from `~/.perla/secrets.env`) |
+| `PERLA_VOICEPRINT_THRESHOLD` | `wake.voiceprint_threshold` (cosine similarity threshold clamped to `0.0`–`1.0`, default `0.72`; also seeded from `~/.perla/secrets.env`) |
 | `PERLA_LOG_LEVEL` | `logging.level` |
 | `PERLA_LOG_DIR` | `logging.dir` |
 | `OLLAMA_BASE_URL` / `PERLA_OLLAMA_MODEL` / `PERLA_OLLAMA_VISION_MODEL` | Optional local Ollama host, chat model, and vision model overrides |
