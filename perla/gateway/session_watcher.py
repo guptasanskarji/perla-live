@@ -121,12 +121,42 @@ _SYSTEM_MSG_TAG_RE = re.compile(
 _VOICE_MODE_PREFIX_RE = re.compile(r"^\[Voice Mode:[^\]]*\]\s*", re.IGNORECASE)
 _TELEGRAM_TAG_RE = re.compile(r"^\[Telegram\]\s*", re.IGNORECASE)
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_UUID_SESSION_ID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_MAX_CATEGORY_LEN = 24
 
 
 def _is_valid_session_id(session_id: str) -> bool:
     if not isinstance(session_id, str) or not session_id or ".." in session_id:
         return False
     return bool(_SAFE_SESSION_ID_RE.fullmatch(session_id))
+
+
+def normalize_category(category: Optional[str]) -> str:
+    """Normalize a session category to a lowercase `[a-z0-9_-]` slug (max 24 chars, '' when unset)."""
+    if not category:
+        return ""
+    raw = str(category).strip().lower()
+    if not raw:
+        return ""
+    slug = re.sub(r"\s+", "-", raw)
+    slug = re.sub(r"[^a-z0-9_-]+", "", slug)
+    slug = slug.strip("-_")
+    return slug[:_MAX_CATEGORY_LEN]
+
+
+def format_resume_command(kind: str, session_id: str) -> str:
+    """Return exact CLI open/resume command (`agy --resume <id>` or `claude --resume <id>`)."""
+    sid = str(session_id or "").strip()
+    if not _is_valid_session_id(sid):
+        return ""
+    clean_kind = str(kind or "").strip().lower()
+    if clean_kind == "agy":
+        return f"agy --resume {sid}"
+    if clean_kind == "claude":
+        return f"claude --resume {sid}"
+    return ""
 
 # Natural English & Hinglish command patterns
 _LIST_PINNED_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -290,7 +320,7 @@ _SEND_WATCHED_PATTERNS: tuple[re.Pattern[str], ...] = (
 _SEND_TARGETED_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"^(?:please\s+|perla\s+)?session\s+(?P<ref>[^\s:]+(?:\s+[^\s:]+){0,3}?)\s+"
-        r"(?:ko|se)\s+(?:bolo|bol|bhejo|send\s+karo|poocho|pucho)\s*[:,-]?\s*(?P<prompt>.+)$",
+        r"(?:ko|se)\s+(?:bolo|bol|batao|bhejo|send\s+karo|poocho|pucho)\s*[:,-]?\s*(?P<prompt>.+)$",
         re.IGNORECASE | re.DOTALL,
     ),
     re.compile(
@@ -357,6 +387,56 @@ _STATUS_IMPLICIT_REF_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+# Implicit session prompt (e.g. "study me dekho explain CAP theorem"): only claims match if `ref` resolves
+_SEND_IMPLICIT_REF_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:please\s+|perla\s+)?(?P<ref>[^\s:]+(?:\s+[^\s:]+){0,2}?)(?:\s+session)?\s+"
+        r"(?:me|mein)\s+(?:dekho|check\s+karo|poocho|pucho)\s*[:,-]?\s+(?P<prompt>.+)$",
+        re.IGNORECASE | re.DOTALL,
+    ),
+)
+
+
+@dataclass
+class PinnedSession:
+    """Persistent pinned session entry stored in `~/.perla/pinned_sessions.json`."""
+
+    kind: str  # "agy" | "claude"
+    session_id: str
+    title: str = ""
+    category: str = ""
+
+    def __post_init__(self) -> None:
+        clean_kind = str(self.kind or "agy").strip().lower()
+        self.kind = clean_kind if clean_kind in ("agy", "claude") else "agy"
+        self.session_id = str(self.session_id or "").strip()
+        self.title = redact_secrets(str(self.title or "").strip())
+        self.category = normalize_category(self.category)
+
+    @property
+    def resume_command(self) -> str:
+        return format_resume_command(self.kind, self.session_id)
+
+    def to_json_dict(self) -> dict[str, str]:
+        out: dict[str, str] = {
+            "kind": self.kind,
+            "session_id": self.session_id,
+            "title": self.title,
+        }
+        if self.category:
+            out["category"] = self.category
+        return out
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "session_id": self.session_id,
+            "title": self.title,
+            "category": self.category,
+            "resume_command": self.resume_command,
+        }
+
+
 @dataclass
 class SessionInfo:
     """Metadata describing a discovered `agy` or `claude` transcript session."""
@@ -369,6 +449,11 @@ class SessionInfo:
     updated_epoch: float
     active_recently: bool
     pinned: bool = False
+    category: str = ""
+
+    @property
+    def resume_command(self) -> str:
+        return format_resume_command(self.kind, self.session_id)
 
     def to_dict(self, *, watched: bool = False, now: Optional[float] = None) -> dict[str, Any]:
         return {
@@ -381,6 +466,8 @@ class SessionInfo:
             "active_recently": bool(self.active_recently),
             "watched": bool(watched),
             "pinned": bool(self.pinned),
+            "category": self.category,
+            "resume_command": self.resume_command,
         }
 
 
@@ -567,6 +654,8 @@ class SessionCommandResult:
 
 def format_age(updated_epoch: float, *, now: Optional[float] = None) -> str:
     """Format an epoch timestamp as a concise relative age string."""
+    if float(updated_epoch) <= 0.0:
+        return "idle"
     ref_now = time.time() if now is None else float(now)
     delta = max(0.0, ref_now - float(updated_epoch))
     if delta < 45.0:
@@ -935,13 +1024,15 @@ class MultiSessionManager:
                     if key in seen:
                         continue
                     seen.add(key)
-                    entries.append(
-                        {
-                            "kind": kind,
-                            "session_id": sid,
-                            "title": redact_secrets(str(item.get("title") or "").strip()),
-                        }
-                    )
+                    cat = normalize_category(item.get("category"))
+                    entry_dict: dict[str, str] = {
+                        "kind": kind,
+                        "session_id": sid,
+                        "title": redact_secrets(str(item.get("title") or "").strip()),
+                    }
+                    if cat:
+                        entry_dict["category"] = cat
+                    entries.append(entry_dict)
             self._pinned_cache = [dict(e) for e in entries]
             self._pinned_mtime_ns = cur_mtime
             self._pinned_loaded = True
@@ -963,13 +1054,15 @@ class MultiSessionManager:
             if key in seen:
                 continue
             seen.add(key)
-            clean_entries.append(
-                {
-                    "kind": kind,
-                    "session_id": sid,
-                    "title": redact_secrets(str(item.get("title") or "").strip()),
-                }
-            )
+            cat = normalize_category(item.get("category"))
+            clean_item: dict[str, str] = {
+                "kind": kind,
+                "session_id": sid,
+                "title": redact_secrets(str(item.get("title") or "").strip()),
+            }
+            if cat:
+                clean_item["category"] = cat
+            clean_entries.append(clean_item)
         payload = {"version": 1, "pinned": clean_entries}
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -980,6 +1073,95 @@ class MultiSessionManager:
         self._pinned_cache = [dict(e) for e in clean_entries]
         self._pinned_mtime_ns = _stat_mtime_ns(path)
         self._pinned_loaded = True
+
+    def _synthetic_session_info_for_pinned(
+        self,
+        entry: dict[str, str],
+        *,
+        index: int = 0,
+        agy_meta: Optional[dict[str, dict[str, Any]]] = None,
+    ) -> SessionInfo:
+        """Build a `SessionInfo` for a pinned session whose transcript has not been written yet (idle)."""
+        kind = str(entry.get("kind") or "agy").strip().lower()
+        if kind not in ("agy", "claude"):
+            kind = "agy"
+        sid = str(entry.get("session_id") or "").strip()
+        cat = normalize_category(entry.get("category"))
+        title = str(entry.get("title") or "").strip()
+        if not title and kind == "agy" and agy_meta:
+            title = str((agy_meta.get(sid) or {}).get("title") or "").strip()
+        if not title:
+            title = f"{kind}-{sid[:8]}"
+        if kind == "agy":
+            transcript_path = self.agy_brain_dir / sid / ".system_generated" / "logs" / "transcript.jsonl"
+        else:
+            transcript_path = self.claude_projects_dir / f"{sid}.jsonl"
+        return SessionInfo(
+            index=index,
+            kind=kind,
+            session_id=sid,
+            title=redact_secrets(title),
+            transcript_path=transcript_path,
+            updated_epoch=0.0,
+            active_recently=False,
+            pinned=True,
+            category=cat,
+        )
+
+    def get_pinned_by_category(self, category: str) -> Optional[PinnedSession]:
+        """Look up the primary pinned session for `category` (exact category first, then title token fallback)."""
+        cat = normalize_category(category)
+        if not cat:
+            return None
+        entries = self._load_pinned_entries()
+        # 1. Exact normalized category match
+        for e in entries:
+            if normalize_category(e.get("category")) == cat:
+                return PinnedSession(
+                    kind=e["kind"],
+                    session_id=e["session_id"],
+                    title=e.get("title", ""),
+                    category=e.get("category", ""),
+                )
+        # 2. Fallback: pinned session whose normalized title equals or contains the normalized category token
+        cat_norm = _normalize_session_ref(cat)
+        for e in entries:
+            title_norm = _normalize_session_ref(e.get("title", ""))
+            if not title_norm:
+                continue
+            tokens = title_norm.split()
+            if title_norm == cat_norm or cat_norm in tokens:
+                return PinnedSession(
+                    kind=e["kind"],
+                    session_id=e["session_id"],
+                    title=e.get("title", ""),
+                    category=e.get("category", ""),
+                )
+        for e in entries:
+            title_norm = _normalize_session_ref(e.get("title", ""))
+            if title_norm and cat_norm in title_norm:
+                return PinnedSession(
+                    kind=e["kind"],
+                    session_id=e["session_id"],
+                    title=e.get("title", ""),
+                    category=e.get("category", ""),
+                )
+        return None
+
+    def list_category_sessions(self) -> dict[str, PinnedSession]:
+        """Return a mapping of `category -> PinnedSession` for all category-pinned sessions."""
+        entries = self._load_pinned_entries()
+        out: dict[str, PinnedSession] = {}
+        for e in entries:
+            cat = normalize_category(e.get("category"))
+            if cat and cat not in out:
+                out[cat] = PinnedSession(
+                    kind=e["kind"],
+                    session_id=e["session_id"],
+                    title=e.get("title", ""),
+                    category=cat,
+                )
+        return out
 
     def _pinned_lookup_sets(self) -> tuple[set[tuple[str, str]], set[str], dict[str, dict[str, str]]]:
         entries = self._load_pinned_entries()
@@ -1130,11 +1312,13 @@ class MultiSessionManager:
         is_pinned = self._is_pinned(kind, session_id, pinned_keys, pinned_ids) or self._is_pinned(
             kind, raw_id, pinned_keys, pinned_ids
         )
+        category = ""
         if is_pinned and pinned_by_id:
             pin_meta = pinned_by_id.get(session_id) or pinned_by_id.get(raw_id) or {}
             pin_title = str(pin_meta.get("title") or "").strip()
             if pin_title and pin_title.lower() not in (session_id.lower(), raw_id.lower()):
                 title = pin_title
+            category = normalize_category(pin_meta.get("category"))
         return SessionInfo(
             index=index,
             kind=kind,
@@ -1144,6 +1328,7 @@ class MultiSessionManager:
             updated_epoch=mtime,
             active_recently=(now - mtime) <= ACTIVE_RECENTLY_SECONDS,
             pinned=is_pinned,
+            category=category,
         )
 
     def list_sessions(self, limit: int = 10, *, include_subagents: bool = False) -> list[SessionInfo]:
@@ -1180,7 +1365,22 @@ class MultiSessionManager:
             )
             for idx, (mtime, kind, path, raw_id) in enumerate(candidates, start=1)
         ]
+        # Include any brand-new idle pinned sessions whose transcript.jsonl is not on disk yet
+        discovered_ids = {s.session_id for s in sessions}
+        for entry in self._load_pinned_entries():
+            sid = entry["session_id"]
+            if sid not in discovered_ids and _is_valid_session_id(sid):
+                sessions.append(
+                    self._synthetic_session_info_for_pinned(
+                        entry,
+                        index=len(sessions) + 1,
+                        agy_meta=agy_meta,
+                    )
+                )
+                discovered_ids.add(sid)
+
         sessions.sort(key=lambda s: (0 if s.pinned else 1, -s.updated_epoch))
+        sessions = sessions[:cap]
         for idx, s in enumerate(sessions, start=1):
             s.index = idx
 
@@ -1189,7 +1389,7 @@ class MultiSessionManager:
         return sessions
 
     def list_pinned_sessions(self) -> list[SessionInfo]:
-        """Return all discovered pinned/important sessions sorted newest-first."""
+        """Return all discovered (and idle) pinned/important sessions sorted newest-first."""
         now = time.time()
         pinned_keys, pinned_ids, pinned_by_id = self._pinned_lookup_sets()
         if not pinned_ids:
@@ -1199,6 +1399,7 @@ class MultiSessionManager:
 
         matched: list[SessionInfo] = []
         seen_paths: set[Path] = set()
+        seen_ids: set[str] = set()
         for mtime, kind, path, raw_id in all_candidates:
             if not self._is_pinned(kind, raw_id, pinned_keys, pinned_ids):
                 continue
@@ -1217,6 +1418,7 @@ class MultiSessionManager:
             info.pinned = True
             matched.append(info)
             seen_paths.add(path)
+            seen_ids.add(info.session_id)
 
         # Fallback for Claude transcripts whose internal sessionId differs from filename stem
         if len(matched) < len(pinned_ids):
@@ -1225,7 +1427,8 @@ class MultiSessionManager:
                     continue
                 session_id, title = self._extract_claude_meta(path)
                 if self._is_pinned(kind, session_id, pinned_keys, pinned_ids):
-                    pin_title = str((pinned_by_id.get(session_id) or {}).get("title") or "").strip()
+                    pin_meta = pinned_by_id.get(session_id) or {}
+                    pin_title = str(pin_meta.get("title") or "").strip()
                     if pin_title and pin_title.lower() != session_id.lower():
                         title = pin_title
                     matched.append(
@@ -1238,9 +1441,24 @@ class MultiSessionManager:
                             updated_epoch=mtime,
                             active_recently=(now - mtime) <= ACTIVE_RECENTLY_SECONDS,
                             pinned=True,
+                            category=normalize_category(pin_meta.get("category")),
                         )
                     )
                     seen_paths.add(path)
+                    seen_ids.add(session_id)
+
+        # Include idle pinned sessions whose transcript file has not been created yet
+        for entry in self._load_pinned_entries():
+            sid = entry["session_id"]
+            if sid not in seen_ids and _is_valid_session_id(sid):
+                matched.append(
+                    self._synthetic_session_info_for_pinned(
+                        entry,
+                        index=len(matched) + 1,
+                        agy_meta=agy_meta,
+                    )
+                )
+                seen_ids.add(sid)
 
         matched.sort(key=lambda s: -s.updated_epoch)
         for idx, s in enumerate(matched, start=1):
@@ -1248,10 +1466,10 @@ class MultiSessionManager:
         return matched
 
     @staticmethod
-    def _match_session_in_pool(pool: list[SessionInfo], clean: str) -> Optional[SessionInfo]:
+    def _match_session_exact_in_pool(pool: list[SessionInfo], clean: str) -> Optional[SessionInfo]:
+        """Match exact/prefix session_id or exact (case/separator-insensitive) title in `pool`."""
         low = clean.lower()
         norm = _normalize_session_ref(clean)
-        compact = _compact_session_ref(clean)
 
         # 1. Exact session_id match
         for s in pool:
@@ -1270,6 +1488,15 @@ class MultiSessionManager:
             for s in pool:
                 if _normalize_session_ref(s.title) == norm:
                     return s
+        return None
+
+    @staticmethod
+    def _match_session_fuzzy_in_pool(pool: list[SessionInfo], clean: str) -> Optional[SessionInfo]:
+        """Match fuzzy substring or compact alphanumeric title in `pool`."""
+        low = clean.lower()
+        norm = _normalize_session_ref(clean)
+        compact = _compact_session_ref(clean)
+
         # 5. Case-insensitive title substring match
         for s in pool:
             if low in s.title.lower():
@@ -1286,8 +1513,64 @@ class MultiSessionManager:
                     return s
         return None
 
+    @classmethod
+    def _match_session_in_pool(cls, pool: list[SessionInfo], clean: str) -> Optional[SessionInfo]:
+        exact = cls._match_session_exact_in_pool(pool, clean)
+        if exact is not None:
+            return exact
+        return cls._match_session_fuzzy_in_pool(pool, clean)
+
+    def _resolve_pinned_entry_to_info(
+        self,
+        entry: dict[str, str],
+        *,
+        pool: list[SessionInfo],
+        agy_meta: Optional[dict[str, dict[str, Any]]] = None,
+        all_candidates: Optional[list[tuple[float, str, Path, str]]] = None,
+        pinned_keys: Optional[set[tuple[str, str]]] = None,
+        pinned_ids: Optional[set[str]] = None,
+        pinned_by_id: Optional[dict[str, dict[str, str]]] = None,
+        now: Optional[float] = None,
+    ) -> Optional[SessionInfo]:
+        sid = str(entry.get("session_id") or "").strip()
+        if not sid:
+            return None
+        for item in pool:
+            if item.session_id == sid:
+                return item
+        eff_meta = self._load_agy_summaries_meta() if agy_meta is None else agy_meta
+        eff_cands = (
+            self._collect_candidates(agy_meta=eff_meta, include_subagents=False)
+            if all_candidates is None
+            else all_candidates
+        )
+        if pinned_keys is None or pinned_ids is None or pinned_by_id is None:
+            pinned_keys, pinned_ids, pinned_by_id = self._pinned_lookup_sets()
+        eff_now = time.time() if now is None else now
+        for idx, (mtime, kind, path, raw_id) in enumerate(eff_cands, start=1):
+            if raw_id == sid:
+                return self._build_session_info(
+                    idx,
+                    mtime,
+                    kind,
+                    path,
+                    raw_id,
+                    now=eff_now,
+                    agy_meta=eff_meta,
+                    pinned_keys=pinned_keys,
+                    pinned_ids=pinned_ids,
+                    pinned_by_id=pinned_by_id,
+                )
+        if _is_valid_session_id(sid):
+            return self._synthetic_session_info_for_pinned(
+                entry,
+                index=0,
+                agy_meta=eff_meta,
+            )
+        return None
+
     def resolve_session(self, ref: str) -> Optional[SessionInfo]:
-        """Match a session by 1-based index, exact/prefix session_id, or fuzzy space/underscore/hyphen title."""
+        """Match a session by 1-based index, exact/prefix ID, exact title, exact category, or fuzzy title."""
         clean = (ref or "").strip().strip("\"'.,!?")
         if clean.startswith("#"):
             clean = clean[1:].strip()
@@ -1297,12 +1580,12 @@ class MultiSessionManager:
         with self._lock:
             cached = list(self._last_sessions)
 
-        # Numeric 1-based lookup: preserve cached numbering if available and file still exists
+        # Numeric 1-based lookup: preserve cached numbering if available and file still exists (or idle pinned)
         if clean.isdigit():
             target_idx = int(clean)
             if 1 <= target_idx <= 500:
                 for s in cached:
-                    if s.index == target_idx and s.transcript_path.is_file():
+                    if s.index == target_idx and (s.transcript_path.is_file() or s.pinned):
                         return s
                 fresh = self.list_sessions(limit=max(30, target_idx))
                 for s in fresh:
@@ -1318,12 +1601,35 @@ class MultiSessionManager:
                 seen_paths.add(item.transcript_path)
                 pool.append(item)
 
-        found = self._match_session_in_pool(pool, clean)
-        if found is not None:
-            return found
+        # 1. Exact/prefix session_id or exact title match in pool
+        found_exact = self._match_session_exact_in_pool(pool, clean)
+        if found_exact is not None:
+            return found_exact
 
-        # Fallback: scan older agy sessions using conversation_summaries.db titles without reading transcripts
+        # 2. Direct exact session_id lookup in pinned_sessions.json (works even with >50 sessions / idle pins)
         low = clean.lower()
+        pinned_entries = self._load_pinned_entries()
+        for entry in pinned_entries:
+            if entry["session_id"].lower() == low:
+                resolved_pin = self._resolve_pinned_entry_to_info(entry, pool=pool)
+                if resolved_pin is not None:
+                    return resolved_pin
+
+        # 3. Exact normalized category match on pinned entries BEFORE fuzzy title-substring matching
+        norm_cat = normalize_category(clean)
+        if norm_cat:
+            for entry in pinned_entries:
+                if normalize_category(entry.get("category")) == norm_cat:
+                    resolved_cat = self._resolve_pinned_entry_to_info(entry, pool=pool)
+                    if resolved_cat is not None:
+                        return resolved_cat
+
+        # 4. Fuzzy title-substring / compact match in pool
+        found_fuzzy = self._match_session_fuzzy_in_pool(pool, clean)
+        if found_fuzzy is not None:
+            return found_fuzzy
+
+        # 5. Fallback: scan older agy/claude sessions using conversation_summaries.db & pinned titles
         norm = _normalize_session_ref(clean)
         compact = _compact_session_ref(clean)
         agy_meta = self._load_agy_summaries_meta()
@@ -1388,51 +1694,283 @@ class MultiSessionManager:
                     )
                 )
         if extra_pool:
-            return self._match_session_in_pool(extra_pool, clean)
+            matched_extra = self._match_session_in_pool(extra_pool, clean)
+            if matched_extra is not None:
+                return matched_extra
+
+        # 6. Final fallback: category title-token fallback (e.g. legacy pinned "perla-study" for "study")
+        cat_pin = self.get_pinned_by_category(clean)
+        if cat_pin is not None:
+            return self._resolve_pinned_entry_to_info(
+                cat_pin.to_json_dict(),
+                pool=pool,
+                agy_meta=agy_meta,
+                all_candidates=all_candidates,
+                pinned_keys=pinned_keys,
+                pinned_ids=pinned_ids,
+                pinned_by_id=pinned_by_id,
+                now=now,
+            )
         return None
 
-    def pin_session(self, ref: str) -> tuple[bool, str]:
-        """Resolve and persistently pin a session in `~/.perla/pinned_sessions.json`."""
-        info = self.resolve_session(ref)
+    def _sync_watched_pin_state(
+        self,
+        *,
+        kind: str,
+        session_id: str,
+        pinned: bool,
+        category: str = "",
+        cleared_category: str = "",
+    ) -> None:
+        with self._lock:
+            for handle in self._watched_handles.values():
+                if handle.info.session_id == session_id and handle.info.kind == kind:
+                    handle.info.pinned = pinned
+                    handle.info.category = category if pinned else ""
+                elif cleared_category and handle.info.category == cleared_category:
+                    handle.info.category = ""
+
+    def pin_session_by_id(
+        self,
+        kind: str,
+        session_id: str,
+        title: str = "",
+        *,
+        category: Optional[str] = None,
+    ) -> tuple[bool, str]:
+        """Pin any valid `agy` or `claude` session_id directly (even if idle with no transcript yet)."""
+        sid = str(session_id or "").strip()
+        if not _is_valid_session_id(sid):
+            return (False, f"Invalid session ID '{redact_secrets(sid)}'.")
+        clean_kind = str(kind or "agy").strip().lower()
+        if clean_kind not in ("agy", "claude"):
+            return (False, f"Invalid session kind '{clean_kind}'. Expected 'agy' or 'claude'.")
+
+        norm_cat: Optional[str] = None
+        if category is not None:
+            raw_cat = str(category).strip()
+            norm_cat = normalize_category(raw_cat)
+            if raw_cat and not norm_cat:
+                return (
+                    False,
+                    f"Invalid category '{redact_secrets(raw_cat)}'. Letters, numbers, '-' ya '_' use karo.",
+                )
+
+        agy_meta = self._load_agy_summaries_meta() if clean_kind == "agy" else {}
+        db_title = str((agy_meta.get(sid) or {}).get("title") or "").strip()
+
+        with _get_pinned_file_lock(self.pinned_sessions_path):
+            entries = self._load_pinned_entries()
+            existing: Optional[dict[str, str]] = None
+            for item in entries:
+                if item["session_id"] == sid and item["kind"] == clean_kind:
+                    existing = item
+                    break
+            if existing is None:
+                for item in entries:
+                    if item["session_id"] == sid:
+                        existing = item
+                        break
+
+            clean_title = redact_secrets(
+                str(title or "").strip()
+                or db_title
+                or (existing.get("title") if existing else "")
+                or (f"perla-{norm_cat}" if norm_cat else f"{clean_kind}-{sid[:8]}")
+            )
+
+            if norm_cat:
+                for item in entries:
+                    if item is not existing and normalize_category(item.get("category")) == norm_cat:
+                        item.pop("category", None)
+
+            if existing is not None:
+                existing["kind"] = clean_kind
+                existing["title"] = clean_title
+                if norm_cat is not None:
+                    if norm_cat:
+                        existing["category"] = norm_cat
+                    else:
+                        existing.pop("category", None)
+                final_cat = normalize_category(existing.get("category"))
+            else:
+                new_entry: dict[str, str] = {
+                    "kind": clean_kind,
+                    "session_id": sid,
+                    "title": clean_title,
+                }
+                if norm_cat:
+                    new_entry["category"] = norm_cat
+                entries.append(new_entry)
+                final_cat = norm_cat or ""
+
+            self._save_pinned_entries(entries)
+
+        self._sync_watched_pin_state(
+            kind=clean_kind,
+            session_id=sid,
+            pinned=True,
+            category=final_cat,
+            cleared_category=norm_cat or "",
+        )
+        log_event(
+            "session_pinned",
+            kind=clean_kind,
+            session_id=sid[:16],
+            category=final_cat,
+        )
+        resume_cmd = format_resume_command(clean_kind, sid)
+        if final_cat:
+            msg = f"★ Pinned [{clean_kind}] {clean_title} [{final_cat}]."
+        else:
+            msg = f"★ Pinned [{clean_kind}] {clean_title}."
+        if resume_cmd:
+            msg = f"{msg}\nOpen: {resume_cmd}"
+        return (True, redact_secrets(msg))
+
+    def pin_session(
+        self,
+        ref: str,
+        *,
+        category: Optional[str] = None,
+        kind: str = "agy",
+        title: str = "",
+    ) -> tuple[bool, str]:
+        """Resolve and persistently pin a session in `~/.perla/pinned_sessions.json` (with optional category)."""
+        norm_cat: Optional[str] = None
+        if category is not None:
+            raw_cat = str(category).strip()
+            norm_cat = normalize_category(raw_cat)
+            if raw_cat and not norm_cat:
+                return (
+                    False,
+                    f"Invalid category '{redact_secrets(raw_cat)}'. Letters, numbers, '-' ya '_' use karo.",
+                )
+
+        clean_ref = (ref or "").strip().strip("\"'.,!?")
+        info = self.resolve_session(clean_ref)
         if info is None:
+            # Support pinning a brand-new idle conversation ID (UUID, in conversation_summaries.db,
+            # or a structured session ID containing a hyphen + digit; never bare numeric indexes)
+            if _is_valid_session_id(clean_ref) and not clean_ref.isdigit():
+                agy_meta = self._load_agy_summaries_meta()
+                looks_like_structured_id = (
+                    len(clean_ref) >= 8
+                    and "-" in clean_ref
+                    and any(ch.isdigit() for ch in clean_ref)
+                )
+                if (
+                    _UUID_SESSION_ID_RE.fullmatch(clean_ref)
+                    or clean_ref in agy_meta
+                    or looks_like_structured_id
+                ):
+                    return self.pin_session_by_id(
+                        kind,
+                        clean_ref,
+                        title=title,
+                        category=category,
+                    )
+            safe_ref = redact_secrets(str(ref or ""))[:120]
             return (
                 False,
-                f"Session '{ref}' nahi mila. 'sessions batao' bolkar available sessions dekho.",
+                f"Session '{safe_ref}' nahi mila. 'sessions batao' bolkar available sessions dekho.",
             )
 
         with _get_pinned_file_lock(self.pinned_sessions_path):
             entries = self._load_pinned_entries()
-            clean_title = redact_secrets(info.title)
+            clean_title = redact_secrets(title.strip() if title.strip() else info.title)
             for existing in entries:
                 if existing["session_id"] == info.session_id and existing["kind"] == info.kind:
+                    changed = False
                     if existing.get("title") != clean_title:
                         existing["title"] = clean_title
+                        changed = True
+                    if norm_cat is not None:
+                        if norm_cat:
+                            for other in entries:
+                                if (
+                                    other is not existing
+                                    and normalize_category(other.get("category")) == norm_cat
+                                ):
+                                    other.pop("category", None)
+                                    changed = True
+                            if normalize_category(existing.get("category")) != norm_cat:
+                                existing["category"] = norm_cat
+                                changed = True
+                        else:
+                            if existing.pop("category", None):
+                                changed = True
+                    if changed:
                         self._save_pinned_entries(entries)
+                    final_cat = normalize_category(existing.get("category"))
                     info.pinned = True
+                    info.category = final_cat
+                    self._sync_watched_pin_state(
+                        kind=info.kind,
+                        session_id=info.session_id,
+                        pinned=True,
+                        category=final_cat,
+                        cleared_category=norm_cat or "",
+                    )
+                    if norm_cat:
+                        resume_cmd = format_resume_command(info.kind, info.session_id)
+                        msg = f"★ Pinned [{info.kind}] {clean_title} [{final_cat}]."
+                        if resume_cmd:
+                            msg = f"{msg}\nOpen: {resume_cmd}"
+                        log_event(
+                            "session_pinned",
+                            kind=info.kind,
+                            session_id=info.session_id[:16],
+                            category=final_cat,
+                        )
+                        return (True, redact_secrets(msg))
                     return (
                         True,
                         redact_secrets(f"★ Session [{info.kind}] {info.title} pehle se pinned hai."),
                     )
 
-            entries.append(
-                {
-                    "kind": info.kind,
-                    "session_id": info.session_id,
-                    "title": clean_title,
-                }
-            )
+            if norm_cat:
+                for other in entries:
+                    if normalize_category(other.get("category")) == norm_cat:
+                        other.pop("category", None)
+
+            new_entry: dict[str, str] = {
+                "kind": info.kind,
+                "session_id": info.session_id,
+                "title": clean_title,
+            }
+            if norm_cat:
+                new_entry["category"] = norm_cat
+            entries.append(new_entry)
             self._save_pinned_entries(entries)
 
+        final_cat = norm_cat or ""
         info.pinned = True
-        with self._lock:
-            for handle in self._watched_handles.values():
-                if (
-                    handle.info.session_id == info.session_id
-                    and handle.info.kind == info.kind
-                ):
-                    handle.info.pinned = True
-        log_event("session_pinned", kind=info.kind, session_id=info.session_id[:16])
+        info.category = final_cat
+        self._sync_watched_pin_state(
+            kind=info.kind,
+            session_id=info.session_id,
+            pinned=True,
+            category=final_cat,
+            cleared_category=norm_cat or "",
+        )
+        log_event(
+            "session_pinned",
+            kind=info.kind,
+            session_id=info.session_id[:16],
+            category=final_cat,
+        )
+        if final_cat:
+            resume_cmd = format_resume_command(info.kind, info.session_id)
+            msg = f"★ Pinned [{info.kind}] {clean_title} [{final_cat}]."
+            if resume_cmd:
+                msg = f"{msg}\nOpen: {resume_cmd}"
+            return (True, redact_secrets(msg))
         return (True, redact_secrets(f"★ Pinned [{info.kind}] {info.title}."))
+
+    def set_session_category(self, ref: str, category: str) -> tuple[bool, str]:
+        """Assign or update `category` on a session (pinning it if not already pinned)."""
+        return self.pin_session(ref, category=category)
 
     def unpin_session(self, ref: str) -> tuple[bool, str]:
         """Unpin a session from `~/.perla/pinned_sessions.json` by ref, ID, or fuzzy title."""
@@ -1467,9 +2005,11 @@ class MultiSessionManager:
                 for i, e in enumerate(entries):
                     sid = e["session_id"].lower()
                     ttl = e.get("title", "")
+                    ecat = normalize_category(e.get("category"))
                     if (
                         sid == low
                         or sid.startswith(low)
+                        or (ecat and ecat == normalize_category(clean))
                         or ttl.lower() == low
                         or (norm and _normalize_session_ref(ttl) == norm)
                         or low in ttl.lower()
@@ -1492,10 +2032,12 @@ class MultiSessionManager:
 
         if resolved is not None:
             resolved.pinned = False
+            resolved.category = ""
         with self._lock:
             for handle in self._watched_handles.values():
                 if handle.info.session_id == removed["session_id"]:
                     handle.info.pinned = False
+                    handle.info.category = ""
         log_event("session_unpinned", kind=removed["kind"], session_id=removed["session_id"][:16])
         label = removed.get("title") or removed["session_id"]
         return (True, redact_secrets(f"Unpinned [{removed['kind']}] {label}."))
@@ -1552,6 +2094,16 @@ class MultiSessionManager:
             err = f"Session '{ref_or_info}' nahi mila. 'sessions batao' bolkar available sessions dekho."
             return (False, err, err)
         if not info.transcript_path.is_file():
+            if info.pinned:
+                cat_badge = f" [{info.category}]" if info.category else ""
+                header = f"[{info.kind}] #{info.index} {redact_secrets(info.title)}{cat_badge} (idle)"
+                summary = redact_secrets(
+                    f"{header}\nStatus: No messages yet — ready for your first prompt."
+                )
+                spoken = redact_secrets(
+                    f"{self._spoken_title(info.title)} ready hai, abhi tak koi message nahi hai."
+                )
+                return (True, summary, spoken)
             err = f"Session #{info.index} ka transcript file ab exist nahi karta."
             return (False, err, err)
 
@@ -2066,6 +2618,30 @@ class MultiSessionManager:
             on_progress=on_progress,
         )
 
+    def send_prompt_to_session(
+        self,
+        session_id: str,
+        prompt: str,
+        *,
+        remote: bool = False,
+        timeout: float = 90.0,
+        auto_resume: bool = False,
+        max_resumes: int = 2,
+        cancel_event: Optional[threading.Event] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
+    ) -> tuple[bool, str]:
+        """Send a prompt directly to a target `session_id` (or session ref)."""
+        return self.send_prompt(
+            prompt,
+            ref=session_id,
+            remote=remote,
+            timeout=timeout,
+            auto_resume=auto_resume,
+            max_resumes=max_resumes,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+        )
+
     def send_prompt(
         self,
         prompt: str,
@@ -2318,12 +2894,18 @@ class MultiSessionManager:
         lines = [f"Recent sessions ({len(sessions)}):"]
         for s in sessions:
             star = "★ " if s.pinned else ""
+            cat_badge = f" [{s.category}]" if s.category else ""
             mark = " [watching]" if s.transcript_path in watched_paths else ""
             active = " • active" if s.active_recently else ""
             age = format_age(s.updated_epoch, now=now)
-            lines.append(
-                f"{s.index}. {star}[{s.kind}] {redact_secrets(s.title)} ({age}{active}){mark}"
+            line = (
+                f"{s.index}. {star}[{s.kind}] {redact_secrets(s.title)}{cat_badge} ({age}{active}){mark}"
             )
+            if s.pinned:
+                resume_cmd = format_resume_command(s.kind, s.session_id)
+                if resume_cmd:
+                    line = f"{line}\n   Open: {resume_cmd}"
+            lines.append(line)
         return redact_secrets("\n".join(lines))
 
     def format_sessions_list(self, limit: int = 10) -> str:
@@ -2341,12 +2923,17 @@ class MultiSessionManager:
         watched_paths = {w.transcript_path for w in self.watched_sessions}
         lines = [f"Pinned / Important sessions ({len(pinned)}):"]
         for s in pinned:
+            cat_badge = f" [{s.category}]" if s.category else ""
             mark = " [watching]" if s.transcript_path in watched_paths else ""
             active = " • active" if s.active_recently else ""
             age = format_age(s.updated_epoch, now=now)
-            lines.append(
-                f"{s.index}. ★ [{s.kind}] {redact_secrets(s.title)} ({age}{active}){mark}"
+            line = (
+                f"{s.index}. ★ [{s.kind}] {redact_secrets(s.title)}{cat_badge} ({age}{active}){mark}"
             )
+            resume_cmd = format_resume_command(s.kind, s.session_id)
+            if resume_cmd:
+                line = f"{line}\n   Open: {resume_cmd}"
+            lines.append(line)
         return redact_secrets("\n".join(lines))
 
     def format_pinned_sessions_list(self) -> str:
@@ -2662,8 +3249,8 @@ class MultiSessionManager:
                     spoken_summary=spoken,
                 )
 
-        # 8. Implicit named session status (e.g. "project alpha guide ka last status batao")
-        # Only claims match when `ref` actually resolves to an existing session.
+        # 8. Implicit named session status (e.g. "project alpha guide ka last status batao", "study me dekho")
+        # Only claims match when `ref` actually resolves to an existing or category-pinned session.
         for pat in _STATUS_IMPLICIT_REF_PATTERNS:
             m = pat.match(clean)
             if m:
@@ -2677,6 +3264,31 @@ class MultiSessionManager:
                         speak=True,
                         action="status",
                         spoken_summary=spoken,
+                    )
+
+        # 9. Implicit named/category session prompt (e.g. "study me dekho explain CAP theorem")
+        # Only claims match when `ref` resolves to a session.
+        for pat in _SEND_IMPLICIT_REF_PATTERNS:
+            m = pat.match(raw)
+            if m:
+                ref = (m.group("ref") or "").strip()
+                prompt = (m.group("prompt") or "").strip()
+                if prompt and self.resolve_session(ref) is not None:
+                    eff_resume = bool(auto_resume or _AUTO_RESUME_CUE_RE.search(prompt))
+                    ok, reply = self.send_prompt(
+                        prompt,
+                        ref=ref,
+                        remote=is_remote,
+                        auto_resume=eff_resume,
+                        cancel_event=cancel_event,
+                        on_progress=on_progress,
+                    )
+                    return SessionCommandResult(
+                        matched=True,
+                        message=reply,
+                        speak=True,
+                        action="send_prompt" if ok else "send_prompt_error",
+                        spoken_summary=condense_for_speech(reply, mode="normal") if ok else "",
                     )
 
         return SessionCommandResult(matched=False)

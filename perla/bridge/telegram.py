@@ -55,7 +55,13 @@ from perla.bridge.hitl_bridge import (
     RemoteApprovalBroker,
 )
 from perla.config import BrainConfig, PerlaConfig, load_config, resolve_default_config_path
-from perla.gateway.session_watcher import MultiSessionManager
+from perla.gateway.session_watcher import (
+    _UUID_SESSION_ID_RE,
+    MultiSessionManager,
+    _is_valid_session_id,
+    format_resume_command,
+    normalize_category,
+)
 from perla.memory import ClipboardMemoryManager, PersonalMemoryManager
 from perla.memory.voice_capture import (
     DEFAULT_VAULT_DIR,
@@ -476,9 +482,36 @@ _MENTOR_ROAST_CMD_RE = re.compile(
     r"^(?:please\s+|perla\s+)?/roast(?:@[A-Za-z0-9_]+)?(?:\s+(?P<code>[\s\S]+))?$",
     re.IGNORECASE,
 )
+_STUDY_CMD_RE = re.compile(
+    r"^/study(?:@[A-Za-z0-9_]+)?(?:\s+(?P<rest>[\s\S]+))?$",
+    re.IGNORECASE,
+)
+_CAT_CMD_RE = re.compile(
+    r"^/cat(?:@[A-Za-z0-9_]+)?(?:\s+(?P<rest>[\s\S]+))?$",
+    re.IGNORECASE,
+)
+_SESSIONS_CMD_RE = re.compile(
+    r"^/sessions(?:@[A-Za-z0-9_]+)?(?:\s+(?P<arg>.+))?$",
+    re.IGNORECASE,
+)
 _MENTOR_EXPLAIN_ESCAPE_RE = re.compile(
     r"^(?:/cancel|cancel|skip|exit)$",
     re.IGNORECASE,
+)
+
+BOT_COMMANDS: tuple[dict[str, str], ...] = (
+    {"command": "help", "description": "Show Perla Telegram commands"},
+    {"command": "study", "description": "Dedicated Study session (status, pin, or ask)"},
+    {"command": "cat", "description": "Category-pinned sessions (list, pin, or ask)"},
+    {"command": "sessions", "description": "List agy/claude sessions with badges & resume cmds"},
+    {"command": "mission", "description": "Interactive Mission Control card"},
+    {"command": "quiz", "description": "Daily 60s Senior SWE micro-quiz"},
+    {"command": "radar", "description": "Senior SWE weakness radar"},
+    {"command": "roast", "description": "5-YoE Senior SWE code review roast"},
+    {"command": "capture", "description": "Triage & file notes/todos to vault"},
+    {"command": "persona", "description": "Switch or list voice personas"},
+    {"command": "workers", "description": "Inspect background worker tasks"},
+    {"command": "reset_session", "description": "Reset active switched session to default"},
 )
 _SLOW_CALLBACK_KINDS: frozenset[str] = frozenset(
     {"send_to_agy", "explain_terminal_error", "send_terminal_to_agy"}
@@ -1341,6 +1374,12 @@ class TelegramHTTPClient:
             raise
         except Exception as exc:
             raise TelegramAPIError(redact_secrets(f"Telegram sendDocument failed: {exc}")) from exc
+
+    def set_my_commands(self, commands: Optional[list[dict[str, str]]] = None) -> bool:
+        """Register Telegram slash-command menu via Bot API `setMyCommands`."""
+        cmds = list(commands) if commands is not None else list(BOT_COMMANDS)
+        res = self.call_json("setMyCommands", {"commands": cmds}, timeout=10.0)
+        return bool(res)
 
     def send_voice(self, chat_id: str | int, ogg_path: Path, *, caption: str = "") -> dict[str, Any]:
         fields: dict[str, str] = {"chat_id": str(chat_id)}
@@ -2457,6 +2496,9 @@ class TelegramBridge:
                 badges: list[str] = []
                 if getattr(sess, "pinned", False):
                     badges.append("📌")
+                sess_cat = str(getattr(sess, "category", "") or "").strip()
+                if sess_cat:
+                    badges.append(f"[{sess_cat}]")
                 if self._active_session_id and sid == self._active_session_id:
                     badges.append("★active")
                 badge_str = (" " + " ".join(badges)) if badges else ""
@@ -3505,6 +3547,320 @@ class TelegramBridge:
             "mentor_roast_ack",
         )
 
+    @staticmethod
+    def _parse_category_slash_command(text: str) -> Optional[tuple[str, str, str]]:
+        """Parse `/study ...` and `/cat ...` into `(mode, category, arg)` or None.
+
+        Modes:
+          - `"status"`: `/study`, `/study status`, `/cat <category>`, `/cat <category> status`
+          - `"pin"`: `/study pin <ref>`, `/cat pin <category> <ref>`
+          - `"list"`: `/cat`, `/cat list`
+          - `"prompt"`: `/study <prompt>`, `/cat <category> <prompt>`
+          - `"usage"`: missing required arguments for `pin`
+        """
+        clean = (text or "").strip()
+        m_study = _STUDY_CMD_RE.match(clean)
+        if m_study:
+            rest = (m_study.group("rest") or "").strip()
+            if not rest or rest.lower() == "status":
+                return ("status", "study", "")
+            parts = rest.split(None, 1)
+            first = parts[0].lower()
+            if first == "pin":
+                ref = parts[1].strip() if len(parts) > 1 else ""
+                if not ref:
+                    return ("usage", "study", "pin")
+                return ("pin", "study", ref)
+            return ("prompt", "study", rest)
+
+        m_cat = _CAT_CMD_RE.match(clean)
+        if m_cat:
+            rest = (m_cat.group("rest") or "").strip()
+            if not rest or rest.lower() == "list":
+                return ("list", "", "")
+            parts = rest.split(None, 1)
+            first = parts[0].lower()
+            if first == "pin":
+                tail = parts[1].strip() if len(parts) > 1 else ""
+                tail_parts = tail.split(None, 1) if tail else []
+                if len(tail_parts) < 2:
+                    return ("usage", tail_parts[0] if tail_parts else "", "pin")
+                return ("pin", tail_parts[0], tail_parts[1].strip())
+            cat_name = parts[0]
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            if not arg or arg.lower() == "status":
+                return ("status", cat_name, "")
+            return ("prompt", cat_name, arg)
+
+        return None
+
+    @staticmethod
+    def _parse_category_pin_ref(raw_ref: str) -> tuple[str, str, bool]:
+        """Parse optional explicit `agy <id>` / `claude <id>` prefix. Returns `(kind, ref, explicit_kind)`."""
+        clean = (raw_ref or "").strip()
+        parts = clean.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() in ("agy", "claude"):
+            return (parts[0].lower(), parts[1].strip(), True)
+        return ("agy", clean, False)
+
+    def _format_category_unpinned_reply(self, category: str) -> str:
+        norm = normalize_category(category) or "study"
+        if norm == "study":
+            return (
+                "Abhi koi Study session pinned nahi hai.\n"
+                "Pin karne ke liye bhejo:\n"
+                "/study pin <session_id or title>\n"
+                "(Available sessions dekhne ke liye /sessions bhejo.)"
+            )
+        return (
+            f"Abhi '[{norm}]' category ke liye koi session pinned nahi hai.\n"
+            f"Pin karne ke liye bhejo:\n"
+            f"/cat pin {norm} <session_id or title>\n"
+            "(Available sessions dekhne ke liye /sessions bhejo.)"
+        )
+
+    def _handle_sessions_slash_command(self, arg: str = "") -> tuple[str, str]:
+        if self.session_watcher is None:
+            return ("Session watcher configured nahi hai.", "session")
+        clean_arg = (arg or "").strip().lower()
+        if clean_arg in ("pinned", "pin", "important"):
+            if hasattr(self.session_watcher, "format_pinned_sessions_list"):
+                return (self.session_watcher.format_pinned_sessions_list(), "session")
+        if hasattr(self.session_watcher, "format_sessions_list"):
+            return (self.session_watcher.format_sessions_list(limit=10), "session")
+        if hasattr(self.session_watcher, "list_sessions"):
+            sessions = list(self.session_watcher.list_sessions(limit=10))
+            if not sessions:
+                return ("Koi recent agy ya claude session nahi mila.", "session")
+            lines = [f"Recent sessions ({len(sessions)}):"]
+            for idx, s in enumerate(sessions, start=1):
+                kind = getattr(s, "kind", "agy")
+                sid = str(getattr(s, "session_id", "") or "")
+                title = redact_secrets(str(getattr(s, "title", "") or sid[:12]))
+                cat = str(getattr(s, "category", "") or "").strip()
+                star = "★ " if getattr(s, "pinned", False) else ""
+                badge = f" [{cat}]" if cat else ""
+                line = f"{idx}. {star}[{kind}] {title}{badge}"
+                if getattr(s, "pinned", False):
+                    rcmd = format_resume_command(kind, sid)
+                    if rcmd:
+                        line = f"{line}\n   Open: {rcmd}"
+                lines.append(line)
+            return (redact_secrets("\n".join(lines)), "session")
+        return ("Session listing unavailable.", "session")
+
+    def _handle_cat_list_command(self) -> tuple[str, str]:
+        if self.session_watcher is None or not hasattr(self.session_watcher, "list_category_sessions"):
+            return ("Category sessions unavailable (session watcher missing).", "session")
+        cats = self.session_watcher.list_category_sessions()
+        if not cats:
+            return (
+                "Abhi koi category-pinned session nahi hai.\n"
+                "Pin karne ke liye: /cat pin <category> <session_id or title>\n"
+                "Examples: /study pin <session_id>  |  /cat pin work <title>",
+                "session",
+            )
+        lines = [f"Category-pinned sessions ({len(cats)}):"]
+        for cat_name in sorted(cats.keys()):
+            ps = cats[cat_name]
+            title = redact_secrets(str(getattr(ps, "title", "") or ps.session_id))
+            rcmd = format_resume_command(ps.kind, ps.session_id)
+            line = f"• [{cat_name}] [{ps.kind}] {title}"
+            if rcmd:
+                line = f"{line}\n  Open: {rcmd}"
+            lines.append(line)
+        return (redact_secrets("\n".join(lines)), "session")
+
+    def _handle_category_status_command(self, category: str) -> tuple[str, str]:
+        norm = normalize_category(category)
+        if not norm:
+            return (
+                "Invalid category name. Letters, numbers, '-' ya '_' use karo (e.g. /cat list).",
+                "session",
+            )
+        if self.session_watcher is None or not hasattr(self.session_watcher, "get_pinned_by_category"):
+            return ("Session watcher configured nahi hai.", "session")
+        pinned = self.session_watcher.get_pinned_by_category(norm)
+        if pinned is None:
+            return (self._format_category_unpinned_reply(norm), "session")
+
+        title = redact_secrets(str(getattr(pinned, "title", "") or pinned.session_id))
+        resume_cmd = format_resume_command(pinned.kind, pinned.session_id)
+        heading = "📚 Study Session [study]" if norm == "study" else f"📌 Category Session [{norm}]"
+        lines = [
+            heading,
+            f"Title: {title}",
+            f"Kind: {pinned.kind}",
+            f"ID: {pinned.session_id}",
+        ]
+        if resume_cmd:
+            lines.append(f"Open: {resume_cmd}")
+
+        if hasattr(self.session_watcher, "summarize_session"):
+            try:
+                _ok, summary = self.session_watcher.summarize_session(pinned.session_id)
+                clean_summary = redact_secrets(str(summary or "").strip())
+                if clean_summary:
+                    lines.append("")
+                    lines.append(clean_summary)
+            except Exception as exc:
+                logger.debug("Category session summary failed (%s): %s", norm, exc)
+
+        return (redact_secrets("\n".join(lines)), "session")
+
+    def _handle_category_pin_command(self, category: str, raw_ref: str) -> tuple[str, str]:
+        norm = normalize_category(category)
+        if not norm:
+            return (
+                "Invalid category name. Letters, numbers, '-' ya '_' use karo.",
+                "session",
+            )
+        if self.session_watcher is None:
+            return ("Session watcher configured nahi hai.", "session")
+        kind, ref, explicit_kind = self._parse_category_pin_ref(raw_ref)
+        if not ref:
+            if norm == "study":
+                return ("Usage: /study pin <session_id or title>", "session")
+            return (f"Usage: /cat pin {norm} <session_id or title>", "session")
+
+        # If the user wrote e.g. `/study pin agy notes` and a session is literally titled "agy notes",
+        # resolve the full raw_ref first before stripping the kind prefix.
+        target_ref = ref
+        if explicit_kind and hasattr(self.session_watcher, "resolve_session"):
+            full_clean = (raw_ref or "").strip()
+            if full_clean and self.session_watcher.resolve_session(full_clean) is not None:
+                target_ref = full_clean
+
+        try:
+            ok, msg = self.session_watcher.pin_session(target_ref, category=norm, kind=kind)
+            return (redact_secrets(msg), "session")
+        except TypeError:
+            pass
+
+        # Fallback for custom/mock session_watchers whose pin_session doesn't accept `kind`/`category`
+        resolved = (
+            self.session_watcher.resolve_session(target_ref)
+            if hasattr(self.session_watcher, "resolve_session")
+            else None
+        )
+        if resolved is None and explicit_kind and not ref.isdigit() and _is_valid_session_id(ref):
+            looks_like_structured_id = (
+                len(ref) >= 8 and "-" in ref and any(ch.isdigit() for ch in ref)
+            )
+            in_agy_meta = False
+            if kind == "agy" and hasattr(self.session_watcher, "_load_agy_summaries_meta"):
+                try:
+                    in_agy_meta = ref in self.session_watcher._load_agy_summaries_meta()
+                except Exception:
+                    in_agy_meta = False
+            if (
+                (_UUID_SESSION_ID_RE.fullmatch(ref) or looks_like_structured_id or in_agy_meta)
+                and hasattr(self.session_watcher, "pin_session_by_id")
+            ):
+                _ok, msg = self.session_watcher.pin_session_by_id(kind, ref, category=norm)
+                return (redact_secrets(msg), "session")
+
+        _ok, msg = self.session_watcher.pin_session(target_ref)
+        return (redact_secrets(msg), "session")
+
+    def _handle_category_instant_command(
+        self,
+        parsed: tuple[str, str, str],
+    ) -> Optional[tuple[str, str]]:
+        """Handle fast/instant `/study` and `/cat` subcommands (status, pin, list, usage, or unpinned error)."""
+        mode, category, arg = parsed
+        if mode == "list":
+            return self._handle_cat_list_command()
+        if mode == "usage":
+            if category == "study":
+                return ("Usage: /study pin <session_id or title>", "session")
+            return ("Usage: /cat pin <category> <session_id or title>", "session")
+        if mode == "status":
+            return self._handle_category_status_command(category)
+        if mode == "pin":
+            return self._handle_category_pin_command(category, arg)
+        if mode == "prompt":
+            norm = normalize_category(category)
+            if not norm:
+                return (
+                    "Invalid category name. Letters, numbers, '-' ya '_' use karo.",
+                    "session",
+                )
+            safe, block_reason = check_remote_safety(arg)
+            if not safe:
+                log_event("telegram_remote_safety_blocked", reason=block_reason)
+                return (block_reason, "local")
+            if self.session_watcher is None or not hasattr(self.session_watcher, "get_pinned_by_category"):
+                return ("Session watcher configured nahi hai.", "session")
+            if self.session_watcher.get_pinned_by_category(norm) is None:
+                return (self._format_category_unpinned_reply(norm), "session")
+        return None
+
+    def _route_category_prompt(
+        self,
+        category: str,
+        prompt: str,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
+        auto_resume_sessions: bool = False,
+    ) -> tuple[str, str]:
+        """Route a remote-safe prompt exclusively to a category-pinned session (never main `perla`)."""
+        norm = normalize_category(category)
+        if not norm:
+            return ("Invalid category name.", "session")
+        clean_prompt = (prompt or "").strip()
+        if not clean_prompt:
+            return self._handle_category_status_command(norm)
+
+        safe, block_reason = check_remote_safety(clean_prompt)
+        if not safe:
+            log_event("telegram_remote_safety_blocked", reason=block_reason)
+            return (block_reason, "local")
+
+        if self.session_watcher is None or not hasattr(self.session_watcher, "get_pinned_by_category"):
+            return ("Session watcher configured nahi hai.", "session")
+
+        pinned = self.session_watcher.get_pinned_by_category(norm)
+        if pinned is None:
+            return (self._format_category_unpinned_reply(norm), "session")
+
+        send_fn = getattr(self.session_watcher, "send_prompt_to_session", None)
+        if callable(send_fn):
+            try:
+                _ok, reply = send_fn(
+                    pinned.session_id,
+                    clean_prompt,
+                    remote=True,
+                    timeout=self.agy_timeout_seconds,
+                    auto_resume=auto_resume_sessions,
+                    cancel_event=cancel_event,
+                    on_progress=on_progress,
+                )
+            except TypeError:
+                try:
+                    _ok, reply = send_fn(pinned.session_id, clean_prompt, remote=True)
+                except TypeError:
+                    _ok, reply = send_fn(pinned.session_id, clean_prompt)
+            return (redact_secrets(str(reply or "").strip() or "Session returned an empty reply."), "session")
+
+        if hasattr(self.session_watcher, "send_prompt"):
+            try:
+                _ok, reply = self.session_watcher.send_prompt(
+                    clean_prompt,
+                    ref=pinned.session_id,
+                    remote=True,
+                    timeout=self.agy_timeout_seconds,
+                    auto_resume=auto_resume_sessions,
+                    cancel_event=cancel_event,
+                    on_progress=on_progress,
+                )
+            except TypeError:
+                _ok, reply = self.session_watcher.send_prompt(clean_prompt, ref=pinned.session_id)
+            return (redact_secrets(str(reply or "").strip() or "Session returned an empty reply."), "session")
+
+        return ("Session prompt routing unavailable.", "session")
+
     def _process_text_routed(
         self,
         text: str,
@@ -3525,6 +3881,8 @@ class TelegramBridge:
             return (
                 "Namaste! Main Perla hoon (private single-user Telegram bridge). "
                 "Mujhse text, voice note, photo, ya document (PDF/XLSX/CSV/PPTX) bhejo; "
+                "dedicated Study & category-pinned sessions use karo ('/study', '/study pin <ref>', '/study <prompt>', '/cat list', '/cat pin <category> <ref>', '/cat <category> <prompt>'), "
+                "sessions & resume commands dekho ('/sessions', '/sessions pinned'), "
                 "interactive Mission Control kholo ('/mission'), travel notes/todos file karo ('/capture <text>'), "
                 "laptop se safe file mangwao ('send file resume.pdf'), "
                 "agy/claude sessions watch, relay, ya prompt karo ('sessions batao', 'watch session 1', 'watch add 2', 'relay session 1 to 2', 'session 1 ko bolo ...'), "
@@ -3616,10 +3974,28 @@ class TelegramBridge:
         if persona_res is not None:
             return persona_res
 
-        # 2c. Interactive Mission Control Card (`/mission`, `mission`, `sessions card`) & session reset
+        # 2c. Interactive Mission Control Card (`/mission`, `mission`, `sessions card`), `/sessions`, `/study`, `/cat`, & session reset
         if _RESET_SESSION_RE.match(clean.strip(" .,!?")):
             self._active_session_id = None
             return ("Active session reset to default.", "session")
+
+        m_sessions = _SESSIONS_CMD_RE.match(clean)
+        if m_sessions:
+            return self._handle_sessions_slash_command(m_sessions.group("arg") or "")
+
+        parsed_cat_cmd = self._parse_category_slash_command(clean)
+        if parsed_cat_cmd is not None:
+            instant_res = self._handle_category_instant_command(parsed_cat_cmd)
+            if instant_res is not None:
+                return instant_res
+            _mode, cat_name, cat_prompt = parsed_cat_cmd
+            return self._route_category_prompt(
+                cat_name,
+                cat_prompt,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+                auto_resume_sessions=auto_resume_sessions,
+            )
 
         if _MISSION_CONTROL_RE.match(clean.strip(" .,!?")):
             card_text, markup = self.build_mission_control_card()
@@ -3832,10 +4208,20 @@ class TelegramBridge:
         if persona_res is not None:
             return persona_res
 
-        # 3b. Instant Mission Control, Senior SWE Mentor, & Capture commands directly in poll loop
+        # 3b. Instant Mission Control, `/sessions`, `/study`, `/cat`, Senior SWE Mentor, & Capture commands directly in poll loop
         if _RESET_SESSION_RE.match(clean.strip(" .,!?")):
             self._active_session_id = None
             return ("Active session reset to default.", "session")
+
+        m_sessions_fast = _SESSIONS_CMD_RE.match(clean)
+        if m_sessions_fast:
+            return self._handle_sessions_slash_command(m_sessions_fast.group("arg") or "")
+
+        parsed_cat_async = self._parse_category_slash_command(clean)
+        if parsed_cat_async is not None:
+            instant_res = self._handle_category_instant_command(parsed_cat_async)
+            if instant_res is not None:
+                return instant_res
 
         if _MISSION_CONTROL_RE.match(clean.strip(" .,!?")):
             card_text, markup = self.build_mission_control_card()
@@ -3890,7 +4276,20 @@ class TelegramBridge:
 
         with self._last_reply_lock:
             last_reply_ctx = self._last_assistant_reply
-        job_title = summarize_job_title(clean, last_assistant_reply=last_reply_ctx)
+        if parsed_cat_async is not None and parsed_cat_async[0] == "prompt":
+            norm_cat = normalize_category(parsed_cat_async[1]) or "study"
+            inner_title = summarize_job_title(
+                parsed_cat_async[2],
+                last_assistant_reply=last_reply_ctx,
+                max_len=36,
+            )
+            job_title = (
+                f"Study: {inner_title}"
+                if norm_cat == "study"
+                else f"[{norm_cat}] {inner_title}"
+            )
+        else:
+            job_title = summarize_job_title(clean, last_assistant_reply=last_reply_ctx)
 
         promoted, reply, route, job_id = self.job_manager.submit(
             chat_id=eff_chat_id,
@@ -4381,6 +4780,11 @@ class TelegramBridge:
 
     def _poll_loop(self) -> None:
         log_event("telegram_bridge_started", voice_replies=self.voice_replies)
+        if self.api is not None and hasattr(self.api, "set_my_commands"):
+            try:
+                self.api.set_my_commands(list(BOT_COMMANDS))
+            except Exception as exc:
+                logger.debug("Telegram setMyCommands skipped: %s", redact_secrets(str(exc)))
         backoff = 1.0
         while not self._stop_event.is_set():
             try:

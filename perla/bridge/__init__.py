@@ -10,6 +10,7 @@ from perla.bridge.hitl_bridge import (
     is_remotely_approvable,
 )
 from perla.bridge.telegram import (
+    BOT_COMMANDS,
     DEFAULT_TELEGRAM_CHAT_PATH,
     MAX_INCOMING_DOC_BYTES,
     MAX_INCOMING_PHOTO_BYTES,
@@ -35,6 +36,7 @@ from perla.bridge.telegram import (
 )
 
 __all__ = [
+    "BOT_COMMANDS",
     "DEFAULT_ACTION_TTL_SECONDS",
     "DEFAULT_APPROVAL_TTL_SECONDS",
     "DEFAULT_MAX_BROKER_ENTRIES",
