@@ -285,8 +285,9 @@ def get_mode_spec(mode_name: str) -> VoiceModeSpec:
 class VoiceModeManager:
     """Tracks Perla's active voice mode and decorates prompts / follow-up behavior."""
 
-    def __init__(self, initial_mode: str = "normal") -> None:
+    def __init__(self, initial_mode: str = "normal", full_speech: bool = False) -> None:
         self._mode = initial_mode if initial_mode in VOICE_MODES else "normal"
+        self.full_speech = bool(full_speech)
 
     @property
     def current(self) -> VoiceModeSpec:
@@ -302,7 +303,7 @@ class VoiceModeManager:
 
     @property
     def allows_detailed_speech(self) -> bool:
-        return VOICE_MODES[self._mode].allows_detailed_speech
+        return self.full_speech or VOICE_MODES[self._mode].allows_detailed_speech
 
     @property
     def speech_max_sentences(self) -> Optional[int]:

@@ -366,6 +366,8 @@ class ConversationConfig:
     hot_reload: bool = True
     auto_persona: bool = True
     default_mode: str = "normal"
+    # Speak every reply in full (like Study mode) instead of a crisp 1-4 sentence takeaway
+    full_speech: bool = False
 
     def __post_init__(self) -> None:
         raw = str(self.default_mode or "normal").strip().lower()
@@ -544,6 +546,9 @@ class TelegramBridgeConfig:
         default_factory=lambda: ["~/Documents", "~/Desktop", "~/Downloads"]
     )
     max_outbound_file_mb: int = 45
+    laptop_control: bool = False
+    travel_min_battery: int = 20
+    travel_quit_apps: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.inline_controls = True if self.inline_controls is None else bool(self.inline_controls)

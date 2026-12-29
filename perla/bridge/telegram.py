@@ -75,6 +75,8 @@ from perla.tts.personas import VoicePersonaManager, parse_persona_command
 from perla.tts.text_cleaner import condense_for_speech
 from perla.utils.logging_manager import init_logging, log_event, redact_secrets, shutdown_logging
 from perla.utils.notes_timers import NotesAndTimersManager
+from perla.utils.screen import capture_screen
+from perla.bridge.remote_control import LaptopControl, TravelMode, parse_travel_command
 from perla.utils.subprocess_utils import win_no_window_kwargs
 from perla.vision.documents import (
     build_document_prompt,
@@ -460,6 +462,15 @@ _JOB_CANCEL_RE = re.compile(
 
 _MISSION_CONTROL_RE = re.compile(
     r"^(?:please\s+|perla\s+)?(?:/mission|mission(?:\s+control)?|sessions?\s+card)$",
+    re.IGNORECASE,
+)
+_SCREEN_SHOT_RE = re.compile(
+    r"^(?:please\s+|perla\s+)?(?:"
+    r"/screen|/screenshot|screen|screenshot(?:\s+(?:bhejo|bhej\s+do|do|lo|le\s+lo|send\s+karo))?|"
+    r"(?:send\s+(?:me\s+)?(?:a\s+)?|take\s+(?:a\s+)?)screenshot|"
+    r"(?:laptop\s+(?:ki|ka)\s+)?screen\s+(?:dikhao|dikha\s+do|bhejo|bhej\s+do|dekhna\s+hai)|"
+    r"show\s+(?:me\s+)?(?:the\s+|my\s+)?(?:laptop\s+)?screen"
+    r")$",
     re.IGNORECASE,
 )
 _RESET_SESSION_RE = re.compile(
@@ -2041,6 +2052,9 @@ class TelegramBridge:
         worker_pool: Optional[Any] = None,
         persona_manager: Optional[Any] = None,
         on_persona_change: Optional[Callable[[Any], None]] = None,
+        laptop_control: bool = False,
+        travel_min_battery: int = 20,
+        travel_quit_apps: Optional[list[str]] = None,
         _owns_brain: bool = False,
     ) -> None:
         env_token, env_chat = resolve_telegram_credentials(
@@ -2100,6 +2114,10 @@ class TelegramBridge:
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._offset: int = 0
+        self.laptop_control: Optional[LaptopControl] = LaptopControl() if laptop_control else None
+        self.travel_mode = TravelMode(
+            notify=self._notify_owner, min_battery=travel_min_battery, quit_apps=travel_quit_apps
+        )
         self._last_route: str = "local"
         self.sync_wait_seconds: float = max(0.01, float(sync_wait_seconds))
         self.job_manager: AsyncTelegramJobManager = AsyncTelegramJobManager(
@@ -3271,6 +3289,50 @@ class TelegramBridge:
             log_event("telegram_send_document_error", level="WARNING", error=err)
             return (f"File bhejne mein error aaya ({matched_path.name}): {err}", "local")
 
+    def _notify_owner(self, text: str) -> None:
+        if self.api is not None and str(self.allowed_chat_id or "").strip():
+            self._send_api_message(self.allowed_chat_id, text)
+
+    def _handle_laptop_control(self, command: str, *, chat_id: Optional[str | int] = None) -> tuple[str, str]:
+        """Run a desktop command, then send a screenshot so the owner sees the result from the phone."""
+        assert self.laptop_control is not None
+        msg, executed = self.laptop_control.execute(command)
+        log_event("telegram_laptop_control", command=redact_secrets(command[:80]), executed=executed)
+        if not executed:
+            return (msg, "local")
+        time.sleep(0.8)  # let the UI settle before capturing
+        shot_msg, _route = self._handle_screen_request(chat_id=chat_id)
+        if shot_msg != "Screenshot bhej diya.":
+            msg = f"{msg}\n{shot_msg}"
+        return (msg, "local")
+
+    def _handle_screen_request(self, *, chat_id: Optional[str | int] = None) -> tuple[str, str]:
+        """Capture the laptop screen and send it (full resolution) to the allowed chat, then delete it."""
+        target_chat = chat_id if chat_id is not None else self.allowed_chat_id
+        if self.api is None or not str(target_chat or "").strip():
+            return ("Telegram API client configured nahi hai, screenshot nahi bhej sakti.", "local")
+        image_path, err = capture_screen()
+        if image_path is None:
+            log_event("telegram_screenshot_error", level="WARNING", error=redact_secrets(err or ""))
+            return (f"Screenshot nahi le paayi: {err}", "local")
+        try:
+            self.api.send_document(
+                target_chat,
+                image_path,
+                caption=f"Laptop screen, {time.strftime('%H:%M:%S')}",
+            )
+            log_event("telegram_screenshot_sent", size_bytes=image_path.stat().st_size)
+            return ("Screenshot bhej diya.", "file")
+        except Exception as exc:
+            err_txt = redact_secrets(str(exc))
+            log_event("telegram_screenshot_error", level="WARNING", error=err_txt)
+            return (f"Screenshot bhejne mein error aaya: {err_txt}", "local")
+        finally:
+            try:
+                image_path.unlink()
+            except OSError:
+                pass
+
     def _handle_mentor_quiz_command(
         self,
         *,
@@ -3885,6 +3947,9 @@ class TelegramBridge:
                 "sessions & resume commands dekho ('/sessions', '/sessions pinned'), "
                 "interactive Mission Control kholo ('/mission'), travel notes/todos file karo ('/capture <text>'), "
                 "laptop se safe file mangwao ('send file resume.pdf'), "
+                "laptop ki screen dekho ('/screen' ya 'screen dikhao'), "
+                "travel mode ('/travel on', '/travel off', '/travel'), "
+                "laptop control ('/pc help'), "
                 "agy/claude sessions watch, relay, ya prompt karo ('sessions batao', 'watch session 1', 'watch add 2', 'relay session 1 to 2', 'session 1 ko bolo ...'), "
                 "background jobs manage karo ('jobs', 'cancel job 1'), "
                 "voice personas switch karo ('/persona', '/persona interviewer', 'reset persona'), "
@@ -3973,6 +4038,21 @@ class TelegramBridge:
         persona_res = self._handle_persona_command(clean)
         if persona_res is not None:
             return persona_res
+
+        # 2b-iv. Laptop screenshot to the owner's phone (`/screen`, 'screen dikhao')
+        if _SCREEN_SHOT_RE.match(clean.strip(" .,!?")):
+            return self._handle_screen_request(chat_id=chat_id)
+
+        # 2b-v. Travel mode: keep the laptop awake with the lid closed (`/travel on|off`)
+        travel_action = parse_travel_command(clean)
+        if travel_action is not None:
+            return (self.travel_mode.handle(travel_action), "local")
+
+        # 2b-vi. Opt-in laptop control (`/pc ...`, 'open chrome', 'type ...', 'press enter', 'click x y')
+        if self.laptop_control is not None:
+            pc_cmd = self.laptop_control.match(clean)
+            if pc_cmd is not None:
+                return self._handle_laptop_control(pc_cmd, chat_id=chat_id)
 
         # 2c. Interactive Mission Control Card (`/mission`, `mission`, `sessions card`), `/sessions`, `/study`, `/cat`, & session reset
         if _RESET_SESSION_RE.match(clean.strip(" .,!?")):
@@ -4826,6 +4906,7 @@ class TelegramBridge:
     def stop(self, timeout: float = 3.0) -> None:
         """Stop the background long-polling daemon thread, async jobs, and Brain/MCP resources cleanly."""
         self._stop_event.set()
+        self.travel_mode.shutdown()
         if self.api is not None and hasattr(self.api, "abort_active"):
             try:
                 self.api.abort_active()
@@ -5090,6 +5171,9 @@ def build_bridge_from_config(
         worker_pool=worker_pool,
         persona_manager=eff_personas,
         on_persona_change=on_persona_change,
+        laptop_control=tg_cfg.laptop_control,
+        travel_min_battery=tg_cfg.travel_min_battery,
+        travel_quit_apps=list(tg_cfg.travel_quit_apps or []),
         _owns_brain=owns_brain,
     )
 

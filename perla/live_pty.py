@@ -1469,10 +1469,10 @@ def _has_structured_block(text: str) -> bool:
 class _StreamingSpeechCap:
     """Mode-aware spoken clause limiter for streaming LLM turns (unlimited in Study mode)."""
 
-    def __init__(self, mode_name: str) -> None:
+    def __init__(self, mode_name: str, full_speech: bool = False) -> None:
         self.mode_name = (mode_name or "normal").strip().lower()
         spec = VOICE_MODES.get(self.mode_name, VOICE_MODES["normal"])
-        self.allows_detailed = spec.allows_detailed_speech
+        self.allows_detailed = full_speech or spec.allows_detailed_speech
         self.max_sentences = spec.speech_max_sentences
         self.max_chars = spec.speech_max_chars
         self.spoken_sentences = 0
@@ -1923,7 +1923,10 @@ class PerlaLivePTY:
             SafetyGate(dry_run=False),
             default_city=config.weather.default_city,
         )
-        self.modes = VoiceModeManager(initial_mode=config.conversation.default_mode)
+        self.modes = VoiceModeManager(
+            initial_mode=config.conversation.default_mode,
+            full_speech=config.conversation.full_speech,
+        )
         self.notes_timers = NotesAndTimersManager(on_timer_fired=self._on_timer_fired)
         self.memory = PersonalMemoryManager()
         self.clipboard_memory = ClipboardMemoryManager()
@@ -2102,6 +2105,10 @@ class PerlaLivePTY:
             if config.bridge.telegram.enabled
             else None
         )
+        self._travel_muted = False
+        self._travel_lock = threading.Lock()
+        if self.telegram_bridge is not None:
+            self.telegram_bridge.travel_mode.on_change = self._on_travel_mode_change
         proactive_brain: Optional[Any] = (
             self.brain
             if self.brain is not None
@@ -3530,6 +3537,19 @@ class PerlaLivePTY:
             log_event("capture_restart_failed", level="WARNING", reason=reason, error=str(exc))
             return False
 
+    def _on_travel_mode_change(self, enabled: bool) -> None:
+        """Travel mode pauses the voice pipeline (mic/wake/STT); only undo a mute that travel mode made."""
+        with self._travel_lock:
+            if enabled:
+                if not self._muted_event.is_set():
+                    self.toggle_mute(True)
+                    self._travel_muted = True
+                    self._hud("muted", "Perla · Travel mode", "Voice paused, Telegram active")
+            elif self._travel_muted:
+                self._travel_muted = False
+                if self._muted_event.is_set():
+                    self.toggle_mute(False)
+
     def toggle_mute(self, muted: Optional[bool] = None) -> bool:
         """Toggle or explicitly set global Perla mute (pauses mic + stops TTS)."""
         target = (not self._muted_event.is_set()) if muted is None else bool(muted)
@@ -4502,7 +4522,7 @@ class PerlaLivePTY:
         def _worker() -> None:
             first_clause_seen = False
             turn_end_emitted = False
-            speech_cap = _StreamingSpeechCap(self.modes.name)
+            speech_cap = _StreamingSpeechCap(self.modes.name, full_speech=self.modes.full_speech)
 
             def _on_clause(clause: str) -> None:
                 nonlocal first_clause_seen, turn_end_emitted
@@ -5595,7 +5615,7 @@ class PerlaLivePTY:
             nonlocal first_clause_seen
             printed_header = False
             turn_end_emitted = False
-            speech_cap = _StreamingSpeechCap(self.modes.name)
+            speech_cap = _StreamingSpeechCap(self.modes.name, full_speech=self.modes.full_speech)
             written_tokens: list[str] = []
             stdout_eval_filter = MentorEvalStreamFilter()
             clause_eval_filter = MentorEvalStreamFilter()
