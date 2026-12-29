@@ -1393,3 +1393,591 @@ class TestCrossLayerV3Integration:
         assert doubt_points and doubt_points[0].get("annotations")
         beat_points = [p for p in pointer.point_calls if p.get("label") == "ROE Pin"]
         assert beat_points and beat_points[0].get("annotations")
+
+
+# ---------------------------------------------------------------------------
+# 10. Hands-On Co-Pilot Step Loop & Stale Annotation Carry-Over Fix
+# ---------------------------------------------------------------------------
+
+
+class TestHandsOnCoPilotAndStaleAnnotations:
+    def test_stale_annotations_cleared_explicitly_between_steps(self) -> None:
+        pointer = _V3MockPointer()
+        tts = _StrictLockTTS(chunk_delay_s=0.0, chunks_per_call=1, chunk_samples=128)
+        pb = _SimpleStreamPlayback(play_delay_s=0.0)
+
+        runner = GuidedTeachingRunner(
+            pointer=pointer,
+            tts_engine=tts,
+            playback=pb,
+            click_fn=lambda _x, _y: True,
+            interactive=True,
+            pace="auto",
+            enable_prefetch=False,
+        )
+
+        step0_anns = [
+            {"type": "connector", "from": [180, 220], "to": [360, 220], "label": "Compare"},
+            {"type": "stamp", "kind": "green_flag", "x": 360, "y": 220, "text": "ROCE 40%"},
+        ]
+        res = runner.run_steps(
+            [
+                GuidedStep(
+                    x=200,
+                    y=220,
+                    id="step_with_anns",
+                    label="ROCE Highlight",
+                    speech="Dekho ROCE 40 percent hai.",
+                    annotations=step0_anns,
+                    glide=0.05,
+                    pause_after=0.02,
+                ),
+                GuidedStep(
+                    x=480,
+                    y=340,
+                    id="step_clean",
+                    label="Next Clean Step",
+                    speech="Ab agla section dekhte hain.",
+                    annotations=[],
+                    glide=0.05,
+                    pause_after=0.02,
+                ),
+            ]
+        )
+        assert res.completed is True
+        assert len(pointer.point_calls) == 2
+
+        # Step 0 received its connector + stamp annotations
+        assert len(pointer.point_calls[0]["annotations"]) == 2
+        assert [a["type"] for a in pointer.point_calls[0]["annotations"]] == ["connector", "stamp"]
+
+        # Step 1 MUST explicitly send annotations=[] on point() AND clear via update_annotations([])
+        assert "annotations" in pointer.point_calls[1]
+        assert pointer.point_calls[1]["annotations"] == []
+        assert pointer.annotation_calls[-1] == []
+
+    def test_wait_for_screen_change_auto_advances_on_url_change_and_pixel_delta(self) -> None:
+        # Part A: URL change + expected_url_contains guard on Step 1
+        pointer_a = _V3MockPointer()
+        tts_a = _StrictLockTTS(chunk_delay_s=0.0, chunks_per_call=1, chunk_samples=128)
+        pb_a = _SimpleStreamPlayback(play_delay_s=0.0)
+
+        frame_base = np.zeros((90, 160, 3), dtype=np.uint8)
+        screen_state_a: dict[str, Any] = {
+            "url": "https://www.screener.in/screens/59/magic-formula/",
+            "thumb": frame_base,
+        }
+        step1_started_at: list[float] = []
+
+        def trigger_url_change_later() -> None:
+            time.sleep(0.08)
+            screen_state_a["url"] = "https://www.screener.in/company/NATIONALUM/"
+
+        runner_a = GuidedTeachingRunner(
+            pointer=pointer_a,
+            tts_engine=tts_a,
+            playback=pb_a,
+            click_fn=lambda _x, _y: True,
+            interactive=True,
+            pace="auto",
+            enable_prefetch=False,
+            screen_state_fn=lambda: dict(screen_state_a),
+            screen_change_poll_s=0.015,
+            screen_change_settle_s=0.04,
+            screen_change_timeout_s=5.0,
+            on_step_start=lambda idx, _s: step1_started_at.append(time.monotonic()) if idx == 1 else None,
+        )
+
+        t0 = time.monotonic()
+        t_change = threading.Thread(target=trigger_url_change_later, daemon=True)
+        t_change.start()
+
+        res_a = runner_a.run_steps(
+            [
+                GuidedStep(
+                    x=220,
+                    y=310,
+                    id="click_stock",
+                    label="Click NATIONALUM",
+                    speech="NATIONALUM row pe click karo!",
+                    wait_for_screen_change=True,
+                    glide=0.05,
+                    pause_after=0.01,
+                ),
+                GuidedStep(
+                    x=400,
+                    y=260,
+                    id="company_overview",
+                    label="Company Overview",
+                    speech="Badhiya! Ab company page khul gaya.",
+                    expected_url_contains="/company/",
+                    glide=0.05,
+                    pause_after=0.02,
+                ),
+            ]
+        )
+        t_change.join(timeout=1.0)
+
+        assert res_a.completed is True
+        assert res_a.completed_steps == 2
+        assert len(step1_started_at) == 1
+        # Must wait for both URL change (~0.08s) + settle (~0.04s) before advancing to Step 1
+        assert (step1_started_at[0] - t0) >= 0.10
+        assert any(
+            "Tum yahan click karo!" in str(u.get("label") or "")
+            and u.get("auto_advance_s") == 0.0
+            and u.get("paused") is False
+            for u in pointer_a.update_calls
+        )
+
+        # Part B: Same URL (in-page click like Profit & Loss tab), pixel delta >= 0.04
+        pointer_b = _V3MockPointer()
+        tts_b = _StrictLockTTS(chunk_delay_s=0.0, chunks_per_call=1, chunk_samples=128)
+        pb_b = _SimpleStreamPlayback(play_delay_s=0.0)
+
+        frame_changed = np.zeros((90, 160, 3), dtype=np.uint8)
+        frame_changed[10:70, 20:140, :] = 240  # large visible UI change (>> 0.04 delta)
+        screen_state_b: dict[str, Any] = {
+            "url": "https://www.screener.in/company/NATIONALUM/",
+            "thumb": frame_base,
+        }
+
+        def trigger_pixel_change_later() -> None:
+            time.sleep(0.06)
+            screen_state_b["thumb"] = frame_changed
+
+        runner_b = GuidedTeachingRunner(
+            pointer=pointer_b,
+            tts_engine=tts_b,
+            playback=pb_b,
+            click_fn=lambda _x, _y: True,
+            interactive=True,
+            pace="auto",
+            enable_prefetch=False,
+            screen_state_fn=lambda: dict(screen_state_b),
+            screen_change_poll_s=0.015,
+            screen_change_settle_s=0.03,
+            screen_change_threshold=0.04,
+            screen_change_timeout_s=5.0,
+        )
+
+        t_px = threading.Thread(target=trigger_pixel_change_later, daemon=True)
+        t_px.start()
+
+        res_b = runner_b.run_steps(
+            [
+                GuidedStep(
+                    x=300,
+                    y=180,
+                    id="click_pl",
+                    label="Profit & Loss Tab",
+                    speech="Profit and Loss tab click karo.",
+                    wait_for_screen_change=True,
+                    glide=0.05,
+                    pause_after=0.01,
+                ),
+                GuidedStep(
+                    x=350,
+                    y=420,
+                    id="pl_table",
+                    label="Sales Growth",
+                    speech="Ab Sales row dekho.",
+                    glide=0.05,
+                    pause_after=0.02,
+                ),
+            ]
+        )
+        t_px.join(timeout=1.0)
+
+        assert res_b.completed is True
+        assert res_b.completed_steps == 2
+        assert tts_b.calls == ["Profit and Loss tab click karo.", "Ab Sales row dekho."]
+
+    def test_wait_for_screen_change_allows_explain_next_and_stop_immediately(self) -> None:
+        # Subcase A: Clicking Explain while waiting speaks deep layer, then Next advances immediately
+        pointer = _V3MockPointer()
+        tts = _StrictLockTTS(chunk_delay_s=0.0, chunks_per_call=1, chunk_samples=128)
+        static_state = {"url": "https://www.screener.in/screens/59/magic-formula/", "thumb": None}
+
+        def on_play_start(play_idx: int) -> None:
+            if play_idx == 0:
+                # While waiting for screen change, user clicks Explain!
+                threading.Timer(
+                    0.04,
+                    lambda: pointer.emit({"action": "explain", "step_index": 0}),
+                ).start()
+            elif play_idx == 1:
+                # After Explain finishes, user manually clicks Next ->!
+                threading.Timer(
+                    0.04,
+                    lambda: pointer.emit({"action": "next", "step_index": 0}),
+                ).start()
+
+        pb = _SimpleStreamPlayback(play_delay_s=0.0, on_play_start=on_play_start)
+        runner = GuidedTeachingRunner(
+            pointer=pointer,
+            tts_engine=tts,
+            playback=pb,
+            click_fn=lambda _x, _y: True,
+            interactive=True,
+            pace="auto",
+            enable_prefetch=False,
+            screen_state_fn=lambda: dict(static_state),
+            screen_change_poll_s=0.25,
+            screen_change_settle_s=0.2,
+            screen_change_timeout_s=10.0,
+        )
+
+        t0 = time.monotonic()
+        res = runner.run_steps(
+            [
+                GuidedStep(
+                    x=200,
+                    y=300,
+                    id="s0",
+                    label="Click Row",
+                    speech="Row click karo.",
+                    explain_layers=["Deep explain: Magic Formula ranks ROCE + Earnings Yield."],
+                    wait_for_screen_change=True,
+                    glide=0.05,
+                    pause_after=0.02,
+                ),
+                GuidedStep(
+                    x=300,
+                    y=300,
+                    id="s1",
+                    label="Step 1",
+                    speech="Step one reached via Next.",
+                    glide=0.05,
+                    pause_after=0.02,
+                ),
+            ]
+        )
+        elapsed = time.monotonic() - t0
+        assert res.completed is True
+        assert elapsed < 2.0
+        assert tts.calls == [
+            "Row click karo.",
+            "Deep explain: Magic Formula ranks ROCE + Earnings Yield.",
+            "Step one reached via Next.",
+        ]
+
+        # Subcase B: Clicking Stop while waiting exits immediately with reason="user_stopped"
+        pointer_stop = _V3MockPointer()
+        tts_stop = _StrictLockTTS(chunk_delay_s=0.0, chunks_per_call=1, chunk_samples=128)
+        pb_stop = _SimpleStreamPlayback(
+            play_delay_s=0.0,
+            on_play_start=lambda idx: (
+                threading.Timer(
+                    0.04,
+                    lambda: pointer_stop.emit({"action": "stop", "step_index": 0}),
+                ).start()
+                if idx == 0
+                else None
+            ),
+        )
+        runner_stop = GuidedTeachingRunner(
+            pointer=pointer_stop,
+            tts_engine=tts_stop,
+            playback=pb_stop,
+            click_fn=lambda _x, _y: True,
+            interactive=True,
+            pace="auto",
+            enable_prefetch=False,
+            screen_state_fn=lambda: dict(static_state),
+            screen_change_poll_s=0.5,
+            screen_change_timeout_s=10.0,
+        )
+
+        t1 = time.monotonic()
+        res_stop = runner_stop.run_steps(
+            [
+                GuidedStep(
+                    x=200,
+                    y=300,
+                    id="s0",
+                    label="Click Row",
+                    speech="Waiting then stop.",
+                    wait_for_screen_change=True,
+                    glide=0.05,
+                    pause_after=0.02,
+                ),
+                GuidedStep(x=300, y=300, id="s1", label="Never", speech="Never", glide=0.05, pause_after=0.02),
+            ]
+        )
+        assert res_stop.completed is False
+        assert res_stop.reason == "user_stopped"
+        assert res_stop.interrupted_at == 0
+        assert (time.monotonic() - t1) < 1.5
+
+    def test_require_anchor_match_retries_once_and_prompts_if_still_missing(self) -> None:
+        @dataclass
+        class _AnchorRes:
+            x: float
+            y: float
+            box: Optional[tuple[float, float]]
+            status: str
+
+        # Subcase A: Attempt 1 returns "fallback" (page still loading), Attempt 2 returns live "ok"!
+        attempts_a: list[int] = []
+
+        class _FlakyThenFoundTracker:
+            def resolve(
+                self,
+                anchor: Any,
+                fallback_x: float,
+                fallback_y: float,
+                fallback_box: Any,
+            ) -> _AnchorRes:
+                _ = anchor
+                attempts_a.append(1)
+                if len(attempts_a) == 1:
+                    return _AnchorRes(x=fallback_x, y=fallback_y, box=fallback_box, status="fallback")
+                return _AnchorRes(x=420.0, y=510.0, box=(180.0, 36.0), status="ok")
+
+        pointer_a = _V3MockPointer()
+        tts_a = _StrictLockTTS(chunk_delay_s=0.0, chunks_per_call=1, chunk_samples=128)
+        pb_a = _SimpleStreamPlayback(play_delay_s=0.0)
+
+        runner_a = GuidedTeachingRunner(
+            pointer=pointer_a,
+            tts_engine=tts_a,
+            playback=pb_a,
+            click_fn=lambda _x, _y: True,
+            interactive=True,
+            pace="auto",
+            anchor_tracker=_FlakyThenFoundTracker(),
+            anchor_retry_delay_s=0.04,
+            enable_prefetch=False,
+        )
+
+        res_a = runner_a.run_steps(
+            [
+                GuidedStep(
+                    x=10,
+                    y=10,
+                    id="sales_row",
+                    label="Sales + Row",
+                    speech="Dekho Sales har saal grow hui hai.",
+                    anchor={"anchor_text": "Sales +"},
+                    require_anchor_match=True,
+                    glide=0.05,
+                    pause_after=0.02,
+                )
+            ]
+        )
+        assert res_a.completed is True
+        assert len(attempts_a) == 2
+        # Snapped cleanly onto live OCR coords (420, 510), NEVER pointed at stale fallback (10, 10)!
+        assert len(pointer_a.point_calls) == 1
+        assert pointer_a.point_calls[0]["x"] == 420.0
+        assert pointer_a.point_calls[0]["y"] == 510.0
+        assert pointer_a.point_calls[0]["box"] == [180.0, 36.0]
+
+        # Subcase B: Both attempts return "fallback" -> prompts user on pill instead of bogus highlight!
+        attempts_b: list[int] = []
+
+        class _AlwaysFallbackTracker:
+            def resolve(
+                self,
+                anchor: Any,
+                fallback_x: float,
+                fallback_y: float,
+                fallback_box: Any,
+            ) -> _AnchorRes:
+                _ = anchor
+                attempts_b.append(1)
+                return _AnchorRes(x=fallback_x, y=fallback_y, box=fallback_box, status="fallback")
+
+        pointer_b = _V3MockPointer()
+        tts_b = _StrictLockTTS(chunk_delay_s=0.0, chunks_per_call=1, chunk_samples=128)
+        pb_b = _SimpleStreamPlayback(play_delay_s=0.0)
+
+        runner_b = GuidedTeachingRunner(
+            pointer=pointer_b,
+            tts_engine=tts_b,
+            playback=pb_b,
+            click_fn=lambda _x, _y: True,
+            interactive=True,
+            pace="auto",
+            anchor_tracker=_AlwaysFallbackTracker(),
+            anchor_retry_delay_s=0.03,
+            enable_prefetch=False,
+        )
+        threading.Timer(0.10, lambda: pointer_b.emit({"action": "next", "step_index": 0})).start()
+
+        res_b = runner_b.run_steps(
+            [
+                GuidedStep(
+                    x=15,
+                    y=15,
+                    id="cfo_row",
+                    label="Cash Flow Row",
+                    speech="Should not narrate bogus fallback coords.",
+                    box=(240, 80),
+                    challenge_mode="predict",
+                    annotations=[{"type": "stamp", "kind": "green_flag", "x": 15, "y": 15, "text": "BOGUS"}],
+                    anchor={"anchor_text": "Cash from Operating Activity"},
+                    require_anchor_match=True,
+                    glide=0.05,
+                    pause_after=0.02,
+                )
+            ]
+        )
+        assert res_b.completed is True
+        assert len(attempts_b) == 2
+        expected_prompt = "Scroll down / open tab to see Cash from Operating Activity, then click Next →"
+        assert pointer_b.point_calls[0]["label"] == expected_prompt
+        assert pointer_b.point_calls[0]["paused"] is True
+        assert pointer_b.point_calls[0]["box"] is None
+        assert pointer_b.point_calls[0]["annotations"] == []
+        # Never draw bogus fallback occlusion/stamp annotations; explicitly clear Window A
+        assert pointer_b.annotation_calls == [[]]
+        assert tts_b.calls == []
+
+    def test_expected_url_guard_step0_point_no_thumb_holds_non_nav_actions_and_clears_prev_anns(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. `_default_read_screen_state(need_thumb=False)` NEVER invokes screencapture/sips
+        monkeypatch.setattr("perla.ui.guided_tour.sys.platform", "darwin")
+        monkeypatch.setattr("perla.utils.context.get_frontmost_app", lambda: "Google Chrome")
+        monkeypatch.setattr("perla.utils.context.get_frontmost_window_title", lambda: "Screener")
+        monkeypatch.setattr(
+            "perla.utils.context.get_active_browser_tab",
+            lambda **_kw: ("Google Chrome", "Screener", "https://www.screener.in/company/TCS/"),
+        )
+
+        def _forbid_subprocess(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("screencapture/sips must NOT be spawned when need_thumb=False")
+
+        monkeypatch.setattr("perla.ui.guided_tour.subprocess.run", _forbid_subprocess)
+        probe_runner = GuidedTeachingRunner(pointer=_V3MockPointer(), interactive=True, enable_prefetch=False)
+        st = probe_runner._default_read_screen_state(need_thumb=False)
+        assert st == {"url": "https://www.screener.in/company/TCS/", "thumb": None}
+
+        # 2. Step 0 expected_url_contains calls point() (live_box=None, annotations=[]), passes need_thumb=False,
+        #    and holds through non-navigation actions (pause/explain) without bypassing onto the wrong page!
+        pointer = _V3MockPointer()
+        tts = _StrictLockTTS(chunk_delay_s=0.0, chunks_per_call=1, chunk_samples=128)
+        pb = _SimpleStreamPlayback(play_delay_s=0.0)
+        url_state = {"url": "https://www.screener.in/screens/59/magic-formula/"}
+        need_thumb_flags: list[bool] = []
+
+        def fake_screen_state(*, need_thumb: bool = True) -> dict[str, Any]:
+            need_thumb_flags.append(need_thumb)
+            return {"url": url_state["url"], "thumb": None}
+
+        runner = GuidedTeachingRunner(
+            pointer=pointer,
+            tts_engine=tts,
+            playback=pb,
+            click_fn=lambda _x, _y: True,
+            interactive=True,
+            pace="auto",
+            enable_prefetch=False,
+            screen_state_fn=fake_screen_state,
+            screen_change_poll_s=0.015,
+            screen_change_settle_s=0.03,
+            screen_change_timeout_s=5.0,
+        )
+
+        def _poke_non_nav_then_navigate() -> None:
+            time.sleep(0.03)
+            # Non-navigation actions must NOT bypass the URL guard!
+            pointer.emit({"action": "pause", "step_index": 0})
+            pointer.emit({"action": "explain", "step_index": 0})
+            time.sleep(0.05)
+            # Still on wrong URL -> narration MUST NOT have started yet
+            assert tts.calls == []
+            url_state["url"] = "https://www.screener.in/company/TCS/"
+
+        t = threading.Thread(target=_poke_non_nav_then_navigate, daemon=True)
+        t.start()
+
+        res = runner.run_steps(
+            [
+                GuidedStep(
+                    x=250,
+                    y=220,
+                    id="company_s0",
+                    label="Company Header",
+                    speech="Company page loaded cleanly!",
+                    box=(200, 60),
+                    expected_url_contains="/company/",
+                    glide=0.05,
+                    pause_after=0.02,
+                )
+            ]
+        )
+        t.join(timeout=1.0)
+
+        assert res.completed is True
+        assert need_thumb_flags and all(flag is False for flag in need_thumb_flags)
+        # First point() call on Step 0 showed the URL prompt with live_box=None & annotations=[]
+        assert "Open page (/company/)" in pointer.point_calls[0]["label"]
+        assert pointer.point_calls[0]["box"] is None
+        assert pointer.point_calls[0]["annotations"] == []
+        assert pointer.point_calls[0]["paused"] is False
+        # Second point() call highlighted actual Step 0 after URL matched!
+        assert pointer.point_calls[1]["label"] == "Company Header"
+        assert pointer.point_calls[1]["box"] == [200.0, 60.0]
+        assert tts.calls == ["Company page loaded cleanly!"]
+
+        # 3. Stale annotations from Step 0 (even with beats!) are cleared BEFORE Step 1 enters `_wait_for_expected_url`
+        pointer2 = _V3MockPointer()
+        tts2 = _StrictLockTTS(chunk_delay_s=0.0, chunks_per_call=1, chunk_samples=128)
+        pb2 = _SimpleStreamPlayback(play_delay_s=0.0)
+        url_state2 = {"url": "https://www.screener.in/screens/59/magic-formula/"}
+        anns_cleared_before_url_wait: list[bool] = []
+
+        def fake_screen_state2(*, need_thumb: bool = True) -> dict[str, Any]:
+            _ = need_thumb
+            if not anns_cleared_before_url_wait:
+                anns_cleared_before_url_wait.append(bool(pointer2.annotation_calls and pointer2.annotation_calls[-1] == []))
+            return {"url": url_state2["url"], "thumb": None}
+
+        runner2 = GuidedTeachingRunner(
+            pointer=pointer2,
+            tts_engine=tts2,
+            playback=pb2,
+            click_fn=lambda _x, _y: True,
+            interactive=True,
+            pace="auto",
+            enable_prefetch=False,
+            screen_state_fn=fake_screen_state2,
+            screen_change_poll_s=0.015,
+            screen_change_settle_s=0.02,
+            screen_change_timeout_s=5.0,
+        )
+        threading.Timer(
+            0.09,
+            lambda: url_state2.__setitem__("url", "https://www.screener.in/company/INFY/"),
+        ).start()
+
+        res2 = runner2.run_steps(
+            [
+                GuidedStep(
+                    x=150,
+                    y=150,
+                    id="s0_beats_ann",
+                    label="Step 0",
+                    annotations=[{"type": "stamp", "kind": "green_flag", "x": 150, "y": 150, "text": "ROCE 40%"}],
+                    beats=[GuidedBeat(speech="Beat zero on step zero", x=150, y=150, label="B0", glide=0.05, pause_after_ms=10)],
+                    glide=0.05,
+                    pause_after=0.02,
+                ),
+                GuidedStep(
+                    x=300,
+                    y=300,
+                    id="s1_url_guard",
+                    label="Step 1",
+                    speech="Company loaded",
+                    expected_url_contains="/company/",
+                    annotations=[],
+                    glide=0.05,
+                    pause_after=0.02,
+                ),
+            ]
+        )
+        assert res2.completed is True
+        assert anns_cleared_before_url_wait == [True]

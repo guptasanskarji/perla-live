@@ -667,6 +667,11 @@ DEFAULT_PREFETCH_IDLE_DELAY_S = 0.12
 DEFAULT_CFI_HIGH_THRESHOLD = 0.65
 DEFAULT_CFI_FLOW_THRESHOLD = 0.15
 DEFAULT_PREREQ_ELO_THRESHOLD = 950.0
+DEFAULT_SCREEN_CHANGE_POLL_S = 0.25
+DEFAULT_SCREEN_CHANGE_SETTLE_S = 0.6
+DEFAULT_SCREEN_CHANGE_THRESHOLD = 0.04
+DEFAULT_SCREEN_CHANGE_TIMEOUT_S = 45.0
+DEFAULT_ANCHOR_RETRY_DELAY_S = 0.8
 
 
 def format_concise_visual_cue(label: str, speech: str, max_chars: int = 90) -> str:
@@ -844,6 +849,10 @@ class GuidedStep:
     memory_trick: str = ""
     challenge_mode: str = ""
     feynman_check: Optional[dict[str, Any]] = None
+    # Hands-On Co-Pilot Step Loop fields (all optional & 100% backward-compatible)
+    wait_for_screen_change: bool = False
+    expected_url_contains: str = ""
+    require_anchor_match: bool = False
 
     def __post_init__(self) -> None:
         self.click = _parse_bool(self.click, default=False)
@@ -909,6 +918,9 @@ class GuidedStep:
         raw_cm = _sanitize_text(self.challenge_mode, 24).lower()
         self.challenge_mode = "predict" if raw_cm == "predict" else ""
         self.feynman_check = _normalize_feynman_check(self.feynman_check)
+        self.wait_for_screen_change = _parse_bool(self.wait_for_screen_change, default=False)
+        self.expected_url_contains = _sanitize_text(self.expected_url_contains, 256)
+        self.require_anchor_match = _parse_bool(self.require_anchor_match, default=False)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> Optional[GuidedStep]:
@@ -965,6 +977,11 @@ class GuidedStep:
             memory_trick="" if raw.get("memory_trick") is None else str(raw.get("memory_trick")),
             challenge_mode="" if raw.get("challenge_mode") is None else str(raw.get("challenge_mode")),
             feynman_check=raw.get("feynman_check"),
+            wait_for_screen_change=_parse_bool(raw.get("wait_for_screen_change"), default=False),
+            expected_url_contains=""
+            if raw.get("expected_url_contains") is None
+            else str(raw.get("expected_url_contains")),
+            require_anchor_match=_parse_bool(raw.get("require_anchor_match"), default=False),
         )
 
 
@@ -1010,6 +1027,9 @@ def normalize_guided_steps(steps: Sequence[GuidedStep | dict[str, Any]]) -> list
                     memory_trick=item.memory_trick,
                     challenge_mode=item.challenge_mode,
                     feynman_check=dict(item.feynman_check) if item.feynman_check else None,
+                    wait_for_screen_change=item.wait_for_screen_change,
+                    expected_url_contains=item.expected_url_contains,
+                    require_anchor_match=item.require_anchor_match,
                 )
             )
         elif isinstance(item, dict):
@@ -1540,6 +1560,13 @@ class GuidedTeachingRunner:
         ] = None,
         enable_prefetch: bool = True,
         prefetch_idle_delay_s: float = DEFAULT_PREFETCH_IDLE_DELAY_S,
+        # Hands-On Co-Pilot screen-change & live verification options
+        screen_state_fn: Optional[Callable[[], dict[str, Any]]] = None,
+        screen_change_poll_s: float = DEFAULT_SCREEN_CHANGE_POLL_S,
+        screen_change_settle_s: float = DEFAULT_SCREEN_CHANGE_SETTLE_S,
+        screen_change_threshold: float = DEFAULT_SCREEN_CHANGE_THRESHOLD,
+        screen_change_timeout_s: float = DEFAULT_SCREEN_CHANGE_TIMEOUT_S,
+        anchor_retry_delay_s: float = DEFAULT_ANCHOR_RETRY_DELAY_S,
     ) -> None:
         self._owns_pointer = pointer is None
         self.pointer: PerlaPointerOverlay = pointer if pointer is not None else PerlaPointerOverlay()
@@ -1595,6 +1622,16 @@ class GuidedTeachingRunner:
         self.anchor_tracker = anchor_tracker
         self.on_feynman_capture = on_feynman_capture
         self.enable_prefetch = bool(enable_prefetch)
+        self._has_custom_screen_state_fn: bool = screen_state_fn is not None
+        self._screen_state_fn: Callable[[], dict[str, Any]] = (
+            screen_state_fn if screen_state_fn is not None else self._default_read_screen_state
+        )
+        self.screen_change_poll_s = max(0.01, min(5.0, float(screen_change_poll_s)))
+        self.screen_change_settle_s = max(0.0, min(5.0, float(screen_change_settle_s)))
+        self.screen_change_threshold = max(0.001, min(1.0, float(screen_change_threshold)))
+        self.screen_change_timeout_s = max(0.1, float(screen_change_timeout_s))
+        self.anchor_retry_delay_s = max(0.0, min(5.0, float(anchor_retry_delay_s)))
+        self._last_screen_state_url: Optional[str] = None
         can_prefetch = (
             self.enable_prefetch
             and self.tts_engine is not None
@@ -2112,6 +2149,355 @@ class GuidedTeachingRunner:
                 except Exception as exc:
                     logger.warning("MentorVaultSync.sync_all failed: %s", exc)
 
+    def _default_read_screen_state(self, *, need_thumb: bool = True) -> dict[str, Any]:
+        """Lightweight macOS screen-state reader: active browser URL (~10ms) + privacy-gated tiny thumb."""
+        if sys.platform != "darwin":
+            return {"url": "", "thumb": None}
+
+        app_name = ""
+        window_title = ""
+        tab_title = ""
+        tab_url = ""
+        try:
+            from perla.utils.context import (
+                get_active_browser_tab,
+                get_frontmost_app,
+                get_frontmost_window_title,
+                is_browser_app,
+            )
+
+            app_name = get_frontmost_app() or ""
+            window_title = get_frontmost_window_title() or ""
+            if is_browser_app(app_name):
+                browser, tab_title, tab_url = get_active_browser_tab(
+                    frontmost_app=app_name,
+                    only_if_frontmost=True,
+                )
+                if browser:
+                    app_name = browser
+        except Exception as exc:
+            logger.debug("Active browser tab read failed: %s", exc)
+
+        clean_url = (tab_url or "").strip()
+        eff_title = (
+            " | ".join(p for p in dict.fromkeys([tab_title.strip(), window_title.strip()]) if p)
+            or app_name
+        )
+
+        # Strictly enforce Vision Privacy Guard BEFORE any pixel capture
+        try:
+            from perla.vision.privacy import check_vision_privacy
+
+            decision = check_vision_privacy(
+                app_name=app_name,
+                window_title=eff_title,
+                tab_url=clean_url,
+            )
+            if not decision.allowed:
+                return {"url": "", "thumb": None, "privacy_blocked": True}
+        except Exception as exc:
+            logger.debug("Vision privacy check failed, skipping pixel capture: %s", exc)
+            return {"url": clean_url, "thumb": None}
+
+        # URL-only callers (e.g. `_wait_for_expected_url`) NEVER spawn screencapture/sips
+        if not need_thumb:
+            self._last_screen_state_url = clean_url
+            return {"url": clean_url, "thumb": None}
+
+        # Fast path: if URL already changed from previous poll, skip screencapture (~10ms total!)
+        prev_url = self._last_screen_state_url
+        self._last_screen_state_url = clean_url
+        if prev_url and clean_url and clean_url != prev_url:
+            return {"url": clean_url, "thumb": None}
+
+        thumb_bytes: Optional[bytes] = None
+        tmp_dir = tempfile.mkdtemp(prefix="perla_sc_thumb_")
+        raw_png = Path(tmp_dir) / "raw.png"
+        small_png = Path(tmp_dir) / "thumb.png"
+        try:
+            proc = subprocess.run(
+                ["screencapture", "-x", str(raw_png)],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode == 0 and raw_png.is_file() and raw_png.stat().st_size > 0:
+                if shutil.which("sips"):
+                    s_proc = subprocess.run(
+                        ["sips", "-z", "90", "160", str(raw_png), "--out", str(small_png)],
+                        capture_output=True,
+                        text=True,
+                        timeout=1.5,
+                        check=False,
+                    )
+                    if s_proc.returncode == 0 and small_png.is_file():
+                        thumb_bytes = small_png.read_bytes()
+                if thumb_bytes is None:
+                    thumb_bytes = raw_png.read_bytes()
+        except Exception as exc:
+            logger.debug("Screen-change thumbnail capture failed: %s", exc)
+        finally:
+            for p in (small_png, raw_png):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            try:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            except OSError:
+                pass
+
+        return {"url": clean_url, "thumb": thumb_bytes}
+
+    def _read_screen_state(self, *, need_thumb: bool = True) -> dict[str, Any]:
+        try:
+            if not self._has_custom_screen_state_fn:
+                raw = self._default_read_screen_state(need_thumb=need_thumb)
+            elif _accepts_kwarg(self._screen_state_fn, "need_thumb"):
+                raw = self._screen_state_fn(need_thumb=need_thumb)  # type: ignore[call-arg]
+            else:
+                raw = self._screen_state_fn()
+        except Exception as exc:
+            logger.debug("screen_state_fn failed: %s", exc)
+            return {"url": "", "thumb": None}
+        if not isinstance(raw, dict):
+            return {"url": "", "thumb": None}
+        return {
+            "url": str(raw.get("url") or "").strip(),
+            "thumb": raw.get("thumb"),
+            "privacy_blocked": bool(raw.get("privacy_blocked", False)),
+        }
+
+    @staticmethod
+    def _compute_screen_thumb_delta(prev_thumb: Any, curr_thumb: Any) -> float:
+        if prev_thumb is None or curr_thumb is None:
+            return 0.0
+        try:
+            from perla.vision.screen_watcher import compute_frame_delta
+
+            return float(compute_frame_delta(prev_thumb, curr_thumb))
+        except Exception as exc:
+            logger.debug("compute_frame_delta failed: %s", exc)
+            return 0.0
+
+    def _wait_for_expected_url(
+        self,
+        step: GuidedStep,
+        *,
+        idx: int,
+        total_steps: int,
+        pill_visible: bool = True,
+    ) -> tuple[str, Optional[dict[str, Any]]]:
+        """Guard a step with `expected_url_contains` before highlighting so Perla never points at the wrong page."""
+        expected = (step.expected_url_contains or "").strip()
+        if not expected:
+            return ("matched", None)
+        if sys.platform != "darwin" and not self._has_custom_screen_state_fn:
+            return ("matched", None)
+
+        state = self._read_screen_state(need_thumb=False)
+        curr_url = str(state.get("url") or "").strip()
+        if expected.lower() in curr_url.lower():
+            return ("matched", None)
+
+        prompt_label = f"Open page ({expected}) to continue, or click Next →"
+        if not pill_visible or idx == 0:
+            self._point_interactive(
+                step,
+                idx=idx,
+                total_steps=total_steps,
+                live_x=step.x,
+                live_y=step.y,
+                live_box=None,
+                speaking=False,
+                paused=False,
+                depth=0,
+                label=prompt_label,
+                auto_advance_s=0.0,
+                quiz=None,
+                annotations=[],
+            )
+        else:
+            self._update_pill_interactive(
+                step,
+                idx=idx,
+                total_steps=total_steps,
+                speaking=False,
+                paused=False,
+                depth=0,
+                label=prompt_label,
+                auto_advance_s=0.0,
+                quiz=None,
+            )
+
+        deadline = time.monotonic() + self.screen_change_timeout_s
+        while time.monotonic() < deadline:
+            if self.cancel_event.is_set():
+                return ("tour_cancelled", None)
+            poll_end = min(deadline, time.monotonic() + self.screen_change_poll_s)
+            while time.monotonic() < poll_end:
+                if self.cancel_event.is_set():
+                    return ("tour_cancelled", None)
+                rem = max(0.005, min(0.025, poll_end - time.monotonic()))
+                try:
+                    act_item = self._action_queue.get(timeout=rem)
+                except queue.Empty:
+                    continue
+                act_name = str(act_item.get("action") or "").strip().lower()
+                if act_name in ("stop", "prev", "next"):
+                    return ("action", act_item)
+                # Hold on non-navigation actions (pause/explain/ask/doubt_pause) so they never bypass URL guard
+                self._speech_cancel_event.clear()
+                continue
+            state = self._read_screen_state(need_thumb=False)
+            curr_url = str(state.get("url") or "").strip()
+            if expected.lower() in curr_url.lower():
+                settle_deadline = time.monotonic() + self.screen_change_settle_s
+                while time.monotonic() < settle_deadline:
+                    if self.cancel_event.is_set():
+                        return ("tour_cancelled", None)
+                    rem = max(0.005, min(0.025, settle_deadline - time.monotonic()))
+                    try:
+                        act_item = self._action_queue.get(timeout=rem)
+                    except queue.Empty:
+                        continue
+                    act_name = str(act_item.get("action") or "").strip().lower()
+                    if act_name in ("stop", "prev", "next"):
+                        return ("action", act_item)
+                    self._speech_cancel_event.clear()
+                    continue
+                if self.cancel_event.is_set():
+                    return ("tour_cancelled", None)
+                return ("matched", None)
+
+        return ("timeout", None)
+
+    def _wait_for_user_screen_change(
+        self,
+        step: GuidedStep,
+        *,
+        idx: int,
+        total_steps: int,
+        depth: int,
+        current_label: str,
+        quiz_state: Optional[dict[str, Any]],
+        baseline_state: dict[str, Any],
+        expected_next_url: str = "",
+    ) -> tuple[str, Optional[dict[str, Any]]]:
+        """Hands-on Co-Pilot wait: detects live URL change or pixel delta >= threshold, waking instantly on pill actions."""
+        base_cue = (current_label or step.label or "").strip()
+        wait_cue = (
+            f"{base_cue} · Tum yahan click karo! (or Next →)"
+            if base_cue
+            else "Tum yahan click karo! (or Next →)"
+        )
+        self._update_pill_interactive(
+            step,
+            idx=idx,
+            total_steps=total_steps,
+            speaking=False,
+            paused=False,
+            depth=depth,
+            label=wait_cue,
+            auto_advance_s=0.0,
+            quiz=quiz_state,
+        )
+        with self._step_lock:
+            lx, ly, lbox = self._current_live_coords
+        self._save_context(
+            active=True,
+            step=step,
+            step_index=idx,
+            total_steps=total_steps,
+            live_x=lx,
+            live_y=ly,
+            live_box=lbox,
+            paused=False,
+            explain_depth=depth,
+            label=wait_cue,
+            doubt_mode=False,
+            speaking=False,
+        )
+
+        baseline_url = str(baseline_state.get("url") or "").strip()
+        baseline_thumb = baseline_state.get("thumb")
+        next_url_sub = (expected_next_url or "").strip().lower()
+        deadline = time.monotonic() + self.screen_change_timeout_s
+
+        while True:
+            if self.cancel_event.is_set():
+                return ("tour_cancelled", None)
+            try:
+                act_item = self._action_queue.get_nowait()
+                return ("action", act_item)
+            except queue.Empty:
+                pass
+
+            curr = self._read_screen_state()
+            curr_url = str(curr.get("url") or "").strip()
+            curr_thumb = curr.get("thumb")
+
+            if not baseline_url and curr_url and not next_url_sub:
+                baseline_url = curr_url
+            if baseline_thumb is None and curr_thumb is not None:
+                baseline_thumb = curr_thumb
+
+            url_changed = bool(curr_url and baseline_url and curr_url != baseline_url)
+            if (
+                not url_changed
+                and next_url_sub
+                and curr_url
+                and (next_url_sub in curr_url.lower())
+                and (next_url_sub not in baseline_url.lower())
+            ):
+                url_changed = True
+
+            pixel_changed = False
+            if not url_changed and baseline_thumb is not None and curr_thumb is not None:
+                delta = self._compute_screen_thumb_delta(baseline_thumb, curr_thumb)
+                if delta >= self.screen_change_threshold:
+                    pixel_changed = True
+
+            if (url_changed or pixel_changed) and next_url_sub and curr_url:
+                if next_url_sub not in curr_url.lower():
+                    url_changed = False
+                    pixel_changed = False
+
+            if url_changed or pixel_changed:
+                settle_deadline = time.monotonic() + self.screen_change_settle_s
+                while time.monotonic() < settle_deadline:
+                    if self.cancel_event.is_set():
+                        return ("tour_cancelled", None)
+                    rem = max(0.005, min(0.025, settle_deadline - time.monotonic()))
+                    try:
+                        act_item = self._action_queue.get(timeout=rem)
+                        return ("action", act_item)
+                    except queue.Empty:
+                        continue
+                if self.cancel_event.is_set():
+                    return ("tour_cancelled", None)
+                try:
+                    act_item = self._action_queue.get_nowait()
+                    return ("action", act_item)
+                except queue.Empty:
+                    pass
+                return ("screen_changed", None)
+
+            if time.monotonic() >= deadline:
+                return ("timeout", None)
+
+            poll_end = min(deadline, time.monotonic() + self.screen_change_poll_s)
+            while time.monotonic() < poll_end:
+                if self.cancel_event.is_set():
+                    return ("tour_cancelled", None)
+                rem = max(0.005, min(0.025, poll_end - time.monotonic()))
+                try:
+                    act_item = self._action_queue.get(timeout=rem)
+                    return ("action", act_item)
+                except queue.Empty:
+                    continue
+
     def _resolve_step_target(
         self,
         step: GuidedStep,
@@ -2119,7 +2505,9 @@ class GuidedTeachingRunner:
         """Resolve live `(x, y, box)` via `anchor_tracker` (if provided) or `window_bounds_fn`.
 
         Returns `(live_x, live_y, live_box, mismatch_info)` where `mismatch_info` is non-None
-        when `anchor_tracker` detects `status in ('tab_switched', 'app_switched')`.
+        when `anchor_tracker` detects `status in ('tab_switched', 'app_switched')`, or
+        `status == 'anchor_not_found'` when `step.require_anchor_match=True` still falls back
+        after retrying once (`anchor_retry_delay_s`).
         """
         if self.anchor_tracker is not None and callable(getattr(self.anchor_tracker, "resolve", None)):
             try:
@@ -2137,6 +2525,45 @@ class GuidedTeachingRunner:
                         "url": str(getattr(res, "tab_mismatch_url", "") or ""),
                     }
                     return (step.x, step.y, step.box, mismatch)
+
+                anchor_text = str((step.anchor or {}).get("anchor_text") or "").strip()
+                if step.require_anchor_match and anchor_text and status == "fallback":
+                    # Retry once after brief settle delay (new page/section may still be loading/scrolling)
+                    if self.interactive:
+                        wait_res = self._interactive_wait_for_glide_or_action(
+                            self.anchor_retry_delay_s
+                        )
+                        if wait_res == "tour_cancelled":
+                            return (step.x, step.y, step.box, None)
+                    else:
+                        if self._interruptible_wait(self.anchor_retry_delay_s):
+                            return (step.x, step.y, step.box, None)
+
+                    res = self.anchor_tracker.resolve(
+                        step.anchor,
+                        fallback_x=step.x,
+                        fallback_y=step.y,
+                        fallback_box=step.box,
+                    )
+                    status = str(getattr(res, "status", "") or "").strip().lower()
+                    if status in ("tab_switched", "app_switched"):
+                        mismatch = {
+                            "status": status,
+                            "app": str(getattr(res, "tab_mismatch_app", "") or ""),
+                            "url": str(getattr(res, "tab_mismatch_url", "") or ""),
+                        }
+                        return (step.x, step.y, step.box, mismatch)
+                    if status == "fallback":
+                        return (
+                            step.x,
+                            step.y,
+                            step.box,
+                            {
+                                "status": "anchor_not_found",
+                                "anchor_text": anchor_text,
+                            },
+                        )
+
                 rx = _validate_coord(getattr(res, "x", step.x))
                 ry = _validate_coord(getattr(res, "y", step.y))
                 rbox = _normalize_box(getattr(res, "box", step.box))
@@ -3202,7 +3629,10 @@ class GuidedTeachingRunner:
             "quiz": quiz,
         }
         if annotations is not None:
-            v2_kwargs["annotations"] = [dict(a) for a in annotations]
+            copied_anns = [dict(a) for a in annotations]
+            v2_kwargs["annotations"] = copied_anns
+            with self._step_lock:
+                self._current_annotations = list(copied_anns)
         filtered = _filter_supported_kwargs(self.pointer.point, v2_kwargs)
         self.pointer.point(live_x, live_y, **filtered)
 
@@ -3413,6 +3843,7 @@ class GuidedTeachingRunner:
                 logger.debug("pointer.set_event_callback failed: %s", exc)
 
         result: Optional[GuidedTourResult] = None
+        pill_shown = False
         idx = start
 
         try:
@@ -3430,44 +3861,124 @@ class GuidedTeachingRunner:
                     return result
 
                 step = normalized[idx]
-                live_x, live_y, live_box, anchor_mismatch = self._resolve_step_target(step)
-                self.steps_seen += 1
-
-                depth = 0
-                paused = anchor_mismatch is not None
-                doubt_mode = False
-                current_label = (
-                    format_concise_visual_cue(step.label, step.speech)
-                    if (len(step.label) > 110 and step.speech)
-                    else step.label
-                )
-                if anchor_mismatch is not None:
-                    mm_target = anchor_mismatch.get("app") or anchor_mismatch.get("url") or "another window"
-                    current_label = (
-                        f"Paused ({anchor_mismatch['status']}: {mm_target}) — return & click ▶ Resume"
-                    )
-                quiz_state: Optional[dict[str, Any]] = (
-                    dict(step.check_question) if step.check_question is not None else None
-                )
-                quiz_answered = False
-                feynman_done = False
-                occlusion_active = step.challenge_mode == "predict" and live_box is not None
-                occlusion_revealed = False
-                step_completed_notified = False
-                beats_completed = not bool(step.beats)
-
                 with self._step_lock:
+                    prev_annotations = bool(self._current_annotations)
                     self._current_step_index = idx
                     self._current_step_obj = step
                     self._current_total_steps = total_steps
                     self._current_beat_index = 0
                     self._current_beat_speech = step.beats[0].speech if step.beats else step.speech
                     self._current_explain_depth = 0
-                    self._current_live_coords = (live_x, live_y, live_box)
                     self._current_annotations = []
                 self._drain_stale_actions(idx)
                 if self._action_queue.empty():
                     self._speech_cancel_event.clear()
+
+                # Optional pre-step URL guard so Perla waits if user is still on the previous page
+                url_guard_timed_out = False
+                if step.expected_url_contains:
+                    if prev_annotations:
+                        self._send_annotations([])
+                        prev_annotations = False
+                    url_outcome, url_action = self._wait_for_expected_url(
+                        step,
+                        idx=idx,
+                        total_steps=total_steps,
+                        pill_visible=pill_shown,
+                    )
+                    if not pill_shown and url_outcome != "matched":
+                        pill_shown = True
+                    if url_outcome == "tour_cancelled":
+                        reason = self.aborted_reason or "cancelled"
+                        self._set_abort_reason(reason)
+                        result = GuidedTourResult(
+                            completed=False,
+                            completed_steps=len(completed_indices),
+                            total_steps=total_steps,
+                            interrupted_at=idx,
+                            reason=reason,
+                        )
+                        return result
+                    if url_outcome == "action" and url_action is not None:
+                        u_act = str(url_action.get("action") or "").strip().lower()
+                        if u_act == "stop":
+                            self._set_abort_reason("user_stopped")
+                            self.cancel_event.set()
+                            result = GuidedTourResult(
+                                completed=False,
+                                completed_steps=len(completed_indices),
+                                total_steps=total_steps,
+                                interrupted_at=idx,
+                                reason="user_stopped",
+                            )
+                            return result
+                        if u_act == "prev":
+                            self.prev_rewinds += 1
+                            idx = max(0, idx - 1)
+                            continue
+                    elif url_outcome == "timeout":
+                        url_guard_timed_out = True
+
+                live_x, live_y, live_box, anchor_mismatch = self._resolve_step_target(step)
+                if self.cancel_event.is_set():
+                    reason = self.aborted_reason or "cancelled"
+                    self._set_abort_reason(reason)
+                    result = GuidedTourResult(
+                        completed=False,
+                        completed_steps=len(completed_indices),
+                        total_steps=total_steps,
+                        interrupted_at=idx,
+                        reason=reason,
+                    )
+                    return result
+
+                self.steps_seen += 1
+
+                depth = 0
+                anchor_not_found = (
+                    anchor_mismatch is not None
+                    and anchor_mismatch.get("status") == "anchor_not_found"
+                )
+                paused = anchor_mismatch is not None or url_guard_timed_out
+                doubt_mode = False
+                current_label = (
+                    format_concise_visual_cue(step.label, step.speech)
+                    if (len(step.label) > 110 and step.speech)
+                    else step.label
+                )
+                if anchor_not_found and anchor_mismatch is not None:
+                    missing_txt = anchor_mismatch.get("anchor_text") or step.label or step.id
+                    current_label = f"Scroll down / open tab to see {missing_txt}, then click Next →"
+                elif anchor_mismatch is not None:
+                    mm_target = anchor_mismatch.get("app") or anchor_mismatch.get("url") or "another window"
+                    current_label = (
+                        f"Paused ({anchor_mismatch['status']}: {mm_target}) — return & click ▶ Resume"
+                    )
+                elif url_guard_timed_out:
+                    current_label = (
+                        f"Open page ({step.expected_url_contains}) to continue, then click ▶ Resume"
+                    )
+                quiz_state: Optional[dict[str, Any]] = (
+                    dict(step.check_question) if step.check_question is not None else None
+                )
+                quiz_answered = False
+                feynman_done = False
+                occlusion_active = (
+                    step.challenge_mode == "predict"
+                    and live_box is not None
+                    and not anchor_not_found
+                )
+                occlusion_revealed = False
+                step_completed_notified = False
+                beats_completed = not bool(step.beats)
+                screen_change_timed_out = False
+                step_baseline_screen: Optional[dict[str, Any]] = None
+                if step.wait_for_screen_change:
+                    self._last_screen_state_url = None
+                    step_baseline_screen = self._read_screen_state()
+
+                with self._step_lock:
+                    self._current_live_coords = (live_x, live_y, live_box)
 
                 base_annotations = [dict(a) for a in step.annotations]
                 occlusion_ann: Optional[dict[str, Any]] = None
@@ -3482,6 +3993,11 @@ class GuidedTeachingRunner:
                         "prompt": "Predict?",
                         "revealed": False,
                     }
+                initial_annotations: list[dict[str, Any]] = (
+                    [*base_annotations, occlusion_ann]
+                    if occlusion_ann is not None
+                    else list(base_annotations)
+                )
 
                 def _reveal_occlusion(is_correct: bool = True) -> None:
                     nonlocal occlusion_revealed
@@ -3528,7 +4044,13 @@ class GuidedTeachingRunner:
                                 pass
 
                 will_speak_initial = bool(
-                    not paused and (step.speech or step.beats or self.tts_engine is None)
+                    not paused
+                    and (
+                        step.speech
+                        or step.beats
+                        or step.wait_for_screen_change
+                        or self.tts_engine is None
+                    )
                 )
                 self._save_context(
                     active=True,
@@ -3553,27 +4075,67 @@ class GuidedTeachingRunner:
                     except Exception:
                         pass
 
-                # Show interactive persistent pill (duration=0.0 -> stays open until hidden)
-                self._point_interactive(
-                    step,
-                    idx=idx,
-                    total_steps=total_steps,
-                    live_x=live_x,
-                    live_y=live_y,
-                    live_box=live_box,
-                    speaking=will_speak_initial,
-                    paused=paused,
-                    depth=0,
-                    label=current_label,
-                    auto_advance_s=0.0,
-                    quiz=quiz_state,
-                )
+                # Show interactive persistent pill (duration=0.0 -> stays open until hidden).
+                # ALWAYS explicitly pass `annotations=initial_annotations` (including `[]` when empty!)
+                # so Window A arrows/stamps from previous steps never linger on subsequent steps.
+                if anchor_not_found:
+                    if idx == 0 or not pill_shown:
+                        self._point_interactive(
+                            step,
+                            idx=idx,
+                            total_steps=total_steps,
+                            live_x=live_x,
+                            live_y=live_y,
+                            live_box=None,
+                            speaking=False,
+                            paused=True,
+                            depth=0,
+                            label=current_label,
+                            auto_advance_s=0.0,
+                            quiz=quiz_state,
+                            annotations=[],
+                        )
+                        pill_shown = True
+                    else:
+                        # Avoid silently jumping the pointer onto bogus fallback coords when pill is already visible
+                        self._update_pill_interactive(
+                            step,
+                            idx=idx,
+                            total_steps=total_steps,
+                            speaking=False,
+                            paused=True,
+                            depth=0,
+                            label=current_label,
+                            auto_advance_s=0.0,
+                            quiz=quiz_state,
+                        )
+                    self._send_annotations([])
+                else:
+                    self._point_interactive(
+                        step,
+                        idx=idx,
+                        total_steps=total_steps,
+                        live_x=live_x,
+                        live_y=live_y,
+                        live_box=live_box,
+                        speaking=will_speak_initial,
+                        paused=paused,
+                        depth=0,
+                        label=current_label,
+                        auto_advance_s=0.0,
+                        quiz=quiz_state,
+                        annotations=initial_annotations,
+                    )
+                    pill_shown = True
 
-                # Emit initial step annotations (including predict-mode occlusion veil before question)
-                if occlusion_ann is not None:
-                    self._send_annotations([*base_annotations, occlusion_ann])
-                elif base_annotations and not step.beats:
-                    self._send_annotations(base_annotations)
+                    # Emit initial step annotations (including predict-mode occlusion veil before question),
+                    # and explicitly clear stale Window A annotations when previous step had annotations.
+                    if occlusion_ann is not None:
+                        self._send_annotations([*base_annotations, occlusion_ann])
+                    elif base_annotations and not step.beats:
+                        self._send_annotations(base_annotations)
+                    elif prev_annotations:
+                        self._send_annotations([])
 
                 # Wait for pointer glide (interruptible by cancel or interactive click)
                 glide_res = (
@@ -3651,8 +4213,11 @@ class GuidedTeachingRunner:
                             beats_completed = True
                     else:
                         prefetch_jobs = self._build_prefetch_jobs(normalized, idx, current_depth=0)
+                        step_speech = step.speech or (
+                            "Tum yahan click karo!" if step.wait_for_screen_change else ""
+                        )
                         speak_res = self._speak_text_interactive(
-                            step.speech,
+                            step_speech,
                             step_label=step.label,
                             cache_key=(step.id, "speech", 0),
                             prefetch_jobs=prefetch_jobs,
@@ -3731,78 +4296,115 @@ class GuidedTeachingRunner:
                                 return result
                             continue
 
-                        can_auto_advance = (
-                            not paused
+                        if (
+                            step.wait_for_screen_change
+                            and not paused
                             and not doubt_mode
-                            and self.pace == "auto"
-                            and not step.wait_for_user
                             and not has_unanswered_quiz
-                        )
-                        effective_pause = self.get_effective_pause_after(step.pause_after, step)
-                        auto_s = effective_pause if can_auto_advance else 0.0
-                        self._update_pill_interactive(
-                            step,
-                            idx=idx,
-                            total_steps=total_steps,
-                            speaking=False,
-                            paused=paused,
-                            depth=depth,
-                            label=current_label,
-                            auto_advance_s=auto_s,
-                            quiz=quiz_state,
-                            doubt_mode=doubt_mode,
-                            style_override="doubt" if doubt_mode else None,
-                        )
-                        self._save_context(
-                            active=True,
-                            step=step,
-                            step_index=idx,
-                            total_steps=total_steps,
-                            live_x=live_x,
-                            live_y=live_y,
-                            live_box=live_box,
-                            paused=paused,
-                            explain_depth=depth,
-                            label=current_label,
-                            doubt_mode=doubt_mode,
-                        )
-
-                        if can_auto_advance:
-                            # Hover-paused auto-advance countdown (adapted by CFI)
-                            target_s = max(0.0, float(effective_pause))
-                            elapsed_s = 0.0
-                            poll_s = 0.025
-                            last_tick = time.monotonic()
-                            while elapsed_s < target_s or self._is_pill_hovered():
-                                if self.cancel_event.is_set():
-                                    break
-                                rem = max(0.005, target_s - elapsed_s) if elapsed_s < target_s else poll_s
-                                try:
-                                    action_payload = self._action_queue.get(timeout=min(poll_s, rem))
-                                    break
-                                except queue.Empty:
-                                    now = time.monotonic()
-                                    dt = max(0.0, now - last_tick)
-                                    last_tick = now
-                                    if not self._is_pill_hovered():
-                                        elapsed_s += dt
-                            if self.cancel_event.is_set():
+                            and not screen_change_timed_out
+                        ):
+                            next_exp_url = (
+                                normalized[idx + 1].expected_url_contains
+                                if (idx + 1) < total_steps
+                                else ""
+                            )
+                            sc_outcome, sc_action = self._wait_for_user_screen_change(
+                                step,
+                                idx=idx,
+                                total_steps=total_steps,
+                                depth=depth,
+                                current_label=current_label,
+                                quiz_state=quiz_state,
+                                baseline_state=step_baseline_screen or {"url": "", "thumb": None},
+                                expected_next_url=next_exp_url,
+                            )
+                            if sc_outcome == "tour_cancelled":
                                 continue
-                            if action_payload is None:
+                            if sc_outcome == "screen_changed":
                                 if occlusion_active and not occlusion_revealed:
                                     _reveal_occlusion(is_correct=True)
                                 _mark_step_completed()
                                 next_idx = idx + 1
                                 break
-                        else:
-                            # Manual pace / paused / doubt / wait_for_user / quiz pending: wait for action
-                            while action_payload is None and not self.cancel_event.is_set():
-                                try:
-                                    action_payload = self._action_queue.get(timeout=0.05)
-                                except queue.Empty:
-                                    continue
-                            if self.cancel_event.is_set():
+                            if sc_outcome == "action" and sc_action is not None:
+                                action_payload = sc_action
+                            else:
+                                screen_change_timed_out = True
                                 continue
+                        else:
+                            can_auto_advance = (
+                                not paused
+                                and not doubt_mode
+                                and self.pace == "auto"
+                                and not step.wait_for_user
+                                and not step.wait_for_screen_change
+                                and not has_unanswered_quiz
+                            )
+                            effective_pause = self.get_effective_pause_after(step.pause_after, step)
+                            auto_s = effective_pause if can_auto_advance else 0.0
+                            self._update_pill_interactive(
+                                step,
+                                idx=idx,
+                                total_steps=total_steps,
+                                speaking=False,
+                                paused=paused,
+                                depth=depth,
+                                label=current_label,
+                                auto_advance_s=auto_s,
+                                quiz=quiz_state,
+                                doubt_mode=doubt_mode,
+                                style_override="doubt" if doubt_mode else None,
+                            )
+                            self._save_context(
+                                active=True,
+                                step=step,
+                                step_index=idx,
+                                total_steps=total_steps,
+                                live_x=live_x,
+                                live_y=live_y,
+                                live_box=live_box,
+                                paused=paused,
+                                explain_depth=depth,
+                                label=current_label,
+                                doubt_mode=doubt_mode,
+                            )
+
+                            if can_auto_advance:
+                                # Hover-paused auto-advance countdown (adapted by CFI)
+                                target_s = max(0.0, float(effective_pause))
+                                elapsed_s = 0.0
+                                poll_s = 0.025
+                                last_tick = time.monotonic()
+                                while elapsed_s < target_s or self._is_pill_hovered():
+                                    if self.cancel_event.is_set():
+                                        break
+                                    rem = max(0.005, target_s - elapsed_s) if elapsed_s < target_s else poll_s
+                                    try:
+                                        action_payload = self._action_queue.get(timeout=min(poll_s, rem))
+                                        break
+                                    except queue.Empty:
+                                        now = time.monotonic()
+                                        dt = max(0.0, now - last_tick)
+                                        last_tick = now
+                                        if not self._is_pill_hovered():
+                                            elapsed_s += dt
+                                if self.cancel_event.is_set():
+                                    continue
+                                if action_payload is None:
+                                    if occlusion_active and not occlusion_revealed:
+                                        _reveal_occlusion(is_correct=True)
+                                    _mark_step_completed()
+                                    next_idx = idx + 1
+                                    break
+                            else:
+                                # Manual pace / paused / doubt / wait_for_user / quiz pending: wait for action
+                                while action_payload is None and not self.cancel_event.is_set():
+                                    try:
+                                        action_payload = self._action_queue.get(timeout=0.05)
+                                    except queue.Empty:
+                                        continue
+                                if self.cancel_event.is_set():
+                                    continue
 
                     assert action_payload is not None
                     act = str(action_payload.get("action") or "").strip().lower()
@@ -4013,11 +4615,34 @@ class GuidedTeachingRunner:
                         continue
 
                     if act == "resume":
-                        was_anchor_paused = current_label.startswith("Paused (")
+                        was_anchor_paused = (
+                            current_label.startswith("Paused (")
+                            or current_label.startswith("Scroll down / open tab to see ")
+                            or current_label.startswith("Open page (")
+                        )
                         paused = False
                         if current_label == ASK_LISTENING_LABEL or was_anchor_paused:
                             current_label = step.label
                         self._speech_cancel_event.clear()
+                        if was_anchor_paused and not initial_narrated:
+                            live_x, live_y, live_box, _mm = self._resolve_step_target(step)
+                            with self._step_lock:
+                                self._current_live_coords = (live_x, live_y, live_box)
+                            self._point_interactive(
+                                step,
+                                idx=idx,
+                                total_steps=total_steps,
+                                live_x=live_x,
+                                live_y=live_y,
+                                live_box=live_box,
+                                speaking=bool(step.speech or step.beats),
+                                paused=False,
+                                depth=depth,
+                                label=current_label,
+                                auto_advance_s=0.0,
+                                quiz=quiz_state,
+                                annotations=initial_annotations,
+                            )
                         self._save_context(
                             active=True,
                             step=step,
@@ -4431,6 +5056,7 @@ class GuidedTeachingRunner:
 
                 self.steps_seen += 1
                 with self._step_lock:
+                    prev_annotations = bool(self._current_annotations)
                     self._current_step_index = idx
                     self._current_step_obj = step
                     self._current_total_steps = total_steps
@@ -4438,6 +5064,7 @@ class GuidedTeachingRunner:
                     self._current_beat_speech = step.beats[0].speech if step.beats else step.speech
                     self._current_explain_depth = 0
                     self._current_live_coords = (live_x, live_y, live_box)
+                    self._current_annotations = []
 
                 # 1. Check cancellation or human mouse override before starting step
                 abort_reason = self._check_abort_reason()
@@ -4571,6 +5198,8 @@ class GuidedTeachingRunner:
                 else:
                     if step.annotations:
                         self._send_annotations([dict(a) for a in step.annotations])
+                    elif prev_annotations:
+                        self._send_annotations([])
                     spoke_ok = self._speak_step(step)
                 if not spoke_ok:
                     reason = self._check_abort_reason() or "cancelled"
