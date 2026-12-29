@@ -688,6 +688,68 @@ def _build_active_tour_context_prefix(
     return f"{head}{body}{tail}"
 
 
+def _is_external_guided_tour_active(
+    context_path: Optional[Path] = None,
+    *,
+    now: Optional[float] = None,
+    current_pid: Optional[int] = None,
+    max_age_seconds: float = 120.0,
+) -> bool:
+    """Return True when a separate live `guided_tour` CLI process is actively narrating.
+
+    Defensive against missing/corrupt JSON, paused/doubt states, stale or far-future timestamps,
+    same-process tours, and crashed external processes (POSIX `os.kill(pid, 0)` liveness check).
+    """
+    path = (
+        Path(context_path)
+        if context_path is not None
+        else (Path.home() / ".perla" / "active_tour_context.json")
+    )
+    try:
+        if not path.is_file():
+            return False
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError, TypeError):
+        return False
+
+    if not isinstance(data, dict):
+        return False
+    if data.get("active") is not True:
+        return False
+    if data.get("paused") is True or data.get("doubt_mode") is True:
+        return False
+
+    updated_raw = data.get("updated_at")
+    if isinstance(updated_raw, bool) or not isinstance(updated_raw, (int, float)):
+        return False
+    updated_at = float(updated_raw)
+    if not math.isfinite(updated_at) or updated_at <= 0.0:
+        return False
+    cur_ts = time.time() if now is None else float(now)
+    age = cur_ts - updated_at
+    if age > max(0.0, float(max_age_seconds)) or (updated_at - cur_ts) > 60.0:
+        return False
+
+    pid_raw = data.get("pid")
+    if isinstance(pid_raw, bool) or not isinstance(pid_raw, int) or pid_raw <= 0:
+        return False
+    my_pid = os.getpid() if current_pid is None else int(current_pid)
+    if pid_raw == my_pid:
+        return False
+
+    if os.name == "posix":
+        try:
+            os.kill(pid_raw, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+        except OSError:
+            return False
+    return True
+
+
 def _build_mentor_handoff_prefix(
     handoff_path: Optional[Path] = None,
     *,
@@ -1800,6 +1862,9 @@ class PerlaLivePTY:
         self._study_watcher_enabled: bool = not bool(os.environ.get("PYTEST_CURRENT_TEST"))
         self._screen_watcher_auto_started: bool = False
         self._fast_voice_brain: Optional[Any] = None
+        self._study_voice_brain: Optional[Any] = None
+        self._study_voice_session_id: Optional[str] = None
+        self._pinned_sessions_path: Optional[Path] = None
         self._fast_voice_lock = threading.Lock()
         self._fast_voice_thread: Optional[threading.Thread] = None
         self._universal_teach_thread: Optional[threading.Thread] = None
@@ -4628,6 +4693,60 @@ class PerlaLivePTY:
             self._fast_voice_brain = FastAgyVoiceBrain(model=model)
             return self._fast_voice_brain
 
+    def _resolve_pinned_study_session_id(self) -> Optional[str]:
+        """Return the pinned `agy` session_id for category 'study', or None if unpinned/non-agy."""
+        try:
+            custom_path = getattr(self, "_pinned_sessions_path", None)
+            if custom_path is not None:
+                mgr = MultiSessionManager(pinned_sessions_path=custom_path)
+            else:
+                mgr = getattr(self, "session_watcher", None)
+                if mgr is None or not hasattr(mgr, "get_pinned_by_category"):
+                    mgr = MultiSessionManager()
+            pinned = mgr.get_pinned_by_category("study")
+            if pinned is None:
+                return None
+            if str(getattr(pinned, "kind", "") or "").strip().lower() != "agy":
+                return None
+            sid = str(getattr(pinned, "session_id", "") or "").strip()
+            return sid or None
+        except Exception as exc:
+            logger.debug("Pinned study session lookup skipped: %s", exc)
+            return None
+
+    def _get_or_create_study_voice_brain(self, session_id: str) -> Optional[Any]:
+        """Return a dedicated FastAgyVoiceBrain bound to the pinned `study` session ID.
+
+        Reuses the warm brain while `session_id` matches; cleanly closes and recreates it if
+        the user re-pins `"study"` to a different session ID.
+        """
+        clean_sid = str(session_id or "").strip()
+        if not clean_sid:
+            return None
+        if self._active_backend_kind() != "agy":
+            return None
+        lock = getattr(self, "_fast_voice_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._fast_voice_lock = lock
+        old_brain: Optional[Any] = None
+        with lock:
+            existing = getattr(self, "_study_voice_brain", None)
+            existing_sid = getattr(self, "_study_voice_session_id", None)
+            if existing is not None and existing_sid == clean_sid:
+                return existing
+            old_brain = existing
+            model = os.environ.get("PERLA_FAST_VOICE_MODEL", "").strip() or DEFAULT_FAST_MODEL
+            new_brain = FastAgyVoiceBrain(model=model, conversation_id=clean_sid)
+            self._study_voice_brain = new_brain
+            self._study_voice_session_id = clean_sid
+        if old_brain is not None and old_brain is not new_brain and hasattr(old_brain, "close"):
+            try:
+                old_brain.close()
+            except Exception:
+                pass
+        return new_brain
+
     def _get_active_window_metadata(self) -> dict[str, Any]:
         """Collect frontmost app, window title, active browser tab URL, window_id & bounds."""
         app_name = ""
@@ -4867,15 +4986,23 @@ class PerlaLivePTY:
         stt_ms: Optional[float] = None,
         app_name: str = "",
         background: bool = True,
+        brain_override: Optional[Any] = None,
+        route_label: str = "fast_voice",
     ) -> bool:
         """Stream a conversational voice turn via FastAgyVoiceBrain on a non-blocking worker thread.
 
         Returns True when the fast-voice turn was launched/handled, or False when no fast brain
         is available and the caller should immediately dispatch to the interactive PTY.
         """
-        brain = self._get_or_create_fast_voice_brain()
+        brain = (
+            brain_override
+            if brain_override is not None
+            else self._get_or_create_fast_voice_brain()
+        )
         if brain is None:
             return False
+
+        eff_route = (route_label or "fast_voice").strip() or "fast_voice"
 
         with self._inflight_lock:
             if turn_gen is None:
@@ -4891,7 +5018,7 @@ class PerlaLivePTY:
         self._brain_cancel_event = turn_cancel
         self._barge_in_event.clear()
         self._manual_stop_event.clear()
-        self._last_turn_route = "fast_voice"
+        self._last_turn_route = eff_route
         self._last_turn_tts_ms = 0.0
         self._stream_turn_active.set()
 
@@ -5027,7 +5154,7 @@ class PerlaLivePTY:
                 eff_stt_ms = stt_ms if stt_ms is not None else self._turn_stt_ms
                 total_ms = float(eff_stt_ms or 0.0) + elapsed_ms
                 self._log_turn_summary(
-                    route="fast_voice",
+                    route=eff_route,
                     stt_ms=eff_stt_ms,
                     llm_ms=llm_ms,
                     tts_ms=tts_ms,
@@ -5343,17 +5470,40 @@ class PerlaLivePTY:
                 voice_mode=cur_voice_mode,
             )
             self._last_turn_route = turn_route
-            if turn_route == "fast_voice" and self._should_use_fast_voice_brain():
-                if self._run_fast_voice_turn(
-                    text,
-                    outgoing,
-                    turn_gen=turn_gen,
-                    stt_ms=stt_ms,
-                    app_name=app_name,
-                    background=True,
+            if turn_route == "fast_voice":
+                study_sid = (
+                    self._resolve_pinned_study_session_id()
+                    if cur_voice_mode in ("study", "drill")
+                    else None
+                )
+                if study_sid and (
+                    self._should_use_fast_voice_brain()
+                    or getattr(self, "_study_voice_brain", None) is not None
                 ):
-                    return
-                self._last_turn_route = "deep_coding_fallback"
+                    study_brain = self._get_or_create_study_voice_brain(study_sid)
+                    if study_brain is not None and self._run_fast_voice_turn(
+                        text,
+                        outgoing,
+                        turn_gen=turn_gen,
+                        stt_ms=stt_ms,
+                        app_name=app_name,
+                        background=True,
+                        brain_override=study_brain,
+                        route_label="study_session",
+                    ):
+                        return
+                    self._last_turn_route = "deep_coding_fallback"
+                elif self._should_use_fast_voice_brain():
+                    if self._run_fast_voice_turn(
+                        text,
+                        outgoing,
+                        turn_gen=turn_gen,
+                        stt_ms=stt_ms,
+                        app_name=app_name,
+                        background=True,
+                    ):
+                        return
+                    self._last_turn_route = "deep_coding_fallback"
             self._dispatch_to_pty(outgoing, app_name=app_name)
         finally:
             self.capture.drain_keep_tail(4)
@@ -5407,6 +5557,7 @@ class PerlaLivePTY:
                     or bc_cancel_event.is_set()
                     or self._muted_event.is_set()
                     or self._speaker_muted_event.is_set()
+                    or self._is_external_guided_tour_active()
                     or self._stop_event.is_set()
                     or cancel_event.is_set()
                     or self._barge_in_event.is_set()
@@ -6208,6 +6359,7 @@ class PerlaLivePTY:
                 bc_cancel_event.is_set()
                 or self._muted_event.is_set()
                 or self._speaker_muted_event.is_set()
+                or self._is_external_guided_tour_active()
                 or self._stop_event.is_set()
                 or self._barge_in_event.is_set()
                 or self._is_speaking.is_set()
@@ -6417,6 +6569,23 @@ class PerlaLivePTY:
             return False
         return True
 
+    def _is_external_guided_tour_active(
+        self,
+        context_path: Optional[Path] = None,
+        *,
+        now: Optional[float] = None,
+        current_pid: Optional[int] = None,
+        max_age_seconds: float = 120.0,
+    ) -> bool:
+        """Return True when a separate live `guided_tour` CLI process is actively narrating."""
+        path = self._active_tour_context_path if context_path is None else context_path
+        return _is_external_guided_tour_active(
+            path,
+            now=now,
+            current_pid=current_pid,
+            max_age_seconds=max_age_seconds,
+        )
+
     def _speak_text(
         self,
         text: str,
@@ -6438,7 +6607,7 @@ class PerlaLivePTY:
             cleaned = clean_for_speech(text_no_eval)
         if not cleaned:
             return
-        if self._speaker_muted_event.is_set():
+        if self._speaker_muted_event.is_set() or self._is_external_guided_tour_active():
             self._cancel_backchannel()
             self._last_spoken_text = cleaned
             self._hud("action", "Perla", cleaned)
@@ -6867,7 +7036,7 @@ class PerlaLivePTY:
             self._drain_speak_queue()
             self._is_speaking.clear()
             self._follow_up_event.clear()
-        elif self._speaker_muted_event.is_set():
+        elif self._speaker_muted_event.is_set() or self._is_external_guided_tour_active():
             self._manual_stop_event.clear()
             self._barge_in_event.clear()
             self._barge_in_audio = None
@@ -6952,7 +7121,7 @@ class PerlaLivePTY:
             cleaned = clean_for_speech(clause_no_eval)
             if not cleaned:
                 return True
-            if self._speaker_muted_event.is_set():
+            if self._speaker_muted_event.is_set() or self._is_external_guided_tour_active():
                 self._barge_in_event.clear()
                 self._last_spoken_text = (
                     f"{self._last_spoken_text} {cleaned}".strip()
@@ -7283,6 +7452,7 @@ class PerlaLivePTY:
                                     and self._can_use_persistent_turn_stream()
                                     and not self._muted_event.is_set()
                                     and not self._speaker_muted_event.is_set()
+                                    and not self._is_external_guided_tour_active()
                                 ):
                                     with self._tts_lock:
                                         eng_now = self.tts
@@ -7298,6 +7468,7 @@ class PerlaLivePTY:
                                 and deferred_item is None
                                 and not self._barge_in_event.is_set()
                                 and not self._speaker_muted_event.is_set()
+                                and not self._is_external_guided_tour_active()
                                 and active_turn_gen == self._speech_gen
                             ):
                                 try:
@@ -10026,6 +10197,18 @@ class PerlaLivePTY:
         if fast_brain is not None and hasattr(fast_brain, "close"):
             try:
                 fast_brain.close()
+            except Exception:
+                pass
+        study_brain = getattr(self, "_study_voice_brain", None)
+        self._study_voice_brain = None
+        self._study_voice_session_id = None
+        if (
+            study_brain is not None
+            and study_brain is not fast_brain
+            and hasattr(study_brain, "close")
+        ):
+            try:
+                study_brain.close()
             except Exception:
                 pass
         self.notes_timers.shutdown()

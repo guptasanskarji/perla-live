@@ -32,6 +32,7 @@ import json
 import logging
 import math
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,7 @@ from perla.utils.context import (
     get_frontmost_app,
     is_browser_app,
 )
+from perla.vision.capture import _get_macos_active_window_id
 from perla.vision.screen_watcher import OCRTextBox, run_local_vision_ocr
 
 logger = logging.getLogger(__name__)
@@ -59,6 +61,8 @@ MAX_SELECTOR_LEN = 512
 DEFAULT_OCR_FUZZY_THRESHOLD = 0.72
 DEFAULT_ROI_HALF_WIDTH = 360.0
 DEFAULT_ROI_HALF_HEIGHT = 320.0
+DEFAULT_OCR_BOX_PAD = 12.0
+DEFAULT_FULL_SCAN_BOUNDS: tuple[float, float, float, float] = (0.0, 0.0, 1440.0, 900.0)
 
 _CHROMIUM_BROWSERS: frozenset[str] = frozenset(
     {"Google Chrome", "Brave Browser", "Microsoft Edge", "Arc"}
@@ -556,8 +560,110 @@ def fuzzy_match_ocr_boxes(
     return scored[0][2]
 
 
+def _read_png_dimensions(path: Path) -> Optional[tuple[int, int]]:
+    """Read `(width, height)` directly from a PNG IHDR header with zero dependencies."""
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(24)
+        if len(header) >= 24 and header[:8] == b"\x89PNG\r\n\x1a\n" and header[12:16] == b"IHDR":
+            w, h = struct.unpack(">II", header[16:24])
+            if w > 0 and h > 0:
+                return (int(w), int(h))
+    except OSError:
+        pass
+    return None
+
+
+def _query_macos_display_metrics() -> Optional[tuple[float, float, float]]:
+    """Return `(logical_w, logical_h, backing_scale)` for the macOS main display via CoreGraphics."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        cg_path = (
+            ctypes.util.find_library("CoreGraphics")
+            or "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+        )
+        cg = ctypes.CDLL(cg_path)
+        cg.CGMainDisplayID.restype = ctypes.c_uint32
+        cg.CGDisplayCopyDisplayMode.argtypes = [ctypes.c_uint32]
+        cg.CGDisplayCopyDisplayMode.restype = ctypes.c_void_p
+        cg.CGDisplayModeGetPixelWidth.argtypes = [ctypes.c_void_p]
+        cg.CGDisplayModeGetPixelWidth.restype = ctypes.c_size_t
+        cg.CGDisplayModeGetWidth.argtypes = [ctypes.c_void_p]
+        cg.CGDisplayModeGetWidth.restype = ctypes.c_size_t
+        cg.CGDisplayModeGetHeight.argtypes = [ctypes.c_void_p]
+        cg.CGDisplayModeGetHeight.restype = ctypes.c_size_t
+        cg.CGDisplayModeRelease.argtypes = [ctypes.c_void_p]
+        cg.CGDisplayModeRelease.restype = None
+
+        did = cg.CGMainDisplayID()
+        mode = cg.CGDisplayCopyDisplayMode(did)
+        if not mode:
+            return None
+        try:
+            logical_w = float(cg.CGDisplayModeGetWidth(mode))
+            logical_h = float(cg.CGDisplayModeGetHeight(mode))
+            pixel_w = float(cg.CGDisplayModeGetPixelWidth(mode))
+        finally:
+            cg.CGDisplayModeRelease(mode)
+        if logical_w > 0.0 and logical_h > 0.0 and pixel_w > 0.0:
+            scale = pixel_w / logical_w
+            if math.isfinite(scale) and scale >= 1.0:
+                return (logical_w, logical_h, round(scale, 4))
+    except Exception:
+        pass
+    return None
+
+
+def get_display_scale_factor() -> float:
+    """Return macOS Retina backing scale factor (e.g. `2.0` on Retina, `1.0` otherwise)."""
+    metrics = _query_macos_display_metrics()
+    if metrics is not None:
+        return metrics[2]
+    return 1.0
+
+
+def scale_ocr_boxes_to_logical(
+    boxes: Sequence[OCRTextBox],
+    roi: tuple[float, float, float, float],
+    *,
+    image_size: Optional[tuple[int, int]] = None,
+    backing_scale: Optional[float] = None,
+) -> list[OCRTextBox]:
+    """Convert raw ROI image-pixel OCR boxes to logical screen coordinates (handling 2x Retina)."""
+    rx, ry, rw, rh = (float(roi[0]), float(roi[1]), max(1.0, float(roi[2])), max(1.0, float(roi[3])))
+    scale_x = 1.0
+    scale_y = 1.0
+
+    if image_size is not None and len(image_size) == 2 and image_size[0] > 0 and image_size[1] > 0:
+        sx = float(image_size[0]) / rw
+        sy = float(image_size[1]) / rh
+        if sx >= 0.9 and sy >= 0.9 and abs(sx - sy) <= 0.15:
+            scale_x, scale_y = sx, sy
+        elif backing_scale is not None and math.isfinite(backing_scale) and backing_scale >= 1.0:
+            scale_x = scale_y = float(backing_scale)
+        elif sx > 0.0 and sy > 0.0:
+            scale_x, scale_y = sx, sy
+    elif backing_scale is not None and math.isfinite(backing_scale) and backing_scale >= 1.0:
+        scale_x = scale_y = float(backing_scale)
+
+    out: list[OCRTextBox] = []
+    for b in boxes:
+        out.append(
+            OCRTextBox(
+                text=b.text,
+                x=round(rx + b.x / scale_x, 2),
+                y=round(ry + b.y / scale_y, 2),
+                w=round(b.w / scale_x, 2),
+                h=round(b.h / scale_y, 2),
+                confidence=b.confidence,
+            )
+        )
+    return out
+
+
 def _default_ocr_roi_capture(roi: tuple[float, float, float, float]) -> list[OCRTextBox]:
-    """Capture a screen ROI on macOS and run on-device Vision OCR, returning screen-coord boxes."""
+    """Capture a screen ROI on macOS and run on-device Vision OCR, returning logical screen-coord boxes."""
     if sys.platform != "darwin":
         return []
     rx, ry, rw, rh = (float(roi[0]), float(roi[1]), max(10.0, float(roi[2])), max(10.0, float(roi[3])))
@@ -574,19 +680,15 @@ def _default_ocr_roi_capture(roi: tuple[float, float, float, float]) -> list[OCR
             )
             if proc.returncode != 0 or not out_png.is_file():
                 return []
+            img_size = _read_png_dimensions(out_png)
+            backing_scale = get_display_scale_factor()
             local_boxes = run_local_vision_ocr(out_png, roi=None, timeout=1.5)
-            # Offset local ROI pixel coordinates back into screen coordinates
-            return [
-                OCRTextBox(
-                    text=b.text,
-                    x=b.x + rx,
-                    y=b.y + ry,
-                    w=b.w,
-                    h=b.h,
-                    confidence=b.confidence,
-                )
-                for b in local_boxes
-            ]
+            return scale_ocr_boxes_to_logical(
+                local_boxes,
+                (rx, ry, rw, rh),
+                image_size=img_size,
+                backing_scale=backing_scale,
+            )
         except Exception as exc:
             logger.debug("ROI OCR capture failed: %s", exc)
             return []
@@ -614,6 +716,7 @@ class SelfHealingAnchorTracker:
         ] = None,
         ocr_fn: Optional[Callable[[tuple[float, float, float, float]], list[OCRTextBox]]] = None,
         ocr_min_ratio: float = DEFAULT_OCR_FUZZY_THRESHOLD,
+        ocr_box_pad: Optional[float] = None,
     ) -> None:
         self._active_app_fn = active_app_fn or get_frontmost_app
         self._browser_tab_fn = browser_tab_fn or (
@@ -624,6 +727,11 @@ class SelfHealingAnchorTracker:
         self._ax_lookup_fn = ax_lookup_fn or _default_macos_ax_lookup
         self._ocr_fn = ocr_fn or _default_ocr_roi_capture
         self._ocr_min_ratio = max(0.3, min(1.0, float(ocr_min_ratio)))
+        self._ocr_box_pad = (
+            max(0.0, float(ocr_box_pad))
+            if ocr_box_pad is not None and math.isfinite(float(ocr_box_pad))
+            else None
+        )
 
     def _compute_window_relative(
         self,
@@ -810,36 +918,100 @@ class SelfHealingAnchorTracker:
                     )
 
         # --------------------------------------------------------------
-        # Tier 3 — Apple Vision ROI OCR Re-Grounding (`anchor_text`)
+        # Tier 3 — Apple Vision ROI + Full-Window OCR Re-Grounding (`anchor_text`)
         # --------------------------------------------------------------
         if parsed_anchor.anchor_text:
-            if window_bounds is not None:
-                roi = window_bounds
-            else:
-                roi = (
-                    max(0.0, expected_x - DEFAULT_ROI_HALF_WIDTH),
-                    max(0.0, expected_y - DEFAULT_ROI_HALF_HEIGHT),
-                    DEFAULT_ROI_HALF_WIDTH * 2.0,
-                    DEFAULT_ROI_HALF_HEIGHT * 2.0,
-                )
-            try:
-                ocr_boxes = list(self._ocr_fn(roi) or [])
-            except Exception as exc:
-                logger.debug("Tier 3 OCR re-grounding failed: %s", exc)
-                ocr_boxes = []
+            scan_window_bounds = window_bounds
+            if (
+                scan_window_bounds is None
+                and sys.platform == "darwin"
+                and self._ocr_fn is _default_ocr_roi_capture
+            ):
+                active_wid = _get_macos_active_window_id()
+                if active_wid is not None:
+                    try:
+                        wb = self._window_bounds_fn(int(active_wid))
+                        if wb is not None and len(wb) == 4:
+                            scan_window_bounds = tuple(float(v) for v in wb)  # type: ignore[assignment]
+                    except Exception:
+                        pass
 
-            best = fuzzy_match_ocr_boxes(
-                parsed_anchor.anchor_text,
-                ocr_boxes,
-                expected_xy=(expected_x, expected_y),
-                min_ratio=self._ocr_min_ratio,
+            if scan_window_bounds is not None:
+                full_window_roi = scan_window_bounds
+            elif sys.platform == "darwin" and self._ocr_fn is _default_ocr_roi_capture:
+                metrics = _query_macos_display_metrics()
+                full_window_roi = (
+                    (0.0, 0.0, metrics[0], metrics[1])
+                    if metrics is not None
+                    else DEFAULT_FULL_SCAN_BOUNDS
+                )
+            else:
+                full_window_roi = DEFAULT_FULL_SCAN_BOUNDS
+
+            has_rel = parsed_anchor.rel_x is not None and parsed_anchor.rel_y is not None
+            has_expected_xy = has_rel or (fx != 0.0 or fy != 0.0)
+            match_expected_xy: Optional[tuple[float, float]] = (
+                (expected_x, expected_y) if has_expected_xy else None
             )
-            if best is not None and best.w > 0.0 and best.h > 0.0:
+
+            rois_to_scan: list[tuple[tuple[float, float, float, float], bool]] = []
+            if has_rel:
+                local_x = max(0.0, expected_x - DEFAULT_ROI_HALF_WIDTH)
+                local_y = max(0.0, expected_y - DEFAULT_ROI_HALF_HEIGHT)
+                local_w = DEFAULT_ROI_HALF_WIDTH * 2.0
+                local_h = DEFAULT_ROI_HALF_HEIGHT * 2.0
+                if scan_window_bounds is not None:
+                    wx, wy, ww, wh = scan_window_bounds
+                    x0 = max(wx, local_x)
+                    y0 = max(wy, local_y)
+                    x1 = min(wx + ww, local_x + local_w)
+                    y1 = min(wy + wh, local_y + local_h)
+                    if x1 > x0 + 20.0 and y1 > y0 + 20.0:
+                        local_roi = (x0, y0, x1 - x0, y1 - y0)
+                    else:
+                        local_roi = scan_window_bounds
+                else:
+                    local_roi = (local_x, local_y, local_w, local_h)
+                rois_to_scan.append((local_roi, False))
+                if full_window_roi != local_roi:
+                    rois_to_scan.append((full_window_roi, True))
+            else:
+                # Newly revealed inside-tab elements (`rel_x is None`) scan the full window directly
+                rois_to_scan.append((full_window_roi, False))
+
+            best: Optional[OCRTextBox] = None
+            used_full_window_fallback = False
+            for roi_cand, is_fallback_scan in rois_to_scan:
+                try:
+                    ocr_boxes = list(self._ocr_fn(roi_cand) or [])
+                except Exception as exc:
+                    logger.debug("Tier 3 OCR re-grounding failed: %s", exc)
+                    ocr_boxes = []
+                matched = fuzzy_match_ocr_boxes(
+                    parsed_anchor.anchor_text,
+                    ocr_boxes,
+                    expected_xy=match_expected_xy,
+                    min_ratio=self._ocr_min_ratio,
+                )
+                if matched is not None and matched.w > 0.0 and matched.h > 0.0:
+                    best = matched
+                    used_full_window_fallback = is_fallback_scan
+                    break
+
+            if best is not None:
                 cx, cy = best.center
+                if self._ocr_box_pad is not None:
+                    pad = self._ocr_box_pad
+                elif used_full_window_fallback or (
+                    not has_rel and (fbox is None or (fx == 0.0 and fy == 0.0))
+                ):
+                    pad = DEFAULT_OCR_BOX_PAD
+                else:
+                    pad = 0.0
                 return AnchorResolution(
                     x=cx,
                     y=cy,
-                    box=_clamp_box(best.w, best.h) or fbox,
+                    box=_clamp_box(best.w + pad, best.h + pad) or fbox,
                     status="ok",
                     source="ocr",
                 )
@@ -867,12 +1039,15 @@ class SelfHealingAnchorTracker:
 
 __all__ = [
     "AnchorResolution",
+    "DEFAULT_OCR_BOX_PAD",
     "DEFAULT_OCR_FUZZY_THRESHOLD",
     "SelfHealingAnchorTracker",
     "StepAnchor",
     "build_dom_rect_js",
     "fuzzy_match_ocr_boxes",
+    "get_display_scale_factor",
     "map_dom_rect_to_screen",
     "sanitize_dom_selector",
+    "scale_ocr_boxes_to_logical",
     "urls_match",
 ]

@@ -5,7 +5,9 @@ Study watcher hook, turn observability, and clean runtime shutdown.
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -21,7 +23,7 @@ import perla.ui as perla_ui
 from perla.audio.voiceprint import VoiceprintResult
 from perla.brain import FastAgyVoiceBrain, FastVoiceResult, classify_voice_turn_route
 from perla.config import load_config
-from perla.live_pty import PerlaLivePTY
+from perla.live_pty import PerlaLivePTY, _is_external_guided_tour_active
 from perla.ui import (
     UIElementCandidate,
     UniversalLessonPlan,
@@ -30,6 +32,7 @@ from perla.ui import (
     is_visual_teaching_request,
     plan_universal_lesson,
 )
+from perla.ui.guided_tour import GuidedStep, GuidedTeachingRunner
 
 
 def _make_live_app(tmp_path: Path, *, backend: str = "agy", headless: bool = False) -> PerlaLivePTY:
@@ -773,3 +776,527 @@ def test_cleanup_runtime_closes_fast_voice_brain(tmp_path: Path) -> None:
 
     fake_fast_brain.close.assert_called_once()
     assert app._fast_voice_brain is None
+
+
+# ---------------------------------------------------------------------------
+# 7. External Guided Tour 2-Voice Overlap Guard
+# ---------------------------------------------------------------------------
+
+
+def test_external_guided_tour_active_skips_audio_playback_without_overlap(
+    tmp_path: Path,
+) -> None:
+    app = _make_live_app(tmp_path)
+    try:
+        ctx_path = tmp_path / "active_tour_context.json"
+        other_alive_pid = os.getppid()
+        if other_alive_pid <= 0 or other_alive_pid == os.getpid():
+            other_alive_pid = 1
+        ctx_path.write_text(
+            json.dumps(
+                {
+                    "active": True,
+                    "pid": other_alive_pid,
+                    "speaking": True,
+                    "paused": False,
+                    "doubt_mode": False,
+                    "step_index": 0,
+                    "total_steps": 3,
+                    "updated_at": round(time.time(), 3),
+                }
+            ),
+            encoding="utf-8",
+        )
+        app._active_tour_context_path = ctx_path
+
+        assert _is_external_guided_tour_active(ctx_path) is True
+        assert app._is_external_guided_tour_active() is True
+
+        app.tts = MagicMock()
+        app.playback.play_pcm_stream = MagicMock()
+        app.playback.play_async = MagicMock()
+
+        app._speak_text(
+            "Guided tour start kar diya hai!",
+            record_latency=False,
+            allow_follow_up=True,
+        )
+        app.tts.synthesize_stream.assert_not_called()
+        app.playback.play_pcm_stream.assert_not_called()
+        app.playback.play_async.assert_not_called()
+        assert app._muted_event.is_set() is False
+        assert app._follow_up_event.is_set() is False
+        assert app._is_speaking.is_set() is False
+        app.hud.update.assert_called()
+        last_hud_kwargs = app.hud.update.call_args.kwargs
+        assert last_hud_kwargs["state"] == "action"
+        assert "Guided tour start" in last_hud_kwargs["subtitle"]
+
+        app.hud.update.reset_mock()
+        ok = app._speak_streaming_clause("Streamed confirmation clause.")
+        assert ok is True
+        app.tts.synthesize_stream.assert_not_called()
+        app.playback.play_pcm_stream.assert_not_called()
+        app.playback.play_async.assert_not_called()
+        assert app._muted_event.is_set() is False
+        assert app._follow_up_event.is_set() is False
+        app.hud.update.assert_called()
+        assert app.hud.update.call_args.kwargs["state"] == "action"
+        assert "Streamed confirmation clause" in app.hud.update.call_args.kwargs["subtitle"]
+    finally:
+        app._cancel_hud_reset_timer()
+        app.dictation.close()
+
+
+def test_external_guided_tour_inactive_for_same_pid_paused_doubt_stale_or_dead_pid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("perla.live_pty.is_using_builtin_speakers", lambda: False)
+    app = _make_live_app(tmp_path)
+    try:
+        ctx_path = tmp_path / "active_tour_context.json"
+        app._active_tour_context_path = ctx_path
+        other_alive_pid = os.getppid()
+        if other_alive_pid <= 0 or other_alive_pid == os.getpid():
+            other_alive_pid = 1
+        now_ts = time.time()
+
+        def _write(payload: dict[str, object]) -> None:
+            ctx_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        # 1. Same-process tour (pid == os.getpid())
+        _write(
+            {
+                "active": True,
+                "pid": os.getpid(),
+                "paused": False,
+                "doubt_mode": False,
+                "updated_at": now_ts,
+            }
+        )
+        assert app._is_external_guided_tour_active(now=now_ts) is False
+
+        # 2. Paused external tour
+        _write(
+            {
+                "active": True,
+                "pid": other_alive_pid,
+                "paused": True,
+                "doubt_mode": False,
+                "updated_at": now_ts,
+            }
+        )
+        assert app._is_external_guided_tour_active(now=now_ts) is False
+
+        # 3. Doubt-mode external tour
+        _write(
+            {
+                "active": True,
+                "pid": other_alive_pid,
+                "paused": False,
+                "doubt_mode": True,
+                "updated_at": now_ts,
+            }
+        )
+        assert app._is_external_guided_tour_active(now=now_ts) is False
+
+        # 4. Stale updated_at (> max_age_seconds)
+        _write(
+            {
+                "active": True,
+                "pid": other_alive_pid,
+                "paused": False,
+                "doubt_mode": False,
+                "updated_at": now_ts - 300.0,
+            }
+        )
+        assert app._is_external_guided_tour_active(now=now_ts) is False
+
+        # 5. Far-future updated_at (> 60s ahead)
+        _write(
+            {
+                "active": True,
+                "pid": other_alive_pid,
+                "paused": False,
+                "doubt_mode": False,
+                "updated_at": now_ts + 120.0,
+            }
+        )
+        assert app._is_external_guided_tour_active(now=now_ts) is False
+
+        # 6. Dead external PID (ProcessLookupError -> never mutes perla-live)
+        dead_pid = 4_194_300
+        _write(
+            {
+                "active": True,
+                "pid": dead_pid,
+                "paused": False,
+                "doubt_mode": False,
+                "updated_at": now_ts,
+            }
+        )
+        real_kill = os.kill
+
+        def _fake_kill(pid: int, sig: int) -> None:
+            if pid == dead_pid:
+                raise ProcessLookupError("No such process")
+            real_kill(pid, sig)
+
+        monkeypatch.setattr("perla.live_pty.os.kill", _fake_kill)
+        assert app._is_external_guided_tour_active(now=now_ts) is False
+
+        # 7. Perla speaks normally when _is_external_guided_tour_active() is False
+        played_chunks: list[int] = []
+
+        class _SimpleStreamingTTS:
+            sample_rate = 24000
+            is_loaded = True
+            supports_concurrent_prefetch = True
+
+            def synthesize_stream(self, _text: str, *, cancel_event=None, **_kw):
+                del cancel_event
+                yield np.full(160, 0.05, dtype=np.float32), 24000
+
+        def _fake_play_pcm_stream(chunk_iter, *, on_audio_start=None, **_kw) -> bool:
+            count = 0
+            for _samples, _sr in chunk_iter:
+                if count == 0 and on_audio_start is not None:
+                    on_audio_start()
+                count += 1
+            played_chunks.append(count)
+            return True
+
+        app.tts = _SimpleStreamingTTS()
+        app._can_use_persistent_turn_stream = lambda: False  # type: ignore[method-assign]
+        app.playback.play_pcm_stream = _fake_play_pcm_stream  # type: ignore[method-assign]
+
+        app._speak_text("Perla normally bol rahi hai.", record_latency=False, allow_follow_up=False)
+        assert played_chunks == [1]
+    finally:
+        app._cancel_hud_reset_timer()
+        app.dictation.close()
+
+
+def test_guided_teaching_runner_writes_pid_in_context_before_speaking(
+    tmp_path: Path,
+) -> None:
+    ctx_path = tmp_path / "active_tour_context.json"
+    observed_before_speech: list[dict[str, object]] = []
+
+    class _MockPointer:
+        def point(self, *_args, **_kwargs) -> None:
+            pass
+
+        def hide(self) -> None:
+            pass
+
+    class _SpyStreamingTTS:
+        sample_rate = 24000
+
+        def synthesize_stream(self, _text: str, *, cancel_event=None, **_kw):
+            del cancel_event
+            assert ctx_path.is_file(), "active_tour_context.json must exist BEFORE speaking starts"
+            observed_before_speech.append(json.loads(ctx_path.read_text(encoding="utf-8")))
+            yield np.zeros(120, dtype=np.float32), 24000
+
+    class _SpyPlayback:
+        def play_pcm_stream(self, chunk_iter, **_kw) -> bool:
+            for _ in chunk_iter:
+                pass
+            return True
+
+        def stop(self) -> None:
+            pass
+
+    runner = GuidedTeachingRunner(
+        pointer=_MockPointer(),
+        tts_engine=_SpyStreamingTTS(),
+        playback=_SpyPlayback(),
+        click_fn=lambda _x, _y: True,
+        context_file=ctx_path,
+        enable_prefetch=False,
+    )
+    res = runner.run_steps(
+        [
+            GuidedStep(
+                x=180,
+                y=220,
+                id="step0",
+                label="Intro Step",
+                speech="Namaste! Chalo shuru karte hain.",
+                glide=0.0,
+                pause_after=0.0,
+            )
+        ]
+    )
+
+    assert res.completed is True
+    assert len(observed_before_speech) == 1
+    ctx_during_speech = observed_before_speech[0]
+    assert ctx_during_speech["active"] is True
+    assert ctx_during_speech["pid"] == os.getpid()
+    assert ctx_during_speech["speaking"] is True
+    assert ctx_during_speech["paused"] is False
+    assert isinstance(ctx_during_speech["updated_at"], (int, float))
+
+    final_ctx = json.loads(ctx_path.read_text(encoding="utf-8"))
+    assert final_ctx["active"] is False
+    assert final_ctx["pid"] == os.getpid()
+    assert final_ctx["speaking"] is False
+
+
+# ---------------------------------------------------------------------------
+# 8. Automatic Study Mode -> Pinned Study Session Routing
+# ---------------------------------------------------------------------------
+
+
+def _write_pinned_study_file(
+    path: Path,
+    *,
+    session_id: str,
+    kind: str = "agy",
+    title: str = "perla-study",
+    category: str = "study",
+) -> None:
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "pinned": [
+                    {
+                        "kind": kind,
+                        "session_id": session_id,
+                        "title": title,
+                        "category": category,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_study_mode_routes_fast_voice_to_pinned_study_session_and_never_main_pty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = _make_live_app(tmp_path)
+    try:
+        pinned_path = tmp_path / "pinned_sessions.json"
+        pinned_id = "194e3eec-1f66-4620-9a7d-32fdc44dbe54"
+        _write_pinned_study_file(pinned_path, session_id=pinned_id)
+        app._pinned_sessions_path = pinned_path
+        app.set_voice_mode("study", announce=False)
+
+        pty_injected: list[str] = []
+        app._inject_prompt = lambda p: pty_injected.append(p)  # type: ignore[method-assign]
+        monkeypatch.setattr(app, "_should_use_fast_voice_brain", lambda: True)
+
+        created_brains: list[object] = []
+
+        class _SpyStudyFastBrain:
+            def __init__(self, *, model: str = "", conversation_id: str | None = None) -> None:
+                self.model = model
+                self.conversation_id = conversation_id
+                self.calls: list[dict[str, object]] = []
+                self.closed = False
+                created_brains.append(self)
+
+            def stream_turn(
+                self,
+                prompt_text: str,
+                *,
+                voice_mode: str = "normal",
+                on_clause=None,
+                cancel_event=None,
+            ) -> FastVoiceResult:
+                del cancel_event
+                self.calls.append({"prompt_text": prompt_text, "voice_mode": voice_mode})
+                if on_clause is not None:
+                    on_clause("ROCE pure capital pe return dikhata hai, ROE sirf equity pe.")
+                return FastVoiceResult(
+                    text="ROCE pure capital pe return dikhata hai, ROE sirf equity pe.",
+                    ok=True,
+                    clauses_emitted=1,
+                    first_delta_ms=95.0,
+                    total_ms=210.0,
+                    conversation_id=self.conversation_id,
+                )
+
+            def close(self) -> None:
+                self.closed = True
+
+        monkeypatch.setattr("perla.live_pty.FastAgyVoiceBrain", _SpyStudyFastBrain)
+
+        with caplog.at_level(logging.INFO, logger="perla_live"):
+            app._dispatch_user_query("ROCE aur ROE me kya farq hai?", stt_ms=115.0)
+            assert app._fast_voice_thread is not None
+            app._fast_voice_thread.join(timeout=2.0)
+            assert not app._fast_voice_thread.is_alive()
+
+        assert pty_injected == []
+        assert len(created_brains) == 1
+        study_brain = created_brains[0]
+        assert study_brain.conversation_id == pinned_id
+        assert app._study_voice_brain is study_brain
+        assert app._study_voice_session_id == pinned_id
+        assert app._fast_voice_brain is None
+        assert app._last_turn_route == "study_session"
+        assert len(study_brain.calls) == 1
+        assert study_brain.calls[0]["voice_mode"] == "study"
+
+        summary_msgs = [r.getMessage() for r in caplog.records if "turn_summary" in r.getMessage()]
+        assert any("route=study_session" in m for m in summary_msgs)
+
+        # Second turn in drill mode reuses the exact same warm study brain
+        app.set_voice_mode("drill", announce=False)
+        app._dispatch_user_query("EBITDA margin ka formula batao")
+        assert app._fast_voice_thread is not None
+        app._fast_voice_thread.join(timeout=2.0)
+        assert len(created_brains) == 1
+        assert len(study_brain.calls) == 2
+        assert study_brain.calls[1]["voice_mode"] == "drill"
+        assert pty_injected == []
+    finally:
+        app._cancel_hud_reset_timer()
+        app.dictation.close()
+
+
+def test_normal_mode_uses_normal_fast_voice_brain_not_pinned_study_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = _make_live_app(tmp_path)
+    try:
+        pinned_path = tmp_path / "pinned_sessions.json"
+        _write_pinned_study_file(pinned_path, session_id="study-pinned-999")
+        app._pinned_sessions_path = pinned_path
+        assert app.voice_mode == "normal"
+
+        pty_injected: list[str] = []
+        app._inject_prompt = lambda p: pty_injected.append(p)  # type: ignore[method-assign]
+
+        normal_calls: list[str] = []
+
+        class _FakeNormalBrain:
+            def stream_turn(
+                self,
+                prompt_text: str,
+                *,
+                voice_mode: str = "normal",
+                on_clause=None,
+                cancel_event=None,
+            ) -> FastVoiceResult:
+                del voice_mode, cancel_event
+                normal_calls.append(prompt_text)
+                if on_clause is not None:
+                    on_clause("Normal brain answered cleanly.")
+                return FastVoiceResult(text="Normal brain answered cleanly.", ok=True, clauses_emitted=1)
+
+            def close(self) -> None:
+                pass
+
+        study_ctor_spy = MagicMock(side_effect=AssertionError("Should not create study brain in normal mode"))
+        monkeypatch.setattr("perla.live_pty.FastAgyVoiceBrain", study_ctor_spy)
+        app._fast_voice_brain = _FakeNormalBrain()
+
+        app._dispatch_user_query("ROCE aur ROE me kya farq hai?")
+        assert app._fast_voice_thread is not None
+        app._fast_voice_thread.join(timeout=2.0)
+
+        assert pty_injected == []
+        assert len(normal_calls) == 1
+        assert app._study_voice_brain is None
+        assert app._study_voice_session_id is None
+        assert app._last_turn_route == "fast_voice"
+        study_ctor_spy.assert_not_called()
+    finally:
+        app._cancel_hud_reset_timer()
+        app.dictation.close()
+
+
+def test_study_session_repin_replaces_brain_and_cleanup_runtime_closes_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = _make_live_app(tmp_path)
+    try:
+        pinned_path = tmp_path / "pinned_sessions.json"
+        _write_pinned_study_file(pinned_path, session_id="study-session-v1")
+        app._pinned_sessions_path = pinned_path
+        app.set_voice_mode("study", announce=False)
+
+        pty_injected: list[str] = []
+        app._inject_prompt = lambda p: pty_injected.append(p)  # type: ignore[method-assign]
+        monkeypatch.setattr(app, "_should_use_fast_voice_brain", lambda: True)
+
+        created: list[object] = []
+
+        class _TrackingStudyBrain:
+            def __init__(self, *, model: str = "", conversation_id: str | None = None) -> None:
+                self.model = model
+                self.conversation_id = conversation_id
+                self.closed = False
+                created.append(self)
+
+            def stream_turn(
+                self,
+                prompt_text: str,
+                *,
+                voice_mode: str = "normal",
+                on_clause=None,
+                cancel_event=None,
+            ) -> FastVoiceResult:
+                del prompt_text, voice_mode, cancel_event
+                if on_clause is not None:
+                    on_clause("Done.")
+                return FastVoiceResult(text="Done.", ok=True, clauses_emitted=1)
+
+            def close(self) -> None:
+                self.closed = True
+
+        monkeypatch.setattr("perla.live_pty.FastAgyVoiceBrain", _TrackingStudyBrain)
+
+        # Turn 1 binds to v1
+        app._dispatch_user_query("Free cash flow explain karo")
+        assert app._fast_voice_thread is not None
+        app._fast_voice_thread.join(timeout=2.0)
+        assert len(created) == 1
+        brain_v1 = created[0]
+        assert brain_v1.conversation_id == "study-session-v1"
+        assert brain_v1.closed is False
+
+        # Re-pin "study" to v2 -> old brain must close, new brain binds to v2
+        _write_pinned_study_file(pinned_path, session_id="study-session-v2")
+        app._dispatch_user_query("Working capital cycle samjhao")
+        assert app._fast_voice_thread is not None
+        app._fast_voice_thread.join(timeout=2.0)
+        assert len(created) == 2
+        brain_v2 = created[1]
+        assert brain_v1.closed is True
+        assert brain_v2.conversation_id == "study-session-v2"
+        assert brain_v2.closed is False
+        assert app._study_voice_brain is brain_v2
+        assert app._study_voice_session_id == "study-session-v2"
+        assert pty_injected == []
+
+        # Non-agy pinned study session returns None cleanly
+        _write_pinned_study_file(pinned_path, session_id="claude-study-1", kind="claude")
+        assert app._resolve_pinned_study_session_id() is None
+
+        # _cleanup_runtime() cleanly closes _study_voice_brain and resets state
+        app.proactive = SimpleNamespace(stop=MagicMock())
+        app.session_watcher = SimpleNamespace(stop=MagicMock())
+        app.meetings = SimpleNamespace(shutdown=MagicMock())
+        app.notes_timers = SimpleNamespace(shutdown=MagicMock())
+        app.brain = None
+        app._cleanup_runtime()
+
+        assert brain_v2.closed is True
+        assert app._study_voice_brain is None
+        assert app._study_voice_session_id is None
+    finally:
+        app._cancel_hud_reset_timer()
+        app.dictation.close()

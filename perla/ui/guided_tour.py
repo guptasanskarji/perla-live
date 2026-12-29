@@ -1387,19 +1387,26 @@ def write_active_tour_context(
     concept_id: str = "",
     lesson_topic: str = "",
     doubt_mode: bool = False,
+    pid: Optional[int] = None,
+    speaking: bool = False,
 ) -> None:
     """Atomically write active guided tour step context JSON for `live_pty.py` / Hold ⌥Space."""
+    eff_pid = os.getpid() if pid is None else int(pid)
     if not active:
         _atomic_write_json(
             context_file,
             {
                 "active": False,
+                "pid": eff_pid,
+                "speaking": False,
                 "updated_at": round(time.time(), 3),
             },
         )
         return
     payload: dict[str, Any] = {
         "active": True,
+        "pid": eff_pid,
+        "speaking": bool(speaking),
         "step_index": step_index,
         "total_steps": int(total_steps),
         "step_id": step_id,
@@ -2822,6 +2829,7 @@ class GuidedTeachingRunner:
             beat_index=beat_idx,
             beat_speech=beat.speech,
             doubt_mode=self._doubt_active.is_set(),
+            speaking=not paused,
         )
 
     def _speak_step_beats(
@@ -3297,21 +3305,30 @@ class GuidedTeachingRunner:
         beat_index: Optional[int] = None,
         beat_speech: Optional[str] = None,
         doubt_mode: bool = False,
+        speaking: bool = False,
     ) -> None:
         if self.context_file is None:
             return
         with self._context_write_lock:
             try:
                 if not active or step is None:
-                    write_active_tour_context(self.context_file, active=False)
+                    write_active_tour_context(
+                        self.context_file,
+                        active=False,
+                        pid=os.getpid(),
+                        speaking=False,
+                    )
                 else:
                     eff_doubt = bool(doubt_mode or self._doubt_active.is_set())
                     eff_paused = bool(paused or eff_doubt)
+                    eff_speaking = bool(speaking and not eff_paused)
                     b_idx = self._current_beat_index if beat_index is None else int(beat_index)
                     b_speech = self._current_beat_speech if beat_speech is None else str(beat_speech)
                     write_active_tour_context(
                         self.context_file,
                         active=True,
+                        pid=os.getpid(),
+                        speaking=eff_speaking,
                         step_index=step_index,
                         total_steps=total_steps,
                         step_id=step.id,
@@ -3510,12 +3527,9 @@ class GuidedTeachingRunner:
                             except Exception:
                                 pass
 
-                if self.on_step_start is not None:
-                    try:
-                        self.on_step_start(idx, step)
-                    except Exception:
-                        pass
-
+                will_speak_initial = bool(
+                    not paused and (step.speech or step.beats or self.tts_engine is None)
+                )
                 self._save_context(
                     active=True,
                     step=step,
@@ -3530,7 +3544,14 @@ class GuidedTeachingRunner:
                     beat_index=0,
                     beat_speech=step.beats[0].speech if step.beats else step.speech,
                     doubt_mode=False,
+                    speaking=will_speak_initial,
                 )
+
+                if self.on_step_start is not None:
+                    try:
+                        self.on_step_start(idx, step)
+                    except Exception:
+                        pass
 
                 # Show interactive persistent pill (duration=0.0 -> stays open until hidden)
                 self._point_interactive(
@@ -3540,7 +3561,7 @@ class GuidedTeachingRunner:
                     live_x=live_x,
                     live_y=live_y,
                     live_box=live_box,
-                    speaking=bool(not paused and (step.speech or step.beats or self.tts_engine is None)),
+                    speaking=will_speak_initial,
                     paused=paused,
                     depth=0,
                     label=current_label,
@@ -3911,6 +3932,10 @@ class GuidedTeachingRunner:
                             explain_depth=depth,
                             label=current_label,
                             doubt_mode=False,
+                            speaking=bool(
+                                (step.beats and (not beats_completed or repeat_last))
+                                or (repeat_last and step.speech)
+                            ),
                         )
                         # Resume interrupted beats (or repeat last beat/speech if requested)
                         if step.beats and (not beats_completed or repeat_last):
@@ -4004,6 +4029,11 @@ class GuidedTeachingRunner:
                             paused=False,
                             explain_depth=depth,
                             label=current_label,
+                            speaking=bool(
+                                was_anchor_paused
+                                and not initial_narrated
+                                and (step.speech or step.beats)
+                            ),
                         )
                         if was_anchor_paused and not initial_narrated:
                             initial_narrated = True
@@ -4127,6 +4157,7 @@ class GuidedTeachingRunner:
                                 paused=False,
                                 explain_depth=depth,
                                 label=current_label,
+                                speaking=True,
                             )
                             self._update_pill_interactive(
                                 step,
@@ -4421,12 +4452,6 @@ class GuidedTeachingRunner:
                     )
                     return result
 
-                if self.on_step_start is not None:
-                    try:
-                        self.on_step_start(idx, step)
-                    except Exception:
-                        pass
-
                 self._save_context(
                     active=True,
                     step=step,
@@ -4437,7 +4462,14 @@ class GuidedTeachingRunner:
                     live_box=live_box,
                     paused=False,
                     explain_depth=0,
+                    speaking=bool(step.speech or step.beats or self.tts_engine is None),
                 )
+
+                if self.on_step_start is not None:
+                    try:
+                        self.on_step_start(idx, step)
+                    except Exception:
+                        pass
 
                 # 2. Show persistent glowing Perla Pointer throughout the entire narration
                 self.pointer.point(
@@ -4882,7 +4914,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--context-file",
         type=str,
         default=None,
-        help="Active step context JSON path (defaults to ~/.perla/active_tour_context.json when --interactive).",
+        help="Active step context JSON path (defaults to ~/.perla/active_tour_context.json; pass '' to disable).",
     )
     parser.add_argument(
         "--config",
@@ -4928,28 +4960,18 @@ def main(argv: Optional[list[str]] = None) -> int:
         start_index = 0
 
     interactive = bool(args.interactive)
-    context_file = (
-        args.context_file
-        if args.context_file is not None
-        else (DEFAULT_CONTEXT_FILE if interactive else None)
-    )
+    if args.context_file is None:
+        context_file: Optional[str | Path] = Path.home() / ".perla" / "active_tour_context.json"
+    elif str(args.context_file).strip() == "":
+        context_file = None
+    else:
+        context_file = args.context_file
 
     cancel_event = threading.Event()
     base_dir = Path(args.base_dir) if args.base_dir else None
     pointer = PerlaPointerOverlay(base_dir=base_dir)
-    tts_engine, playback = create_tts_and_playback(args.tts, config_path=args.config)
-
-    runner = GuidedTeachingRunner(
-        pointer=pointer,
-        tts_engine=tts_engine,
-        playback=playback,
-        cancel_event=cancel_event,
-        allow_clicks=bool(args.allow_clicks),
-        state_file=args.state_file,
-        interactive=interactive,
-        pace=args.pace,
-        context_file=context_file,
-    )
+    tts_engine: Any = None
+    playback: Any = None
 
     prev_sigint: Any = None
     prev_sigterm: Any = None
@@ -4968,6 +4990,33 @@ def main(argv: Optional[list[str]] = None) -> int:
             installed_signals = False
 
     try:
+        if context_file is not None:
+            try:
+                write_active_tour_context(
+                    context_file,
+                    active=True,
+                    step_index=start_index,
+                    total_steps=len(raw_steps),
+                    pid=os.getpid(),
+                    speaking=True,
+                )
+            except Exception as exc:
+                logger.warning("Failed to write initial active tour context %s: %s", context_file, exc)
+
+        tts_engine, playback = create_tts_and_playback(args.tts, config_path=args.config)
+
+        runner = GuidedTeachingRunner(
+            pointer=pointer,
+            tts_engine=tts_engine,
+            playback=playback,
+            cancel_event=cancel_event,
+            allow_clicks=bool(args.allow_clicks),
+            state_file=args.state_file,
+            interactive=interactive,
+            pace=args.pace,
+            context_file=context_file,
+        )
+
         result = runner.run_steps(raw_steps, start_index=start_index)
         print(json.dumps(asdict(result), ensure_ascii=False))
         if result.reason == "no_valid_steps":
@@ -4976,6 +5025,16 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 130
         return 0 if result.completed else 1
     finally:
+        if context_file is not None:
+            try:
+                write_active_tour_context(
+                    context_file,
+                    active=False,
+                    pid=os.getpid(),
+                    speaking=False,
+                )
+            except Exception:
+                pass
         if installed_signals:
             try:
                 signal.signal(signal.SIGINT, prev_sigint)

@@ -670,7 +670,151 @@ def _crop_image_for_roi(
     return _encode_rgb_array_to_png(cropped), (float(x0), float(y0))
 
 
-def _run_pyobjc_vision_ocr(image_bytes: bytes, offset_x: float, offset_y: float) -> Optional[list[OCRTextBox]]:
+def _resolve_perla_ocr_binary() -> Optional[Path]:
+    """Locate the compiled native `ui/perla-ocr` binary (repo checkout or wheel-bundled)."""
+    repo_root = Path(__file__).resolve().parents[2]
+    candidates: list[Path] = []
+    try:
+        from perla.ui.hud import resolve_ui_asset
+
+        resolved = resolve_ui_asset("perla-ocr", base_dir=repo_root)
+        if resolved is not None:
+            candidates.append(resolved)
+    except Exception:
+        pass
+    candidates.append(repo_root / "ui" / "perla-ocr")
+    candidates.append(Path(__file__).resolve().parents[1] / "_bundled" / "ui" / "perla-ocr")
+
+    for cand in candidates:
+        try:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _normalize_ocr_scale(scale: float) -> float:
+    try:
+        val = float(scale)
+        if math.isfinite(val) and val > 0.0:
+            return val
+    except (TypeError, ValueError):
+        pass
+    return 1.0
+
+
+def _parse_ocr_json_boxes(
+    stdout: str,
+    offset_x: float,
+    offset_y: float,
+    *,
+    scale: float = 1.0,
+    already_scaled: bool = False,
+) -> Optional[list[OCRTextBox]]:
+    """Parse JSON array emitted by `perla-ocr` or `swift -e` into `OCRTextBox` list."""
+    raw = (stdout or "").strip()
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(payload, list):
+        return None
+
+    eff_scale = _normalize_ocr_scale(scale)
+    ox = offset_x / eff_scale
+    oy = offset_y / eff_scale
+    div = 1.0 if already_scaled else eff_scale
+
+    boxes: list[OCRTextBox] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        boxes.append(
+            OCRTextBox(
+                text=text,
+                x=float(item.get("x", 0.0)) / div + ox,
+                y=float(item.get("y", 0.0)) / div + oy,
+                w=max(0.0, float(item.get("w", 0.0)) / div),
+                h=max(0.0, float(item.get("h", 0.0)) / div),
+                confidence=float(item.get("confidence", 1.0)),
+            )
+        )
+    return boxes
+
+
+def _run_native_perla_ocr(
+    image_path_or_bytes: Union[str, Path, bytes, bytearray],
+    roi: Optional[tuple[float, float, float, float]],
+    *,
+    timeout: float = 1.5,
+    scale: float = 1.0,
+) -> Optional[list[OCRTextBox]]:
+    """Ultra-fast (~50-100ms) compiled native Apple Vision OCR binary (`ui/perla-ocr`).
+
+    Returns `None` if the binary is unavailable, errors, or times out so callers can fall back.
+    Returns `[]` when the binary succeeds cleanly with zero detected text boxes.
+    """
+    binary = _resolve_perla_ocr_binary()
+    if binary is None:
+        return None
+
+    eff_scale = _normalize_ocr_scale(scale)
+    hard_timeout = max(0.2, min(1.5, float(timeout)))
+
+    def _invoke(img_path: Path, ox: float, oy: float) -> Optional[list[OCRTextBox]]:
+        cmd = [str(binary), str(img_path), "--fast"]
+        if abs(eff_scale - 1.0) > 1e-6:
+            cmd.extend(["--scale", f"{eff_scale:.6g}"])
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=hard_timeout,
+                check=False,
+            )
+            if proc.returncode != 0:
+                logger.debug("perla-ocr exited with %s: %s", proc.returncode, (proc.stderr or "").strip())
+                return None
+            return _parse_ocr_json_boxes(
+                proc.stdout,
+                ox,
+                oy,
+                scale=eff_scale,
+                already_scaled=True,
+            )
+        except Exception as exc:
+            logger.debug("Native perla-ocr failed: %s", exc)
+            return None
+
+    if roi is None and isinstance(image_path_or_bytes, (str, Path)):
+        src_path = Path(image_path_or_bytes)
+        if not src_path.is_file():
+            return []
+        return _invoke(src_path, 0.0, 0.0)
+
+    img_bytes, (ox, oy) = _crop_image_for_roi(image_path_or_bytes, roi)
+    if not img_bytes:
+        return []
+    with tempfile.TemporaryDirectory(prefix="perla_ocr_bin_") as tmp_dir:
+        tmp_img = Path(tmp_dir) / "frame.png"
+        tmp_img.write_bytes(img_bytes)
+        return _invoke(tmp_img, ox, oy)
+
+
+def _run_pyobjc_vision_ocr(
+    image_bytes: bytes,
+    offset_x: float,
+    offset_y: float,
+    *,
+    scale: float = 1.0,
+) -> Optional[list[OCRTextBox]]:
     """Fast PyObjC `Vision.VNRecognizeTextRequest` path when PyObjC Vision is installed."""
     try:
         import Foundation  # type: ignore[import-not-found]
@@ -679,6 +823,7 @@ def _run_pyobjc_vision_ocr(image_bytes: bytes, offset_x: float, offset_y: float)
     except ImportError:
         return None
 
+    eff_scale = _normalize_ocr_scale(scale)
     try:
         ns_data = Foundation.NSData.dataWithBytes_length_(image_bytes, len(image_bytes))
         src = Quartz.CGImageSourceCreateWithData(ns_data, None)
@@ -709,10 +854,10 @@ def _run_pyobjc_vision_ocr(image_bytes: bytes, offset_x: float, offset_y: float)
             if not text:
                 continue
             bb = obs.boundingBox()
-            bx = float(bb.origin.x) * img_w + offset_x
-            by = (1.0 - float(bb.origin.y) - float(bb.size.height)) * img_h + offset_y
-            bw = float(bb.size.width) * img_w
-            bh = float(bb.size.height) * img_h
+            bx = (float(bb.origin.x) * img_w + offset_x) / eff_scale
+            by = ((1.0 - float(bb.origin.y) - float(bb.size.height)) * img_h + offset_y) / eff_scale
+            bw = (float(bb.size.width) * img_w) / eff_scale
+            bh = (float(bb.size.height) * img_h) / eff_scale
             conf = float(cand.confidence())
             boxes.append(OCRTextBox(text=text, x=bx, y=by, w=bw, h=bh, confidence=conf))
         return boxes
@@ -726,13 +871,15 @@ def _run_swift_vision_ocr(
     offset_x: float,
     offset_y: float,
     *,
-    timeout: float = 1.5,
+    timeout: float = 4.0,
+    scale: float = 1.0,
 ) -> list[OCRTextBox]:
-    """Zero-pip-dependency Apple Neural Engine OCR via native Swift + Vision.framework."""
+    """Zero-pip-dependency Apple Neural Engine OCR via `swift -e` fallback + Vision.framework."""
     swift = shutil.which("swift")
     if not swift:
         return []
-    hard_timeout = max(0.2, min(1.5, float(timeout)))
+    eff_scale = _normalize_ocr_scale(scale)
+    hard_timeout = max(0.5, min(4.0, float(timeout)))
     with tempfile.TemporaryDirectory(prefix="perla_ocr_") as tmp_dir:
         img_path = Path(tmp_dir) / "frame.png"
         img_path.write_bytes(image_bytes)
@@ -746,27 +893,14 @@ def _run_swift_vision_ocr(
             )
             if proc.returncode != 0 or not (proc.stdout or "").strip():
                 return []
-            payload = json.loads(proc.stdout.strip())
-            if not isinstance(payload, list):
-                return []
-            boxes: list[OCRTextBox] = []
-            for item in payload:
-                if not isinstance(item, dict):
-                    continue
-                text = str(item.get("text") or "").strip()
-                if not text:
-                    continue
-                boxes.append(
-                    OCRTextBox(
-                        text=text,
-                        x=float(item.get("x", 0.0)) + offset_x,
-                        y=float(item.get("y", 0.0)) + offset_y,
-                        w=max(0.0, float(item.get("w", 0.0))),
-                        h=max(0.0, float(item.get("h", 0.0))),
-                        confidence=float(item.get("confidence", 1.0)),
-                    )
-                )
-            return boxes
+            boxes = _parse_ocr_json_boxes(
+                proc.stdout,
+                offset_x,
+                offset_y,
+                scale=eff_scale,
+                already_scaled=False,
+            )
+            return boxes if boxes is not None else []
         except Exception as exc:
             logger.debug("Swift Vision OCR failed: %s", exc)
             return []
@@ -777,25 +911,45 @@ def run_local_vision_ocr(
     roi: Optional[tuple[float, float, float, float]] = None,
     *,
     timeout: float = 1.5,
+    scale: float = 1.0,
 ) -> list[OCRTextBox]:
-    """Run on-device Apple Silicon Vision OCR, returning pixel-coordinate `OCRTextBox` list.
+    """Run on-device Apple Silicon Vision OCR, returning coordinate-scaled `OCRTextBox` list.
 
     Order on macOS:
-    1. Fast PyObjC `Vision.VNRecognizeTextRequest` (if installed).
-    2. Lightweight native `swift -e` helper using Apple `Vision` + `AppKit` (hard timeout <=1.5s).
+    1. Compiled native binary `ui/perla-ocr` (~50-100ms on Apple Neural Engine, timeout <=1.5s).
+    2. Fast PyObjC `Vision.VNRecognizeTextRequest` (if installed).
+    3. Lightweight `swift -e` fallback using Apple `Vision` + `AppKit` (timeout 4.0s).
     Returns `[]` cleanly on non-macOS platforms or any failure.
     """
     if sys.platform != "darwin":
         return []
+
+    eff_scale = _normalize_ocr_scale(scale)
+
+    native_boxes = _run_native_perla_ocr(
+        image_path_or_bytes,
+        roi,
+        timeout=timeout,
+        scale=eff_scale,
+    )
+    if native_boxes is not None:
+        return native_boxes
+
     img_bytes, (ox, oy) = _crop_image_for_roi(image_path_or_bytes, roi)
     if not img_bytes:
         return []
 
-    pyobjc_boxes = _run_pyobjc_vision_ocr(img_bytes, ox, oy)
+    pyobjc_boxes = _run_pyobjc_vision_ocr(img_bytes, ox, oy, scale=eff_scale)
     if pyobjc_boxes is not None:
         return pyobjc_boxes
 
-    return _run_swift_vision_ocr(img_bytes, ox, oy, timeout=timeout)
+    return _run_swift_vision_ocr(
+        img_bytes,
+        ox,
+        oy,
+        timeout=max(float(timeout), 4.0),
+        scale=eff_scale,
+    )
 
 
 def _normalize_ocr_line(line: str) -> str:

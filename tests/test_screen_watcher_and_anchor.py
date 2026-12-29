@@ -8,9 +8,11 @@ from __future__ import annotations
 import json
 import os
 import stat
+import struct
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -18,12 +20,15 @@ import numpy as np
 import pytest
 
 from perla.ui.anchor_tracker import (
+    DEFAULT_OCR_BOX_PAD,
     AnchorResolution,
     SelfHealingAnchorTracker,
     StepAnchor,
+    _default_ocr_roi_capture,
     build_dom_rect_js,
     fuzzy_match_ocr_boxes,
     map_dom_rect_to_screen,
+    scale_ocr_boxes_to_logical,
     urls_match,
 )
 from perla.vision.privacy import VisionPrivacyDecision
@@ -284,14 +289,17 @@ class TestLayer2TextDeltaAndTimeline:
 
     def test_run_local_vision_ocr_swift_roi_offset(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setattr("perla.vision.screen_watcher._resolve_perla_ocr_binary", lambda: None)
         monkeypatch.setattr("perla.vision.screen_watcher._run_pyobjc_vision_ocr", lambda *_a, **_kw: None)
         monkeypatch.setattr("shutil.which", lambda cmd: "/usr/bin/swift" if cmd == "swift" else None)
 
         fake_out = json.dumps(
             [{"text": "ROCE 63.0%", "x": 12.0, "y": 8.0, "w": 90.0, "h": 22.0, "confidence": 0.98}]
         )
+        seen_timeouts: list[float] = []
 
-        def _fake_run(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        def _fake_run(*_args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            seen_timeouts.append(float(kwargs.get("timeout", 0.0)))
             return subprocess.CompletedProcess(args=["swift"], returncode=0, stdout=fake_out, stderr="")
 
         monkeypatch.setattr(subprocess, "run", _fake_run)
@@ -304,6 +312,53 @@ class TestLayer2TextDeltaAndTimeline:
         assert boxes[0].y == 48.0
         assert boxes[0].w == 90.0
         assert boxes[0].h == 22.0
+        # Uncompiled `swift -e` fallback uses 4.0s timeout so JIT startup doesn't falsely timeout
+        assert seen_timeouts == [4.0]
+
+    def test_run_local_vision_ocr_prefers_compiled_perla_ocr_binary(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_bin = tmp_path / "perla-ocr"
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+
+        img_file = tmp_path / "tab.png"
+        img_file.write_bytes(_encode_rgb_array_to_png(_make_frame(200, 120)))
+
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setattr("perla.vision.screen_watcher._resolve_perla_ocr_binary", lambda: fake_bin)
+        monkeypatch.setattr(
+            "perla.vision.screen_watcher._run_pyobjc_vision_ocr",
+            lambda *_a, **_kw: pytest.fail("PyObjC fallback should not run when native perla-ocr succeeds"),
+        )
+        monkeypatch.setattr(
+            "perla.vision.screen_watcher._run_swift_vision_ocr",
+            lambda *_a, **_kw: pytest.fail("swift -e fallback should not run when native perla-ocr succeeds"),
+        )
+
+        captured_calls: list[tuple[list[str], float]] = []
+        fake_out = json.dumps(
+            [{"text": "Net Profit +", "x": 140.0, "y": 220.0, "w": 110.0, "h": 24.0, "confidence": 0.97}]
+        )
+
+        def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            captured_calls.append((list(cmd), float(kwargs.get("timeout", 0.0))))
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=fake_out, stderr="")
+
+        monkeypatch.setattr(subprocess, "run", _fake_run)
+        boxes = run_local_vision_ocr(img_file, scale=2.0, timeout=1.5)
+
+        assert len(captured_calls) == 1
+        cmd, used_timeout = captured_calls[0]
+        assert cmd[0] == str(fake_bin)
+        assert cmd[1] == str(img_file)
+        assert "--fast" in cmd
+        assert "--scale" in cmd
+        assert cmd[cmd.index("--scale") + 1] == "2"
+        assert used_timeout <= 1.5
+        assert len(boxes) == 1
+        assert boxes[0].text == "Net Profit +"
+        assert (boxes[0].x, boxes[0].y, boxes[0].w, boxes[0].h) == (140.0, 220.0, 110.0, 24.0)
 
 
 # ===========================================================================
@@ -731,3 +786,276 @@ class TestSelfHealingAnchorTracker:
         assert parsed.to_dict() == raw
         assert map_dom_rect_to_screen({"found": False}) is None
         assert map_dom_rect_to_screen({"found": True, "left": 0, "top": 0, "width": 0, "height": 10}) is None
+
+    def test_tier3_full_window_ocr_inside_tab_no_rel_and_retina_2x_scaling(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Simulate a 2x Retina macOS capture of logical window (100, 50, 1200, 800) -> 2400x1600 PNG
+        window_roi = (100.0, 50.0, 1200.0, 800.0)
+        raw_retina_boxes = [
+            OCRTextBox(text="Sales +", x=180.0, y=420.0, w=160.0, h=44.0, confidence=0.98),
+            OCRTextBox(text="Net Profit +", x=400.0, y=900.0, w=220.0, h=48.0, confidence=0.99),
+        ]
+
+        # 1. Verify _default_ocr_roi_capture reads 2400x1600 PNG IHDR and maps 2x coords -> logical screen coords
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setattr("perla.ui.anchor_tracker.get_display_scale_factor", lambda: 2.0)
+        monkeypatch.setattr("perla.ui.anchor_tracker.run_local_vision_ocr", lambda *_a, **_kw: raw_retina_boxes)
+
+        def _fake_screencapture(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            out_path = Path(cmd[-1])
+            # Minimal valid 24-byte PNG signature + IHDR chunk declaring 2400x1600 pixels
+            ihdr = struct.pack(">IIBBBBB", 2400, 1600, 8, 2, 0, 0, 0)
+            out_path.write_bytes(b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", _fake_screencapture)
+
+        scanned_rois: list[tuple[float, float, float, float]] = []
+
+        def _tracking_ocr(roi: tuple[float, float, float, float]) -> list[OCRTextBox]:
+            scanned_rois.append(roi)
+            return _default_ocr_roi_capture(roi)
+
+        tracker = SelfHealingAnchorTracker(
+            active_app_fn=lambda: "Google Chrome",
+            browser_tab_fn=lambda _app: ("Google Chrome", "TCS P&L", "https://www.screener.in/company/TCS/"),
+            window_bounds_fn=lambda _wid: window_roi,
+            dom_query_fn=lambda *_a: None,
+            ax_lookup_fn=lambda *_a: None,
+            ocr_fn=_tracking_ocr,
+        )
+        # Newly revealed row inside Profit & Loss tab: rel_x/rel_y are absent!
+        anchor = StepAnchor(
+            wid=88,
+            app="Google Chrome",
+            tab_url="https://www.screener.in/company/TCS/",
+            anchor_text="Net Profit +",
+        )
+        res = tracker.resolve(anchor)
+
+        assert scanned_rois == [window_roi]
+        assert res.status == "ok"
+        assert res.source == "ocr"
+        # Retina (400, 900, 220, 48) / 2.0 + window origin (100, 50) => (300, 500, 110, 24)
+        # Center => (355.0, 512.0), padded highlight box => (110 + pad, 24 + pad)
+        assert res.x == 355.0
+        assert res.y == 512.0
+        assert res.box == (110.0 + DEFAULT_OCR_BOX_PAD, 24.0 + DEFAULT_OCR_BOX_PAD)
+
+        # Direct helper sanity check for backing_scale fallback when image_size is None
+        scaled_fallback = scale_ocr_boxes_to_logical(
+            [OCRTextBox(text="Add status", x=200.0, y=300.0, w=180.0, h=40.0)],
+            (50.0, 25.0, 1000.0, 700.0),
+            image_size=None,
+            backing_scale=2.0,
+        )
+        assert (scaled_fallback[0].x, scaled_fallback[0].y) == (150.0, 175.0)
+        assert (scaled_fallback[0].w, scaled_fallback[0].h) == (90.0, 20.0)
+
+    def test_tier3_escalates_from_missed_local_roi_to_full_window_scan(self) -> None:
+        window_roi = (0.0, 0.0, 1440.0, 900.0)
+        seen_rois: list[tuple[float, float, float, float]] = []
+
+        def _ocr_fn(roi: tuple[float, float, float, float]) -> list[OCRTextBox]:
+            seen_rois.append(roi)
+            # First call is localized ROI around top-left -> miss; second call is full window -> hit!
+            if roi == window_roi:
+                return [OCRTextBox(text="Sales +", x=1020.0, y=640.0, w=84.0, h=22.0, confidence=0.96)]
+            return [OCRTextBox(text="Profit & Loss", x=120.0, y=90.0, w=110.0, h=20.0, confidence=0.95)]
+
+        tracker = SelfHealingAnchorTracker(
+            active_app_fn=lambda: "Google Chrome",
+            browser_tab_fn=lambda _app: ("Google Chrome", "TCS", "https://www.screener.in/company/TCS/"),
+            window_bounds_fn=lambda _wid: window_roi,
+            dom_query_fn=lambda *_a: None,
+            ax_lookup_fn=lambda *_a: None,
+            ocr_fn=_ocr_fn,
+        )
+        anchor = StepAnchor(
+            wid=55,
+            app="Google Chrome",
+            tab_url="https://www.screener.in/company/TCS/",
+            rel_x=0.1,
+            rel_y=0.1,
+            anchor_text="Sales +",
+        )
+        res = tracker.resolve(anchor, fallback_x=144.0, fallback_y=90.0, fallback_box=(90.0, 24.0))
+
+        assert len(seen_rois) == 2
+        assert seen_rois[0] != window_roi
+        assert seen_rois[1] == window_roi
+        assert res.status == "ok"
+        assert res.source == "ocr"
+        assert res.x == 1062.0
+        assert res.y == 651.0
+        assert res.box == (84.0 + DEFAULT_OCR_BOX_PAD, 22.0 + DEFAULT_OCR_BOX_PAD)
+
+
+# ===========================================================================
+# Native Compiled `ui/perla-ocr` Binary Live UI Tests
+# ===========================================================================
+
+def _render_test_ocr_png(out_path: Path, lines: list[tuple[str, float, float]]) -> None:
+    """Render crisp dark text on a white 1200x400 PNG using PIL or macOS CoreGraphics."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont  # type: ignore[import-not-found]
+
+        img = Image.new("RGB", (1200, 400), color=(255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        font = ImageFont.load_default()
+        for text, x, y in lines:
+            draw.text((x, y), text, fill=(0, 0, 0), font=font)
+        img.save(out_path, format="PNG")
+        return
+    except Exception:
+        pass
+
+    swift_render = r"""
+import AppKit
+import Foundation
+
+let outPath = CommandLine.arguments[1]
+let payload = CommandLine.arguments[2]
+let items = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [[Any]] ?? []
+let width = 1200
+let height = 400
+guard let rep = NSBitmapImageRep(
+    bitmapDataPlanes: nil,
+    pixelsWide: width,
+    pixelsHigh: height,
+    bitsPerSample: 8,
+    samplesPerPixel: 4,
+    hasAlpha: true,
+    isPlanar: false,
+    colorSpaceName: .deviceRGB,
+    bytesPerRow: 0,
+    bitsPerPixel: 0
+) else { exit(1) }
+
+NSGraphicsContext.saveGraphicsState()
+guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { exit(1) }
+NSGraphicsContext.current = ctx
+NSColor.white.setFill()
+NSRect(x: 0, y: 0, width: width, height: height).fill()
+
+let attrs: [NSAttributedString.Key: Any] = [
+    .font: NSFont.systemFont(ofSize: 44, weight: .semibold),
+    .foregroundColor: NSColor.black,
+]
+for item in items {
+    guard item.count == 3,
+          let text = item[0] as? String,
+          let x = item[1] as? Double,
+          let topY = item[2] as? Double
+    else { continue }
+    let nsText = NSString(string: text)
+    let drawY = Double(height) - topY - 56.0
+    nsText.draw(at: NSPoint(x: x, y: drawY), withAttributes: attrs)
+}
+NSGraphicsContext.restoreGraphicsState()
+
+guard let png = rep.representation(using: .png, properties: [:]) else { exit(1) }
+try png.write(to: URL(fileURLWithPath: outPath))
+"""
+    proc = subprocess.run(
+        ["swift", "-e", swift_render, str(out_path), json.dumps(lines)],
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"CoreGraphics PNG render failed: {proc.stderr}"
+    assert out_path.is_file()
+
+
+@pytest.mark.ui
+@pytest.mark.skipif(sys.platform != "darwin", reason="Apple Vision OCR binary is macOS-only")
+class TestNativePerlaOCRBinary:
+    def test_perla_ocr_swift_typechecks_zero_warnings_and_runs_under_500ms(
+        self, tmp_path: Path
+    ) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        swift_src = repo_root / "ui" / "PerlaOCR.swift"
+        ocr_bin = repo_root / "ui" / "perla-ocr"
+
+        assert swift_src.is_file(), f"Missing {swift_src}"
+        assert ocr_bin.is_file() and os.access(ocr_bin, os.X_OK), f"Missing executable {ocr_bin}"
+
+        # 1. Verify swiftc -typecheck produces 0 warnings
+        tc = subprocess.run(
+            ["swiftc", "-typecheck", str(swift_src)],
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=False,
+        )
+        assert tc.returncode == 0, f"swiftc -typecheck failed:\n{tc.stderr}"
+        assert "warning:" not in (tc.stdout + tc.stderr).lower(), (
+            f"Unexpected swiftc warnings:\n{tc.stdout}{tc.stderr}"
+        )
+
+        # 2. Generate crisp test PNG with inside-tab financial row text
+        test_png = tmp_path / "profit_loss_tab.png"
+        _render_test_ocr_png(
+            test_png,
+            [
+                ("Sales + 240893", 80.0, 80.0),
+                ("Net Profit + 48500", 80.0, 220.0),
+            ],
+        )
+
+        # 3. Warm up once (absorbs macOS AMFI first-launch check on freshly compiled binaries),
+        #    then time steady-state execution of compiled ui/perla-ocr with --fast --scale 2.0
+        warm = subprocess.run(
+            [str(ocr_bin), str(test_png), "--fast", "--scale", "2.0"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        assert warm.returncode == 0, f"perla-ocr warmup failed: {warm.stderr}"
+
+        t0 = time.perf_counter()
+        proc = subprocess.run(
+            [str(ocr_bin), str(test_png), "--fast", "--scale", "2.0"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        assert proc.returncode == 0, f"perla-ocr failed: {proc.stderr}"
+        assert elapsed_ms < 500.0, f"perla-ocr took {elapsed_ms:.1f}ms (expected < 500ms)"
+
+        parsed = json.loads(proc.stdout.strip())
+        assert isinstance(parsed, list) and len(parsed) >= 2
+        texts = [str(item["text"]) for item in parsed]
+        assert any("Net Profit" in t for t in texts), f"Missing 'Net Profit' in {texts}"
+        assert any("Sales" in t for t in texts), f"Missing 'Sales' in {texts}"
+
+        # Verify 2.0x Retina scaling maps 1200x400 image coords into logical [0..600, 0..200]
+        for item in parsed:
+            assert 0.0 <= float(item["x"]) <= 600.0
+            assert 0.0 <= float(item["y"]) <= 200.0
+            assert float(item["w"]) > 0.0
+            assert float(item["h"]) > 0.0
+
+        # 4. Also verify Python `run_local_vision_ocr` end-to-end uses native `ui/perla-ocr` < 500ms
+        t1 = time.perf_counter()
+        py_boxes = run_local_vision_ocr(test_png, scale=2.0, timeout=1.5)
+        py_elapsed_ms = (time.perf_counter() - t1) * 1000.0
+        assert py_elapsed_ms < 500.0, f"run_local_vision_ocr took {py_elapsed_ms:.1f}ms"
+        assert any("Net Profit" in b.text for b in py_boxes)
+
+        # 5. Verify non-zero exit + stderr on missing file
+        bad = subprocess.run(
+            [str(ocr_bin), str(tmp_path / "does_not_exist.png")],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        assert bad.returncode != 0
+        assert (bad.stderr or "").strip() != ""

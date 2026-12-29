@@ -238,6 +238,7 @@ class TestSpeechItemAndProactiveNoWake:
         self, tmp_path: Path, monkeypatch
     ):
         app = _make_app(tmp_path)
+        _real_sleep = time.sleep
         monkeypatch.setattr("perla.live_pty.is_using_builtin_speakers", lambda: False)
         monkeypatch.setattr("perla.live_pty.time.sleep", lambda _s: None)
 
@@ -291,14 +292,23 @@ class TestSpeechItemAndProactiveNoWake:
             assert timer_item.follow_up is False
 
             # Run through real _speaker_worker thread end-to-end
+            frames_before = playback.played_frames
             app._speak_queue.put(timer_item)
             worker = threading.Thread(target=app._speaker_worker, daemon=True)
             worker.start()
             try:
                 deadline = time.monotonic() + 2.0
-                while (not app._speak_queue.empty() or app._is_speaking.is_set()) and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                time.sleep(0.05)
+                while time.monotonic() < deadline:
+                    last_hud = app.hud.update.call_args.kwargs if app.hud.update.call_args else {}
+                    if (
+                        playback.played_frames > frames_before
+                        and app._speak_queue.empty()
+                        and not app._is_speaking.is_set()
+                        and last_hud.get("state") == "idle"
+                    ):
+                        break
+                    _real_sleep(0.01)
+                assert playback.played_frames > frames_before
                 assert app._follow_up_event.is_set() is False
                 assert app.hud.update.call_args.kwargs["state"] == "idle"
             finally:

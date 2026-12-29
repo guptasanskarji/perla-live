@@ -474,10 +474,23 @@ class FastAgyVoiceBrain:
         self._stdout_thread: Optional[threading.Thread] = None
         self._stderr_thread: Optional[threading.Thread] = None
 
-        self._conversation_id: Optional[str] = conversation_id
+        cleaned_conv_id: Optional[str] = None
+        if conversation_id is not None:
+            if not isinstance(conversation_id, str):
+                raise ValueError("conversation_id must be a non-empty string or None")
+            stripped = conversation_id.strip()
+            cleaned_conv_id = stripped if stripped else None
+
+        self._bound_conversation_id: Optional[str] = cleaned_conv_id
+        self._conversation_id: Optional[str] = cleaned_conv_id
         self._session_turn_count: int = 0
         self._last_voice_mode: Optional[str] = None
         self._closed: bool = False
+
+    @property
+    def bound_conversation_id(self) -> Optional[str]:
+        """Pinned conversation ID explicitly configured for this brain, if any."""
+        return self._bound_conversation_id
 
     @property
     def conversation_id(self) -> Optional[str]:
@@ -502,8 +515,9 @@ class FastAgyVoiceBrain:
             cmd.append("--disable-slash-commands")
         if self.use_server:
             cmd.append("--server")
-        if self._conversation_id:
-            cmd.extend(["--conversation", self._conversation_id])
+        target_conv_id = self._conversation_id or self._bound_conversation_id
+        if target_conv_id:
+            cmd.extend(["--conversation", target_conv_id])
         return cmd
 
     def _build_oneshot_cmd(

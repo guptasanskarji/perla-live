@@ -725,3 +725,58 @@ def test_close_removes_owned_temp_working_dir() -> None:
     assert os.path.isdir(temp_dir)
     brain.close()
     assert not os.path.exists(temp_dir)
+
+
+# ---------------------------------------------------------------------------
+# 7. Pinned `conversation_id` Binding (`--conversation <id>`)
+# ---------------------------------------------------------------------------
+
+
+def test_persistent_cmd_includes_conversation_flag_when_bound() -> None:
+    captured_cmds: list[list[str]] = []
+
+    def popen_factory(cmd: list[str], **kwargs: Any) -> _FakePopen:
+        captured_cmds.append(list(cmd))
+        return _FakePopen(
+            cmd,
+            initial_stdout_events=[{"event": "init", "conversation_id": "perla-study-42"}],
+        )
+
+    with FastAgyVoiceBrain(
+        conversation_id="  perla-study-42  ",
+        popen_factory=popen_factory,
+        binary_resolver=lambda _: "/usr/local/bin/agy",
+    ) as brain:
+        assert brain.bound_conversation_id == "perla-study-42"
+        assert brain.conversation_id == "perla-study-42"
+        assert brain.warm_up() is True
+
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    assert "--conversation" in cmd
+    idx = cmd.index("--conversation")
+    assert cmd[idx + 1] == "perla-study-42"
+
+
+def test_persistent_cmd_omits_conversation_flag_when_none_or_blank() -> None:
+    for raw_conv in (None, "", "   "):
+        captured_cmds: list[list[str]] = []
+
+        def popen_factory(cmd: list[str], **kwargs: Any) -> _FakePopen:
+            captured_cmds.append(list(cmd))
+            return _FakePopen(
+                cmd,
+                initial_stdout_events=[{"event": "init", "conversation_id": "auto-conv-1"}],
+            )
+
+        with FastAgyVoiceBrain(
+            conversation_id=raw_conv,
+            popen_factory=popen_factory,
+            binary_resolver=lambda _: "/usr/local/bin/agy",
+        ) as brain:
+            assert brain.bound_conversation_id is None
+            assert brain.warm_up() is True
+
+        assert len(captured_cmds) == 1
+        assert "--conversation" not in captured_cmds[0]
+
