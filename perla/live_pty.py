@@ -30,7 +30,7 @@ import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 if sys.platform != "win32":
     import fcntl
@@ -171,7 +171,7 @@ from perla.tts.text_cleaner import (
     condense_for_speech,
     split_sentences,
 )
-from perla.ui.hud import PerlaHUD
+from perla.ui import GuidedTeachingRunner, PerlaHUD, SelfHealingAnchorTracker
 from perla.utils.context import (
     build_context_prompt,
     detect_context_kind,
@@ -193,6 +193,8 @@ from perla.utils.notes_timers import NotesAndTimersManager
 from perla.utils.screen import build_screen_prompt, capture_screen, is_screen_request
 from perla.utils.subprocess_utils import reap_popen_async, win_no_window_kwargs
 from perla.vision import (
+    LowTokenContext,
+    LowTokenScreenWatcher,
     VisionClient,
     build_document_prompt,
     capture_vision_image,
@@ -512,6 +514,58 @@ _PTY_FIRST_TURN_GROUNDING_PREFIX = (
 _TOUR_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _ACTIVE_TOUR_MAX_AGE_SECONDS: float = 600.0
 _ACTIVE_TOUR_MAX_CHARS: int = 260
+_MENTOR_HANDOFF_MAX_AGE_SECONDS: float = 86400.0
+_MENTOR_HANDOFF_MAX_CHARS: int = 280
+
+_TOUR_DOUBT_RESUME_REJECT_RE = re.compile(
+    r"[?？]|\b(?:"
+    r"par|lekin|magar|but|however|except|kya|kyun|kyon|kaise|why|what|how|where|when|explain|batao|samjhao"
+    r"|not|don['’]?t|dont|nahi|nahin|mat|wait|ruko|hold|stop|before|pehle"
+    r")\b",
+    re.IGNORECASE,
+)
+_TOUR_DOUBT_RESUME_PHRASE_RE = re.compile(
+    r"\b(?:"
+    r"clear\s+hai"
+    r"|haan\s+clear"
+    r"|haan\s+aage\s+badh(?:o|ein|en)"
+    r"|aage\s+badh(?:o|ein|en)"
+    r"|resume(?:\s+(?:the\s+)?lesson)?"
+    r"|continue(?:\s+(?:the\s+)?lesson)?"
+    r"|next\s+step"
+    r"|samajh\s+aa\s+gaya"
+    r")\b",
+    re.IGNORECASE,
+)
+_DEICTIC_VISUAL_DOUBT_RE = re.compile(
+    r"\b(?:"
+    r"this|that|here|highlighted|highlight"
+    r"|yeh|ye|yaha|yahan|yahaan|isko|iska|iske|isme|ismein"
+    r"|is\s+(?:box|chart|graph|number|line|part|section|cell|value|metric|code|column|row)"
+    r"|chart|graph|candlestick|diagram|plot|box|table|figure|curve|spike|dip"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _is_tour_doubt_resume_phrase(text: str) -> bool:
+    """Return True for crisp short Roman-Hinglish/English resume intents (<= 6 words, no follow-up question)."""
+    raw = (text or "").strip()
+    if not raw or len(raw.split()) > 6:
+        return False
+    if _TOUR_DOUBT_RESUME_REJECT_RE.search(raw):
+        return False
+    cleaned = re.sub(r"[,.;:!]+", " ", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return bool(_TOUR_DOUBT_RESUME_PHRASE_RE.search(cleaned))
+
+
+def _is_deictic_visual_doubt(text: str) -> bool:
+    """Return True when a user doubt points at an on-screen visual/highlighted element."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    return bool(_DEICTIC_VISUAL_DOUBT_RE.search(raw))
 
 
 def _sanitize_tour_text(value: Any) -> str:
@@ -591,6 +645,82 @@ def _build_active_tour_context_prefix(
     if limit <= len(head) + len(tail):
         return ""
     max_body = limit - len(head) - len(tail)
+    if len(body) > max_body:
+        if max_body == 1:
+            body = body[:1]
+        else:
+            body = body[: max_body - 1].rstrip() + "…"
+    else:
+        extras: list[str] = []
+        beat_idx_raw = data.get("beat_index")
+        if (
+            not isinstance(beat_idx_raw, bool)
+            and isinstance(beat_idx_raw, int)
+            and beat_idx_raw >= 0
+        ):
+            extras.append(f"Beat {beat_idx_raw + 1}")
+        concept_id = _sanitize_tour_text(data.get("concept_id"))
+        if concept_id:
+            extras.append(f"Concept: {concept_id}")
+        for extra in extras:
+            candidate = f"{body} | {extra}"
+            if len(candidate) <= max_body:
+                body = candidate
+    return f"{head}{body}{tail}"
+
+
+def _build_mentor_handoff_prefix(
+    handoff_path: Optional[Path] = None,
+    *,
+    now: Optional[float] = None,
+    max_age_seconds: float = _MENTOR_HANDOFF_MAX_AGE_SECONDS,
+    max_chars: int = _MENTOR_HANDOFF_MAX_CHARS,
+) -> str:
+    """Read fresh `~/.perla/mentor_session_handoff.md` and format a compact single-line Study/Drill recap.
+
+    Returns ``""`` when the file is missing, unreadable, empty, or stale (>24h by default).
+    """
+    path = (
+        Path(handoff_path)
+        if handoff_path is not None
+        else (Path.home() / ".perla" / "mentor_session_handoff.md")
+    )
+    try:
+        if not path.is_file():
+            return ""
+        mtime = float(path.stat().st_mtime)
+        if not math.isfinite(mtime) or mtime <= 0.0:
+            return ""
+        cur_ts = time.time() if now is None else float(now)
+        if (cur_ts - mtime) > max(0.0, float(max_age_seconds)) or (mtime - cur_ts) > 60.0:
+            return ""
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, ValueError, TypeError, UnicodeDecodeError):
+        return ""
+
+    if not raw or not raw.strip():
+        return ""
+
+    segments: list[str] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        stripped = re.sub(r"^[#\-*•]+\s*", "", stripped)
+        stripped = stripped.replace("**", "")
+        cleaned = _sanitize_tour_text(stripped)
+        if cleaned:
+            segments.append(cleaned)
+    if not segments:
+        return ""
+
+    head = "[Recent Study Recap: "
+    tail = "]"
+    limit = int(max_chars)
+    if limit <= len(head) + len(tail):
+        return ""
+    max_body = limit - len(head) - len(tail)
+    body = " | ".join(segments)
     if len(body) > max_body:
         if max_body == 1:
             body = body[:1]
@@ -1600,6 +1730,13 @@ class PerlaLivePTY:
         self._ptt_hold_max_seconds: float = 90.0
         self._ptt_hold_tail_seconds: float = 0.15
         self._active_tour_context_path: Path = Path.home() / ".perla" / "active_tour_context.json"
+        self._active_tour_lock = threading.Lock()
+        self._active_tour_runner: Optional[Any] = None
+        self._active_tour_thread: Optional[threading.Thread] = None
+        self._active_tour_in_doubt: bool = False
+        self._feynman_capture_active = threading.Event()
+        self._mentor_handoff_path: Path = Path.home() / ".perla" / "mentor_session_handoff.md"
+        self._screen_watcher: Optional[Any] = None
         self._dictate_event = threading.Event()
         self._dictate_stop_event = threading.Event()
         self._follow_up_event = threading.Event()
@@ -3299,6 +3436,7 @@ class PerlaLivePTY:
 
     def trigger_push_to_talk(self) -> None:
         """Start listening immediately via ⌥Space hotkey without needing 'Hey Perla'."""
+        self.pause_active_tour_for_doubt()
         if self._muted_event.is_set():
             self._reset_wake_detectors()
             self._capture_needs_restart.set()
@@ -3338,6 +3476,7 @@ class PerlaLivePTY:
             self._ptt_hold_release_to_auto_event.clear()
             self._ptt_hold_started_at = time.monotonic()
             self._ptt_hold_active.set()
+        self.pause_active_tour_for_doubt()
         if self._muted_event.is_set():
             self._reset_wake_detectors()
             self._capture_needs_restart.set()
@@ -3705,6 +3844,301 @@ class PerlaLivePTY:
         if not self._muted_event.is_set() and not self._stop_event.is_set():
             self._enqueue_speech(message, record_latency=False, follow_up=False)
 
+    @property
+    def voice_mode(self) -> str:
+        """Current active voice mode name (`normal`, `brief`, `study`, `drill`, `focus`)."""
+        return self.modes.name
+
+    @voice_mode.setter
+    def voice_mode(self, mode_name: str) -> None:
+        self.modes.set_mode(mode_name)
+
+    @staticmethod
+    def _is_tour_doubt_resume_phrase(text: str) -> bool:
+        return _is_tour_doubt_resume_phrase(text)
+
+    @staticmethod
+    def _is_deictic_visual_doubt(text: str) -> bool:
+        return _is_deictic_visual_doubt(text)
+
+    def start_guided_tour(
+        self,
+        steps: Sequence[Any],
+        *,
+        lesson_id: str = "",
+        lesson_topic: str = "",
+        lesson_url: str = "",
+        interactive: bool = True,
+        pace: str = "auto",
+        allow_clicks: bool = True,
+        pointer: Optional[Any] = None,
+        anchor_tracker: Optional[Any] = None,
+        background: bool = True,
+    ) -> Any:
+        """Run a synchronized V3 GuidedTeachingRunner in-process sharing TTS, playback & MentorStore."""
+        self.stop_active_tour()
+        mentor_store = getattr(self.mentor, "store", None) if self.mentor is not None else None
+        mentor_vault_sync = (
+            getattr(self.mentor, "vault_sync", None) if self.mentor is not None else None
+        ) or getattr(self, "mentor_vault_sync", None)
+        runner = GuidedTeachingRunner(
+            pointer=pointer,
+            tts_engine=self.tts,
+            playback=self.playback,
+            allow_clicks=allow_clicks,
+            interactive=interactive,
+            pace=pace,
+            context_file=self._active_tour_context_path,
+            lesson_id=lesson_id,
+            lesson_topic=lesson_topic,
+            lesson_url=lesson_url,
+            mentor_store=mentor_store,
+            mentor_vault_sync=mentor_vault_sync,
+            handoff_file=self._mentor_handoff_path,
+            anchor_tracker=(
+                anchor_tracker if anchor_tracker is not None else SelfHealingAnchorTracker()
+            ),
+            on_feynman_capture=self._capture_feynman_explain_back,
+        )
+
+        def _run_tour() -> Any:
+            try:
+                return runner.run_steps(steps)
+            finally:
+                close_fn = getattr(runner, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception as exc:
+                        logger.debug("Guided tour runner.close() error: %s", exc)
+                with self._active_tour_lock:
+                    if self._active_tour_runner is runner:
+                        self._active_tour_runner = None
+                        self._active_tour_in_doubt = False
+                        if self._active_tour_thread is threading.current_thread():
+                            self._active_tour_thread = None
+
+        with self._active_tour_lock:
+            self._active_tour_runner = runner
+            self._active_tour_in_doubt = False
+
+        if background:
+            def _run_tour_bg() -> None:
+                try:
+                    _run_tour()
+                except Exception as exc:
+                    logger.exception("Guided tour background runner failed: %s", exc)
+
+            t = threading.Thread(target=_run_tour_bg, name="perla-guided-tour", daemon=True)
+            with self._active_tour_lock:
+                self._active_tour_thread = t
+            self._register_worker_thread(t).start()
+            return runner
+
+        return _run_tour()
+
+    def _is_active_tour_in_doubt(self, runner: Optional[Any] = None) -> bool:
+        """Return live doubt state from `runner` (if supported) and sync `_active_tour_in_doubt`."""
+        target = runner if runner is not None else self._active_tour_runner
+        if target is None:
+            self._active_tour_in_doubt = False
+            return False
+        raw_in_doubt = getattr(target, "is_in_doubt", None)
+        if isinstance(raw_in_doubt, bool):
+            self._active_tour_in_doubt = raw_in_doubt
+            return raw_in_doubt
+        doubt_ev = getattr(target, "_doubt_active", None)
+        if isinstance(doubt_ev, threading.Event):
+            live = doubt_ev.is_set()
+            self._active_tour_in_doubt = live
+            return live
+        return bool(self._active_tour_in_doubt)
+
+    def pause_active_tour_for_doubt(self) -> bool:
+        """Pause an active in-process guided tour for a voice doubt (<20ms amber doubt halo)."""
+        with self._active_tour_lock:
+            runner = self._active_tour_runner
+            if runner is None or self._is_active_tour_in_doubt(runner):
+                return False
+            self._active_tour_in_doubt = True
+        try:
+            runner.doubt_pause()
+        except Exception as exc:
+            logger.warning("pause_active_tour_for_doubt failed: %s", exc)
+            with self._active_tour_lock:
+                if self._active_tour_runner is runner:
+                    self._active_tour_in_doubt = False
+            return False
+        return True
+
+    def resume_active_tour_after_doubt(self, repeat_last_beat: bool = False) -> bool:
+        """Resume an active in-process guided tour after a voice doubt is resolved."""
+        with self._active_tour_lock:
+            runner = self._active_tour_runner
+            if runner is None or not self._is_active_tour_in_doubt(runner):
+                return False
+            self._active_tour_in_doubt = False
+        try:
+            runner.doubt_resume(repeat_last_beat=repeat_last_beat)
+        except Exception as exc:
+            logger.warning("resume_active_tour_after_doubt failed: %s", exc)
+            return False
+        return True
+
+    def stop_active_tour(self, timeout: float = 2.0) -> bool:
+        """Cancel and clear any running in-process guided tour cleanly."""
+        with self._active_tour_lock:
+            runner = self._active_tour_runner
+            thread = self._active_tour_thread
+            self._active_tour_runner = None
+            self._active_tour_thread = None
+            self._active_tour_in_doubt = False
+        if runner is None and thread is None:
+            return False
+        if runner is not None:
+            try:
+                runner.cancel()
+            except Exception as exc:
+                logger.debug("stop_active_tour cancel error: %s", exc)
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=max(0.1, float(timeout)))
+        return True
+
+    def enable_low_token_screen_watcher(
+        self,
+        *,
+        watcher: Optional[LowTokenScreenWatcher] = None,
+        start_polling: bool = True,
+        **watcher_kwargs: Any,
+    ) -> LowTokenScreenWatcher:
+        """Opt-in helper to enable and optionally start the 5-layer LowTokenScreenWatcher."""
+        self.stop_low_token_screen_watcher()
+        instance = (
+            watcher if watcher is not None else LowTokenScreenWatcher(**watcher_kwargs)
+        )
+        self._screen_watcher = instance
+        if start_polling:
+            instance.start()
+        return instance
+
+    def stop_low_token_screen_watcher(self, timeout: float = 2.0) -> bool:
+        """Stop and detach any active LowTokenScreenWatcher cleanly."""
+        watcher = self._screen_watcher
+        self._screen_watcher = None
+        if watcher is None:
+            return False
+        try:
+            watcher.stop(timeout=timeout)
+        except Exception as exc:
+            logger.debug("stop_low_token_screen_watcher error: %s", exc)
+        return True
+
+    def _read_active_tour_roi(self) -> Optional[dict[str, Any]]:
+        """Extract live `(x, y, box)` ROI from in-process tour runner or active_tour_context.json."""
+        with self._active_tour_lock:
+            runner = self._active_tour_runner
+        if runner is not None:
+            step_lock = getattr(runner, "_step_lock", None)
+            coords = None
+            if step_lock is not None:
+                with step_lock:
+                    coords = getattr(runner, "_current_live_coords", None)
+            else:
+                coords = getattr(runner, "_current_live_coords", None)
+            if isinstance(coords, tuple) and len(coords) == 3:
+                lx, ly, lbox = coords
+                if isinstance(lx, (int, float)) and isinstance(ly, (int, float)):
+                    roi: dict[str, Any] = {"x": float(lx), "y": float(ly)}
+                    if isinstance(lbox, (tuple, list)) and len(lbox) == 2:
+                        roi["box"] = [float(lbox[0]), float(lbox[1])]
+                    return roi
+
+        try:
+            path = self._active_tour_context_path
+            if path.is_file():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("active") is True:
+                    x_val = data.get("x")
+                    y_val = data.get("y")
+                    if (
+                        isinstance(x_val, (int, float))
+                        and not isinstance(x_val, bool)
+                        and isinstance(y_val, (int, float))
+                        and not isinstance(y_val, bool)
+                        and math.isfinite(float(x_val))
+                        and math.isfinite(float(y_val))
+                    ):
+                        roi_from_file: dict[str, Any] = {"x": float(x_val), "y": float(y_val)}
+                        box_val = data.get("box")
+                        if isinstance(box_val, (tuple, list)) and len(box_val) == 2:
+                            roi_from_file["box"] = [float(box_val[0]), float(box_val[1])]
+                        return roi_from_file
+        except Exception:
+            pass
+        return None
+
+    def _build_low_token_doubt_context(self, query: str) -> Optional[LowTokenContext]:
+        """Build low-token screen/ROI context for visual doubts when `_screen_watcher` is enabled."""
+        watcher = self._screen_watcher
+        if watcher is None:
+            return None
+        try:
+            active_roi = self._read_active_tour_roi()
+            return watcher.build_low_token_screen_context(
+                query,
+                active_roi=active_roi,
+            )
+        except Exception as exc:
+            logger.debug("_build_low_token_doubt_context skipped: %s", exc)
+            return None
+
+    def _capture_feynman_explain_back(
+        self,
+        step_idx: int,
+        step: Any,
+        feynman_cfg: dict[str, Any],
+    ) -> Optional[dict[str, Any]]:
+        """Capture a short spoken Feynman explain-back during a guided tour check-in."""
+        cfg = feynman_cfg if isinstance(feynman_cfg, dict) else {}
+        prompt = str(cfg.get("prompt") or "Explain this concept in your own words!")
+        try:
+            duration_s = max(5.0, min(60.0, float(cfg.get("duration_s", 25.0))))
+        except (TypeError, ValueError):
+            duration_s = 25.0
+
+        self._hud("listening", "Perla · Explain Back", prompt[:200])
+
+        if self._stop_event.is_set() or self._muted_event.is_set():
+            return None
+        capture = getattr(self, "capture", None)
+        stt = getattr(self, "stt", None)
+        if capture is None or stt is None or not bool(getattr(capture, "is_running", False)):
+            return None
+
+        self._feynman_capture_active.set()
+        try:
+            sr = self.config.audio.sample_rate
+            silence_dur = max(float(self.config.conversation.silence_duration), 1.8)
+            wait_timeout = min(duration_s, max(float(self.config.conversation.initial_timeout), 6.0))
+            audio = self._record_utterance(
+                wait_timeout=wait_timeout,
+                silence_duration=silence_dur,
+                patient_mode=True,
+                hud_state="listening",
+                hud_title="Perla · Explain Back",
+            )
+            if audio is None or self._stop_event.is_set() or self._muted_event.is_set():
+                return None
+            transcript = (self._transcribe_utterance(audio, sample_rate=sr) or "").strip()
+            if not transcript:
+                return None
+            return {"transcript": transcript, "rating": 3}
+        except Exception as exc:
+            logger.debug("Feynman explain-back capture skipped on step %s: %s", step_idx, exc)
+            return None
+        finally:
+            self._feynman_capture_active.clear()
+
     def set_voice_mode(self, mode_name: str, announce: bool = True) -> None:
         """Switch Perla voice mode (normal / brief / study / drill / focus) live via voice or menu bar."""
         prev_mode = self.modes.name
@@ -4014,6 +4448,18 @@ class PerlaLivePTY:
         self._learn_pending_voiceprint()
         self._last_user_intent = classify_backchannel_intent(text)
         try:
+            with self._active_tour_lock:
+                in_doubt_now = self._is_active_tour_in_doubt()
+            if in_doubt_now and _is_tour_doubt_resume_phrase(text):
+                if self.resume_active_tour_after_doubt():
+                    self._reset_turn_timing()
+                    self._hud(
+                        "action",
+                        "Perla · Resuming Lesson",
+                        "Continuing from where we paused...",
+                    )
+                    return
+
             if self.proactive.is_running:
                 self.proactive.record_user_activity(trigger_briefing=False)
                 if self.proactive.should_trigger_morning_briefing():
@@ -4056,7 +4502,12 @@ class PerlaLivePTY:
                 self._turn_stt_ms = stt_ms
                 self._handle_document_request(text)
                 return
-            if ctx_kind is not None:
+            if ctx_kind is not None and not (
+                ctx_kind == "clipboard"
+                and self._screen_watcher is not None
+                and in_doubt_now
+                and _is_deictic_visual_doubt(text)
+            ):
                 self._turn_stt_ms = stt_ms
                 self._handle_context_request(text, ctx_kind)
                 return
@@ -4179,13 +4630,45 @@ class PerlaLivePTY:
             if self.modes.name == "normal" and self.config.conversation.auto_persona:
                 app_name = get_frontmost_app()
             tour_ctx = _build_active_tour_context_prefix(self._active_tour_context_path)
+            handoff_ctx = (
+                _build_mentor_handoff_prefix(self._mentor_handoff_path)
+                if self.voice_mode in ("study", "drill")
+                else ""
+            )
+            low_token_ctx_text = ""
+            with self._active_tour_lock:
+                in_doubt_for_roi = self._is_active_tour_in_doubt()
+            if (
+                self._screen_watcher is not None
+                and (in_doubt_for_roi or bool(tour_ctx))
+                and _is_deictic_visual_doubt(text)
+            ):
+                lt_ctx = self._build_low_token_doubt_context(text)
+                if lt_ctx is not None:
+                    if (
+                        self.is_standalone
+                        and lt_ctx.mode == "roi_crop"
+                        and bool(lt_ctx.roi_image_bytes)
+                        and getattr(self, "vision", None) is not None
+                    ):
+                        vision_q = (
+                            f"{lt_ctx.text_context}\n\n{text}".strip()
+                            if lt_ctx.text_context
+                            else text
+                        )
+                        self._start_standalone_vision_turn(
+                            vision_q,
+                            lt_ctx.roi_image_bytes,
+                            mime_type=lt_ctx.roi_mime_type or "image/jpeg",
+                        )
+                        return
+                    if lt_ctx.text_context:
+                        low_token_ctx_text = _sanitize_tour_text(lt_ctx.text_context)[:600]
+
             if self.is_standalone:
                 base_mode_prefix = self.modes.current.prompt_prefix
-                effective_mode_prefix = (
-                    f"{tour_ctx} {base_mode_prefix}".strip()
-                    if tour_ctx
-                    else base_mode_prefix
-                )
+                prefix_parts = [p for p in (tour_ctx, handoff_ctx, low_token_ctx_text, base_mode_prefix) if p]
+                effective_mode_prefix = " ".join(prefix_parts).strip()
                 self._start_standalone_turn(
                     text,
                     mode_prefix=effective_mode_prefix,
@@ -4194,6 +4677,10 @@ class PerlaLivePTY:
                 )
                 return
             outgoing = text
+            if low_token_ctx_text:
+                outgoing = f"[Screen ROI Context: {low_token_ctx_text}] {outgoing}"
+            if handoff_ctx:
+                outgoing = f"{handoff_ctx} {outgoing}"
             if tour_ctx:
                 outgoing = f"{tour_ctx} {outgoing}"
             if getattr(self, "skills", None) is not None and self.backend in ("agy", "claude"):
@@ -7936,6 +8423,12 @@ class PerlaLivePTY:
                     time.sleep(0.08)
                     continue
 
+                if self._feynman_capture_active.is_set():
+                    wake_pre_roll.clear()
+                    idle_silence_chunks = 0
+                    time.sleep(0.05)
+                    continue
+
                 restarted_this_iter = False
                 if was_muted or (
                     self._capture_needs_restart.is_set()
@@ -8428,6 +8921,7 @@ class PerlaLivePTY:
                             self.trigger_stop_now()
                             self._hud("idle", "Perla · Ready", f'Say "{wake_cfg.phrase.title()}"')
                         continue
+                    self.pause_active_tour_for_doubt()
                     if not is_using_builtin_speakers():
                         self._play_wake_cue(blocking=False)
                         self.capture.drain()
@@ -8577,6 +9071,7 @@ class PerlaLivePTY:
                         self.kws.reset()
 
                 if remainder:
+                    self.pause_active_tour_for_doubt()
                     self._consecutive_empty_follow_ups = 0
                     self._reset_turn_timing()
                     # One-breath command: "Hey Perla, Chrome khol do"
@@ -8594,6 +9089,7 @@ class PerlaLivePTY:
                         continue
                     self._dispatch_user_query(refined_remainder, stt_ms=wake_stt_ms)
                 else:
+                    self.pause_active_tour_for_doubt()
                     self._consecutive_empty_follow_ups = 0
                     self._reset_turn_timing()
                     # On MacBook Speakers (no chime played), DO NOT drain capture buffer so words
@@ -8746,6 +9242,8 @@ class PerlaLivePTY:
         self._stop_event.set()
         self._barge_in_event.set()
         self._brain_cancel_event.set()
+        self.stop_active_tour()
+        self.stop_low_token_screen_watcher()
         self._cancel_backchannel()
         self._cancel_hud_reset_timer()
         if hasattr(self, "worker_pool") and self.worker_pool is not None:

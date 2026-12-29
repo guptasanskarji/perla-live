@@ -22,7 +22,8 @@ from perla.utils.subprocess_utils import close_proc_pipes, win_no_window_kwargs
 
 logger = logging.getLogger(__name__)
 
-ALLOWED_POINTER_STYLES: frozenset[str] = frozenset({"teach", "spotlight", "pilot"})
+ALLOWED_POINTER_STYLES: frozenset[str] = frozenset({"teach", "spotlight", "pilot", "doubt"})
+VALID_STYLES: frozenset[str] = ALLOWED_POINTER_STYLES
 DEFAULT_POINTER_STYLE = "teach"
 
 MIN_DURATION_S = 0.2
@@ -35,16 +36,27 @@ DEFAULT_GLIDE_S = 0.65
 
 MAX_DIM_BACKDROP = 0.55
 MAX_AUTO_ADVANCE_S = 60.0
+MAX_FEYNMAN_REMAINING_S = 300.0
 
 MAX_BADGE_CHARS = 64
 MAX_LABEL_CHARS = 180
 MAX_INTERACTIVE_LABEL_CHARS = 420
 MAX_STEP_ID_CHARS = 64
 MAX_EXPLAIN_BTN_CHARS = 32
+MAX_HIGHLIGHT_PHRASE_CHARS = 120
 MAX_QUIZ_TEXT_CHARS = 180
 MAX_QUIZ_OPTION_CHARS = 64
 MAX_QUIZ_OPTIONS = 4
 MAX_TOUR_STEPS = 12
+
+MAX_ANNOTATIONS = 16
+MAX_ANNOTATION_TEXT_CHARS = 80
+MIN_OCCLUSION_DIM = 16.0
+MAX_OCCLUSION_DIM = 2048.0
+MAX_OCCLUSION_COUNTDOWN_S = 120.0
+ALLOWED_ANNOTATION_TYPES: frozenset[str] = frozenset({"connector", "badge_pin", "stamp", "occlusion"})
+ALLOWED_ANNOTATION_COLORS: frozenset[str] = frozenset({"amber", "red", "cyan", "green", "violet"})
+ALLOWED_STAMP_KINDS: frozenset[str] = frozenset({"green_flag", "red_flag", "warning"})
 
 COORD_MIN = -32768.0
 COORD_MAX = 32768.0
@@ -159,8 +171,137 @@ def _sanitize_quiz(quiz: Any) -> Optional[dict[str, Any]]:
     return clean if clean else None
 
 
+def _validate_positive_dim(value: Any, *, low: float, high: float) -> Optional[float]:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num <= 0.0:
+        return None
+    return max(low, min(high, num))
+
+
+def _normalize_annotation_color(value: Any, *, default: str = "cyan") -> str:
+    raw = str(value or "").strip().lower()
+    if raw in ALLOWED_ANNOTATION_COLORS:
+        return raw
+    return default
+
+
+def _normalize_stamp_kind(value: Any) -> str:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return "green_flag"
+    if raw in ALLOWED_STAMP_KINDS:
+        return raw
+    return "warning"
+
+
+def _sanitize_annotations(annotations: Any) -> list[dict[str, Any]]:
+    """Validate, sanitize, and cap (<=16) V3 on-screen live annotations."""
+    if not isinstance(annotations, (list, tuple)) or not annotations:
+        return []
+
+    cleaned: list[dict[str, Any]] = []
+    for raw in annotations[:64]:
+        if len(cleaned) >= MAX_ANNOTATIONS:
+            break
+        if not isinstance(raw, dict):
+            continue
+        ann_type = str(raw.get("type") or "").strip().lower()
+        if ann_type not in ALLOWED_ANNOTATION_TYPES:
+            continue
+
+        if ann_type == "connector":
+            raw_from = raw.get("from")
+            raw_to = raw.get("to")
+            if (
+                not isinstance(raw_from, (list, tuple))
+                or len(raw_from) < 2
+                or not isinstance(raw_to, (list, tuple))
+                or len(raw_to) < 2
+            ):
+                continue
+            fx = _validate_coord(raw_from[0])
+            fy = _validate_coord(raw_from[1])
+            tx = _validate_coord(raw_to[0])
+            ty = _validate_coord(raw_to[1])
+            if fx is None or fy is None or tx is None or ty is None:
+                continue
+            cleaned.append(
+                {
+                    "type": "connector",
+                    "from": [round(fx, 2), round(fy, 2)],
+                    "to": [round(tx, 2), round(ty, 2)],
+                    "label": _sanitize_text(raw.get("label"), MAX_ANNOTATION_TEXT_CHARS),
+                    "color": _normalize_annotation_color(raw.get("color"), default="amber"),
+                    "animated": bool(raw.get("animated", True)),
+                }
+            )
+        elif ann_type == "badge_pin":
+            cx = _validate_coord(raw.get("x"))
+            cy = _validate_coord(raw.get("y"))
+            if cx is None or cy is None:
+                continue
+            num = _validate_nonneg_int(raw.get("number"), default=1)
+            num = max(1, min(99, num))
+            cleaned.append(
+                {
+                    "type": "badge_pin",
+                    "x": round(cx, 2),
+                    "y": round(cy, 2),
+                    "number": num,
+                    "text": _sanitize_text(raw.get("text"), MAX_ANNOTATION_TEXT_CHARS),
+                    "color": _normalize_annotation_color(raw.get("color"), default="cyan"),
+                }
+            )
+        elif ann_type == "stamp":
+            cx = _validate_coord(raw.get("x"))
+            cy = _validate_coord(raw.get("y"))
+            if cx is None or cy is None:
+                continue
+            cleaned.append(
+                {
+                    "type": "stamp",
+                    "x": round(cx, 2),
+                    "y": round(cy, 2),
+                    "kind": _normalize_stamp_kind(raw.get("kind")),
+                    "text": _sanitize_text(raw.get("text"), MAX_ANNOTATION_TEXT_CHARS),
+                }
+            )
+        elif ann_type == "occlusion":
+            cx = _validate_coord(raw.get("x"))
+            cy = _validate_coord(raw.get("y"))
+            bw = _validate_positive_dim(raw.get("w"), low=MIN_OCCLUSION_DIM, high=MAX_OCCLUSION_DIM)
+            bh = _validate_positive_dim(raw.get("h"), low=MIN_OCCLUSION_DIM, high=MAX_OCCLUSION_DIM)
+            if cx is None or cy is None or bw is None or bh is None:
+                continue
+            cd_s = _clamp_float(
+                raw.get("countdown_s"),
+                default=0.0,
+                low=0.0,
+                high=MAX_OCCLUSION_COUNTDOWN_S,
+            )
+            cleaned.append(
+                {
+                    "type": "occlusion",
+                    "x": round(cx, 2),
+                    "y": round(cy, 2),
+                    "w": round(bw, 2),
+                    "h": round(bh, 2),
+                    "prompt": _sanitize_text(raw.get("prompt"), MAX_ANNOTATION_TEXT_CHARS),
+                    "revealed": bool(raw.get("revealed", False)),
+                    "countdown_s": round(cd_s, 2),
+                }
+            )
+
+    return cleaned
+
+
 def normalize_pointer_style(value: Any, *, default: str = DEFAULT_POINTER_STYLE) -> str:
-    """Normalize and allow-list a pointer visual style ('teach', 'spotlight', or 'pilot')."""
+    """Normalize and allow-list a pointer visual style ('teach', 'spotlight', 'pilot', or 'doubt')."""
     raw = str(value or "").strip().lower()
     if raw in ALLOWED_POINTER_STYLES:
         return raw
@@ -538,6 +679,12 @@ class PerlaPointerOverlay:
         auto_advance_s: float = 0.0,
         show_ask: bool = False,
         quiz: Optional[dict[str, Any]] = None,
+        annotations: Optional[list[dict[str, Any]]] = None,
+        doubt_mode: bool = False,
+        feynman_mode: bool = False,
+        feynman_remaining_s: float = 0.0,
+        audio_level: float = 0.0,
+        highlight_phrase: str = "",
     ) -> bool:
         """Show the glowing pointer, optional bounding highlight box, and optional interactive tutor pill at `(x, y)`."""
         cx = _validate_coord(x)
@@ -632,6 +779,28 @@ class PerlaPointerOverlay:
             # Clear stale interactive pill state when switching back to non-interactive pointer
             self._clear_pill_state()
 
+        # V3 optional fields — omitted when default/empty for 100% V1/V2 backward compatibility
+        if annotations is not None:
+            payload["annotations"] = _sanitize_annotations(annotations)
+        if doubt_mode:
+            payload["doubt_mode"] = True
+        if feynman_mode:
+            payload["feynman_mode"] = True
+        clean_feynman_s = _clamp_float(
+            feynman_remaining_s,
+            default=0.0,
+            low=0.0,
+            high=MAX_FEYNMAN_REMAINING_S,
+        )
+        if clean_feynman_s > 0.0 or feynman_mode:
+            payload["feynman_remaining_s"] = round(clean_feynman_s, 2)
+        clean_audio_level = _clamp_float(audio_level, default=0.0, low=0.0, high=1.0)
+        if clean_audio_level > 0.0 or feynman_mode:
+            payload["audio_level"] = round(clean_audio_level, 3)
+        clean_highlight = _sanitize_text(highlight_phrase, MAX_HIGHLIGHT_PHRASE_CHARS)
+        if clean_highlight:
+            payload["highlight_phrase"] = clean_highlight
+
         return self._send_command(payload, auto_start=True)
 
     def update_pill(
@@ -654,6 +823,11 @@ class PerlaPointerOverlay:
         auto_advance_s: Optional[float] = None,
         show_ask: Optional[bool] = None,
         quiz: Any = _UNSET,
+        doubt_mode: Optional[bool] = None,
+        feynman_mode: Optional[bool] = None,
+        feynman_remaining_s: Optional[float] = None,
+        audio_level: Optional[float] = None,
+        highlight_phrase: Optional[str] = None,
     ) -> bool:
         """Update the interactive tutor pill in-place without restarting the pointer glide animation."""
         payload: dict[str, Any] = {"cmd": "update_pill"}
@@ -700,9 +874,33 @@ class PerlaPointerOverlay:
             payload["show_ask"] = bool(show_ask)
         if quiz is not _UNSET:
             payload["quiz"] = None if quiz is None else _sanitize_quiz(quiz)
+        if doubt_mode is not None:
+            payload["doubt_mode"] = bool(doubt_mode)
+        if feynman_mode is not None:
+            payload["feynman_mode"] = bool(feynman_mode)
+        if feynman_remaining_s is not None:
+            payload["feynman_remaining_s"] = round(
+                _clamp_float(feynman_remaining_s, default=0.0, low=0.0, high=MAX_FEYNMAN_REMAINING_S),
+                2,
+            )
+        if audio_level is not None:
+            payload["audio_level"] = round(
+                _clamp_float(audio_level, default=0.0, low=0.0, high=1.0),
+                3,
+            )
+        if highlight_phrase is not None:
+            payload["highlight_phrase"] = _sanitize_text(highlight_phrase, MAX_HIGHLIGHT_PHRASE_CHARS)
 
         if len(payload) <= 1:
             return False
+        return self._send_command(payload, auto_start=False)
+
+    def update_annotations(self, annotations: list[dict[str, Any]]) -> bool:
+        """Update Window A live annotations in-place without restarting pointer glide or disrupting Window B."""
+        payload: dict[str, Any] = {
+            "cmd": "update_annotations",
+            "annotations": _sanitize_annotations(annotations),
+        }
         return self._send_command(payload, auto_start=False)
 
     def tour(
@@ -788,7 +986,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=DEFAULT_POINTER_STYLE,
         choices=sorted(ALLOWED_POINTER_STYLES),
-        help="Visual theme style (teach, spotlight, or pilot).",
+        help="Visual theme style (teach, spotlight, pilot, or doubt).",
     )
     parser.add_argument(
         "--tour-json",

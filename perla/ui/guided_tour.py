@@ -11,6 +11,7 @@ interruption on cancel signal, SIGINT/SIGTERM, or human mouse override.
 from __future__ import annotations
 
 import argparse
+import collections
 import ctypes
 import ctypes.util
 import inspect
@@ -19,6 +20,7 @@ import logging
 import math
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -517,48 +519,98 @@ def _normalize_check_question(raw: Any) -> Optional[dict[str, Any]]:
 
 
 def _normalize_anchor(raw: Any) -> Optional[dict[str, Any]]:
-    """Validate a Tier 2 window-relative drift-protection anchor dict."""
+    """Validate a Tier 2 window-relative or V3 self-healing `StepAnchor` dict/object."""
+    if hasattr(raw, "to_dict") and callable(raw.to_dict):
+        try:
+            raw = raw.to_dict()
+        except Exception:
+            return None
     if not isinstance(raw, dict):
         return None
+
+    anchor: dict[str, Any] = {}
+
+    # Optional macOS window ID (`wid`)
+    wid: Optional[int] = None
     raw_wid = raw.get("wid")
-    if isinstance(raw_wid, bool) or raw_wid is None:
-        return None
-    try:
-        wid = int(raw_wid)
-    except (TypeError, ValueError):
-        return None
-    if wid <= 0 or wid > 0xFFFFFFFF:
-        return None
-
-    rx_raw = raw.get("rel_x")
-    ry_raw = raw.get("rel_y")
-    if isinstance(rx_raw, bool) or isinstance(ry_raw, bool) or rx_raw is None or ry_raw is None:
-        return None
-    try:
-        rel_x = float(rx_raw)
-        rel_y = float(ry_raw)
-    except (TypeError, ValueError):
-        return None
-    if not (math.isfinite(rel_x) and math.isfinite(rel_y)):
-        return None
-
-    anchor: dict[str, Any] = {"wid": wid, "rel_x": rel_x, "rel_y": rel_y}
-    rw_raw = raw.get("rel_w")
-    rh_raw = raw.get("rel_h")
-    if (
-        rw_raw is not None
-        and rh_raw is not None
-        and not isinstance(rw_raw, bool)
-        and not isinstance(rh_raw, bool)
-    ):
+    if not isinstance(raw_wid, bool) and raw_wid is not None:
         try:
-            rel_w = float(rw_raw)
-            rel_h = float(rh_raw)
-            if math.isfinite(rel_w) and math.isfinite(rel_h) and rel_w > 0.0 and rel_h > 0.0:
-                anchor["rel_w"] = rel_w
-                anchor["rel_h"] = rel_h
+            iv = int(raw_wid)
+            if 0 < iv <= 0xFFFFFFFF:
+                wid = iv
         except (TypeError, ValueError):
             pass
+
+    # Optional window-relative coordinates (`rel_x`, `rel_y`, `rel_w`, `rel_h`)
+    has_win_rel = False
+    rx_raw = raw.get("rel_x")
+    ry_raw = raw.get("rel_y")
+    if (
+        wid is not None
+        and not isinstance(rx_raw, bool)
+        and not isinstance(ry_raw, bool)
+        and rx_raw is not None
+        and ry_raw is not None
+    ):
+        try:
+            rel_x = float(rx_raw)
+            rel_y = float(ry_raw)
+            if math.isfinite(rel_x) and math.isfinite(rel_y):
+                anchor["wid"] = wid
+                anchor["rel_x"] = rel_x
+                anchor["rel_y"] = rel_y
+                has_win_rel = True
+        except (TypeError, ValueError):
+            pass
+
+    if has_win_rel:
+        rw_raw = raw.get("rel_w")
+        rh_raw = raw.get("rel_h")
+        if (
+            rw_raw is not None
+            and rh_raw is not None
+            and not isinstance(rw_raw, bool)
+            and not isinstance(rh_raw, bool)
+        ):
+            try:
+                rel_w = float(rw_raw)
+                rel_h = float(rh_raw)
+                if math.isfinite(rel_w) and math.isfinite(rel_h) and rel_w > 0.0 and rel_h > 0.0:
+                    anchor["rel_w"] = rel_w
+                    anchor["rel_h"] = rel_h
+            except (TypeError, ValueError):
+                pass
+
+    # V3 self-healing StepAnchor fields
+    v3_str_limits = (
+        ("app", 128),
+        ("tab_url", 512),
+        ("dom_selector", 512),
+        ("ax_role", 128),
+        ("ax_title", 256),
+        ("anchor_text", 256),
+    )
+    has_v3_field = False
+    for key, max_len in v3_str_limits:
+        val = _sanitize_text(raw.get(key), max_len)
+        if val:
+            anchor[key] = val
+            has_v3_field = True
+
+    scroll_raw = raw.get("scroll_y_at_capture")
+    if scroll_raw is not None and not isinstance(scroll_raw, bool):
+        try:
+            sv = float(scroll_raw)
+            if math.isfinite(sv):
+                anchor["scroll_y_at_capture"] = sv
+        except (TypeError, ValueError):
+            pass
+
+    if has_v3_field and wid is not None and "wid" not in anchor:
+        anchor["wid"] = wid
+
+    if not has_win_rel and not has_v3_field:
+        return None
     return anchor
 
 
@@ -567,7 +619,13 @@ def resolve_step_coordinates(
     window_bounds_fn: Optional[Callable[[int], Optional[tuple[float, float, float, float]]]],
 ) -> tuple[float, float, Optional[tuple[float, float]]]:
     """Compute live screen `(x, y, box)` using `step.anchor` if window bounds can be resolved."""
-    if not step.anchor or window_bounds_fn is None:
+    if (
+        not step.anchor
+        or window_bounds_fn is None
+        or "wid" not in step.anchor
+        or "rel_x" not in step.anchor
+        or "rel_y" not in step.anchor
+    ):
         return (step.x, step.y, step.box)
     try:
         bounds = window_bounds_fn(int(step.anchor["wid"]))
@@ -603,9 +661,161 @@ def resolve_step_coordinates(
     return (round(live_x, 2), round(live_y, 2), live_box)
 
 
+DEFAULT_PREFETCH_MAX_SLOTS = 4
+DEFAULT_PREFETCH_MAX_BYTES = 2_621_440  # ~2.5 MB
+DEFAULT_PREFETCH_IDLE_DELAY_S = 0.12
+DEFAULT_CFI_HIGH_THRESHOLD = 0.65
+DEFAULT_CFI_FLOW_THRESHOLD = 0.15
+DEFAULT_PREREQ_ELO_THRESHOLD = 950.0
+
+
+def format_concise_visual_cue(label: str, speech: str, max_chars: int = 90) -> str:
+    """Dual-Coding Anti-Redundancy helper keeping pill labels crisp and scannable.
+
+    Preserves concise user-provided labels untouched, while condensing omitted or overly verbose
+    (`> 110` chars copying `speech`) labels into a tight visual anchor (`<= max_chars`).
+    """
+    cap = max(20, int(max_chars))
+    lbl = _sanitize_text(label, MAX_LABEL_CHARS)
+    sp = _sanitize_text(speech, MAX_SPEECH_CHARS)
+
+    def _condense(text: str) -> str:
+        clean = _sanitize_text(text, MAX_SPEECH_CHARS)
+        if not clean:
+            return ""
+        # Prefer first natural sentence or clause if already crisp
+        parts = re.split(r"(?<=[.!?।])\s+|(?:\s+[—–-]\s+)", clean, maxsplit=1)
+        candidate = parts[0].strip() if parts else clean
+        if len(candidate) <= cap:
+            return candidate
+        cut = candidate[: max(1, cap - 1)]
+        if " " in cut:
+            cut = cut.rsplit(" ", 1)[0].rstrip(" ,;:-")
+        return f"{cut}…"
+
+    if not lbl:
+        return _condense(sp) if sp else ""
+
+    if len(lbl) > 110 and sp:
+        lbl_low = lbl.lower()
+        sp_low = sp.lower()
+        prefix_copy = lbl_low[:60] in sp_low
+        lbl_words = set(re.findall(r"[a-z0-9]+", lbl_low))
+        sp_words = set(re.findall(r"[a-z0-9]+", sp_low))
+        overlap = (len(lbl_words & sp_words) / max(1, len(lbl_words))) if lbl_words else 0.0
+        if prefix_copy or overlap >= 0.70:
+            return _condense(lbl)
+
+    return lbl
+
+
+def _normalize_annotations(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [dict(item) for item in raw if isinstance(item, dict)]
+
+
+def _normalize_feynman_check(raw: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    prompt = _sanitize_text(raw.get("prompt"), MAX_QUIZ_TEXT_CHARS)
+    if not prompt:
+        return None
+    duration_s = _clamp_float(raw.get("duration_s", 25.0), default=25.0, low=1.0, high=120.0)
+    raw_points = raw.get("expected_points")
+    points: list[str] = []
+    if isinstance(raw_points, (list, tuple)):
+        points = [
+            cleaned
+            for p in raw_points[:8]
+            if p is not None and (cleaned := _sanitize_text(p, MAX_LABEL_CHARS))
+        ]
+    return {
+        "prompt": prompt,
+        "duration_s": round(duration_s, 2),
+        "expected_points": points,
+    }
+
+
+@dataclass
+class GuidedBeat:
+    """Sub-step audio/visual beat for mid-sentence pointer gliding and live annotations."""
+
+    speech: str
+    x: Optional[float] = None
+    y: Optional[float] = None
+    box: Optional[tuple[float, float]] = None
+    label: Optional[str] = None
+    annotations: list[dict[str, Any]] = field(default_factory=list)
+    glide: float = 0.35
+    pause_after_ms: int = 120
+
+    def __post_init__(self) -> None:
+        self.speech = _sanitize_text(self.speech, MAX_SPEECH_CHARS)
+        vx = _validate_coord(self.x) if self.x is not None else None
+        vy = _validate_coord(self.y) if self.y is not None else None
+        self.x = round(vx, 2) if vx is not None else None
+        self.y = round(vy, 2) if vy is not None else None
+        self.box = _normalize_box(self.box)
+        self.label = _sanitize_text(self.label, MAX_LABEL_CHARS) if self.label is not None else None
+        self.annotations = _normalize_annotations(self.annotations)
+        self.glide = _clamp_float(self.glide, default=0.35, low=MIN_GLIDE_S, high=MAX_GLIDE_S)
+        if isinstance(self.pause_after_ms, bool):
+            self.pause_after_ms = 120
+        else:
+            try:
+                self.pause_after_ms = max(0, min(5000, int(self.pause_after_ms)))
+            except (TypeError, ValueError):
+                self.pause_after_ms = 120
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> Optional["GuidedBeat"]:
+        if not isinstance(raw, dict):
+            return None
+        speech = _sanitize_text(raw.get("speech"), MAX_SPEECH_CHARS)
+        if not speech:
+            return None
+        return cls(
+            speech=speech,
+            x=raw.get("x"),
+            y=raw.get("y"),
+            box=raw.get("box"),
+            label=None if raw.get("label") is None else str(raw.get("label")),
+            annotations=raw.get("annotations") or [],
+            glide=raw.get("glide", 0.35),
+            pause_after_ms=raw.get("pause_after_ms", 120),
+        )
+
+
+def _normalize_beats(raw: Any) -> list[GuidedBeat]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[GuidedBeat] = []
+    for item in raw:
+        if isinstance(item, GuidedBeat):
+            if item.speech:
+                out.append(
+                    GuidedBeat(
+                        speech=item.speech,
+                        x=item.x,
+                        y=item.y,
+                        box=item.box,
+                        label=item.label,
+                        annotations=[dict(a) for a in item.annotations],
+                        glide=item.glide,
+                        pause_after_ms=item.pause_after_ms,
+                    )
+                )
+        elif isinstance(item, dict):
+            parsed = GuidedBeat.from_dict(item)
+            if parsed is not None:
+                out.append(parsed)
+    return out
+
+
 @dataclass
 class GuidedStep:
-    """Single synchronized visual + optional click + voice teaching step (V1 & V2 compatible)."""
+    """Single synchronized visual + optional click + voice teaching step (V1, V2 & V3 compatible)."""
 
     x: float
     y: float
@@ -626,6 +836,14 @@ class GuidedStep:
     check_question: Optional[dict[str, Any]] = None
     anchor: Optional[dict[str, Any]] = None
     wait_for_user: bool = False
+    # V3 Sync, Mentor & Study Mode fields (all optional & backward-compatible)
+    beats: list[GuidedBeat] = field(default_factory=list)
+    annotations: list[dict[str, Any]] = field(default_factory=list)
+    concept_id: str = ""
+    pillar: str = ""
+    memory_trick: str = ""
+    challenge_mode: str = ""
+    feynman_check: Optional[dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         self.click = _parse_bool(self.click, default=False)
@@ -683,6 +901,15 @@ class GuidedStep:
         self.anchor = _normalize_anchor(self.anchor)
         self.wait_for_user = _parse_bool(self.wait_for_user, default=False)
 
+        self.beats = _normalize_beats(self.beats)
+        self.annotations = _normalize_annotations(self.annotations)
+        self.concept_id = _sanitize_text(self.concept_id, 64)
+        self.pillar = _sanitize_text(self.pillar, 64)
+        self.memory_trick = _sanitize_text(self.memory_trick, MAX_LABEL_CHARS)
+        raw_cm = _sanitize_text(self.challenge_mode, 24).lower()
+        self.challenge_mode = "predict" if raw_cm == "predict" else ""
+        self.feynman_check = _normalize_feynman_check(self.feynman_check)
+
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> Optional[GuidedStep]:
         """Validate and construct a `GuidedStep` from a raw dict; returns `None` if invalid."""
@@ -731,6 +958,13 @@ class GuidedStep:
             check_question=raw.get("check_question"),
             anchor=raw.get("anchor"),
             wait_for_user=_parse_bool(raw.get("wait_for_user"), default=False),
+            beats=raw.get("beats") or [],
+            annotations=raw.get("annotations") or [],
+            concept_id="" if raw.get("concept_id") is None else str(raw.get("concept_id")),
+            pillar="" if raw.get("pillar") is None else str(raw.get("pillar")),
+            memory_trick="" if raw.get("memory_trick") is None else str(raw.get("memory_trick")),
+            challenge_mode="" if raw.get("challenge_mode") is None else str(raw.get("challenge_mode")),
+            feynman_check=raw.get("feynman_check"),
         )
 
 
@@ -769,6 +1003,13 @@ def normalize_guided_steps(steps: Sequence[GuidedStep | dict[str, Any]]) -> list
                     check_question=dict(item.check_question) if item.check_question else None,
                     anchor=dict(item.anchor) if item.anchor else None,
                     wait_for_user=item.wait_for_user,
+                    beats=list(item.beats),
+                    annotations=[dict(a) for a in item.annotations],
+                    concept_id=item.concept_id,
+                    pillar=item.pillar,
+                    memory_trick=item.memory_trick,
+                    challenge_mode=item.challenge_mode,
+                    feynman_check=dict(item.feynman_check) if item.feynman_check else None,
                 )
             )
         elif isinstance(item, dict):
@@ -780,6 +1021,299 @@ def normalize_guided_steps(steps: Sequence[GuidedStep | dict[str, Any]]) -> list
                 parsed.id = f"step_{len(normalized) + 1}"
             normalized.append(parsed)
     return normalized
+
+
+class AudioPrefetchCache:
+    """MLX-safe bounded 4-slot LRU PCM cache with post-synthesis idle-window background prefetching.
+
+    NEVER overlaps background synthesis with foreground `tts_engine` synthesis:
+    - Foreground calls `mark_foreground_start()` before synthesizing, which sets `prefetch_cancel`
+      and waits for any in-flight background synthesis to release the TTS lock.
+    - The instant foreground synthesis finishes (`StopIteration` / return), foreground calls
+      `mark_foreground_synthesis_done(jobs)` to populate the cache while audio plays out.
+    """
+
+    def __init__(
+        self,
+        tts_engine: Any,
+        *,
+        max_slots: int = DEFAULT_PREFETCH_MAX_SLOTS,
+        max_bytes: int = DEFAULT_PREFETCH_MAX_BYTES,
+        idle_delay_s: float = DEFAULT_PREFETCH_IDLE_DELAY_S,
+    ) -> None:
+        self.tts_engine = tts_engine
+        self.max_slots = max(1, int(max_slots))
+        self.max_bytes = max(65536, int(max_bytes))
+        self.idle_delay_s = max(0.0, float(idle_delay_s))
+
+        self.prefetch_cancel = threading.Event()
+        self._lock = threading.Lock()
+        self._cache: "collections.OrderedDict[tuple[str, str, int], tuple[np.ndarray, int]]" = (
+            collections.OrderedDict()
+        )
+        self._cached_bytes: int = 0
+        self._foreground_active = threading.Event()
+        self._bg_synthesizing = threading.Event()
+        self._bg_idle = threading.Event()
+        self._bg_idle.set()
+        self._work_cond = threading.Condition()
+        self._pending_jobs: list[tuple[tuple[str, str, int], str]] = []
+        self._generation: int = 0
+        self._closed: bool = False
+        self._worker_stop: bool = False
+        self._worker: Optional[threading.Thread] = None
+
+        self.hits: int = 0
+        self.misses: int = 0
+        self.prefetched: int = 0
+
+    @property
+    def is_synthesizing(self) -> bool:
+        return self._bg_synthesizing.is_set()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._cache)
+
+    def get(self, key: tuple[str, str, int]) -> Optional[tuple[np.ndarray, int]]:
+        with self._lock:
+            val = self._cache.get(key)
+            if val is not None:
+                self._cache.move_to_end(key)
+                self.hits += 1
+                return val
+            self.misses += 1
+            return None
+
+    def put(self, key: tuple[str, str, int], pcm: np.ndarray, sample_rate: int) -> bool:
+        arr = np.ascontiguousarray(np.asarray(pcm, dtype=np.float32).reshape(-1))
+        if arr.size == 0 or arr.nbytes > self.max_bytes:
+            return False
+        sr = max(1, int(sample_rate))
+        with self._lock:
+            prev = self._cache.pop(key, None)
+            if prev is not None:
+                self._cached_bytes -= prev[0].nbytes
+            self._cache[key] = (arr, sr)
+            self._cached_bytes += arr.nbytes
+            while (len(self._cache) > self.max_slots or self._cached_bytes > self.max_bytes) and len(
+                self._cache
+            ) > 1:
+                _, evicted = self._cache.popitem(last=False)
+                self._cached_bytes -= evicted[0].nbytes
+            return True
+
+    def clear(self) -> None:
+        with self._lock:
+            self._cache.clear()
+            self._cached_bytes = 0
+
+    def _ensure_worker_locked(self) -> None:
+        if (self._worker is not None and self._worker.is_alive()) or self._closed:
+            return
+        self._worker_stop = False
+        t = threading.Thread(
+            target=self._worker_loop,
+            name="perla-audio-prefetch",
+            daemon=True,
+        )
+        self._worker = t
+        t.start()
+
+    def mark_foreground_start(self, *, timeout: float = 2.0) -> None:
+        """Mark foreground synthesis active and preempt any running background prefetch."""
+        self._foreground_active.set()
+        self.cancel_and_wait(timeout=timeout)
+
+    def mark_foreground_ended_without_schedule(self) -> None:
+        """Clear foreground active flag on abort/error without starting new prefetch."""
+        self._foreground_active.clear()
+
+    def mark_foreground_synthesis_done(
+        self,
+        jobs: Sequence[tuple[tuple[str, str, int], str]],
+    ) -> None:
+        """Signal that foreground synthesis finished; schedule idle-window prefetch jobs."""
+        self._foreground_active.clear()
+        self.schedule(jobs)
+
+    def schedule(self, jobs: Sequence[tuple[tuple[str, str, int], str]]) -> None:
+        if self._closed or self.tts_engine is None:
+            return
+        filtered: list[tuple[tuple[str, str, int], str]] = []
+        with self._lock:
+            for key, text in jobs:
+                cleaned = (text or "").strip()
+                if cleaned and key not in self._cache:
+                    filtered.append((key, cleaned))
+        if not filtered:
+            return
+        with self._work_cond:
+            if self._closed:
+                return
+            self.prefetch_cancel.clear()
+            self._generation += 1
+            self._pending_jobs = filtered
+            self._ensure_worker_locked()
+            self._work_cond.notify_all()
+
+    def cancel(self) -> None:
+        """Immediately signal background prefetcher to stop and drop queued jobs."""
+        self.prefetch_cancel.set()
+        with self._work_cond:
+            self._generation += 1
+            self._pending_jobs.clear()
+            self._work_cond.notify_all()
+
+    def cancel_and_wait(self, *, timeout: float = 2.0) -> bool:
+        """Cancel background prefetch and wait until TTS engine is idle."""
+        self.cancel()
+        return self._bg_idle.wait(timeout=max(0.05, float(timeout)))
+
+    def stop_worker(self, *, timeout: float = 1.0) -> None:
+        """Cancel pending prefetch and cleanly stop/join the worker thread (respawnable later)."""
+        self.prefetch_cancel.set()
+        with self._work_cond:
+            self._worker_stop = True
+            self._generation += 1
+            self._pending_jobs.clear()
+            worker = self._worker
+            self._worker = None
+            self._work_cond.notify_all()
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=max(0.05, float(timeout)))
+
+    def close(self, *, timeout: float = 1.0) -> None:
+        with self._work_cond:
+            self._closed = True
+        self.stop_worker(timeout=timeout)
+
+    def _synthesize_to_pcm(
+        self,
+        text: str,
+        *,
+        cancel_event: threading.Event,
+    ) -> Optional[tuple[np.ndarray, int]]:
+        tts = self.tts_engine
+        if tts is None or cancel_event.is_set():
+            return None
+        try:
+            if hasattr(tts, "synthesize_stream"):
+                synth_stream = tts.synthesize_stream
+                chunks = (
+                    synth_stream(text, cancel_event=cancel_event)
+                    if _accepts_kwarg(synth_stream, "cancel_event")
+                    else synth_stream(text)
+                )
+                parts: list[np.ndarray] = []
+                sr = 24000
+                total_bytes = 0
+                try:
+                    for item in chunks:
+                        if cancel_event.is_set() or self._foreground_active.is_set():
+                            return None
+                        if isinstance(item, tuple) and len(item) >= 2:
+                            arr = np.asarray(item[0], dtype=np.float32).reshape(-1)
+                            sr = max(1, int(item[1]))
+                        else:
+                            arr = np.asarray(item, dtype=np.float32).reshape(-1)
+                        if arr.size > 0:
+                            total_bytes += arr.nbytes
+                            if total_bytes > self.max_bytes:
+                                return None
+                            parts.append(arr)
+                finally:
+                    if hasattr(chunks, "close"):
+                        try:
+                            chunks.close()
+                        except Exception:
+                            pass
+                if cancel_event.is_set() or self._foreground_active.is_set() or not parts:
+                    return None
+                pcm = parts[0] if len(parts) == 1 else np.concatenate(parts)
+                return (np.ascontiguousarray(pcm, dtype=np.float32), sr)
+
+            if hasattr(tts, "synthesize"):
+                synth = tts.synthesize
+                out = (
+                    synth(text, cancel_event=cancel_event)
+                    if _accepts_kwarg(synth, "cancel_event")
+                    else synth(text)
+                )
+                if cancel_event.is_set() or self._foreground_active.is_set():
+                    return None
+                if isinstance(out, tuple) and len(out) >= 2:
+                    pcm_arr = np.asarray(out[0], dtype=np.float32).reshape(-1)
+                    sr = max(1, int(out[1]))
+                else:
+                    pcm_arr = np.asarray(out, dtype=np.float32).reshape(-1)
+                    sr = 24000
+                if pcm_arr.size == 0 or pcm_arr.nbytes > self.max_bytes:
+                    return None
+                return (np.ascontiguousarray(pcm_arr, dtype=np.float32), sr)
+        except Exception as exc:
+            logger.debug("Speculative audio prefetch skipped: %s", exc)
+        return None
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._work_cond:
+                while (
+                    not self._closed
+                    and not self._worker_stop
+                    and (
+                        not self._pending_jobs
+                        or self._foreground_active.is_set()
+                        or self.prefetch_cancel.is_set()
+                    )
+                ):
+                    self._work_cond.wait(timeout=0.2)
+                if self._closed or self._worker_stop:
+                    return
+                gen = self._generation
+                jobs = list(self._pending_jobs)
+                self._pending_jobs.clear()
+
+            if self.idle_delay_s > 0.0:
+                if self.prefetch_cancel.wait(self.idle_delay_s):
+                    continue
+                if (
+                    self._closed
+                    or self._worker_stop
+                    or self._foreground_active.is_set()
+                    or gen != self._generation
+                ):
+                    continue
+
+            for key, text in jobs:
+                if (
+                    self._closed
+                    or self._worker_stop
+                    or self.prefetch_cancel.is_set()
+                    or self._foreground_active.is_set()
+                    or gen != self._generation
+                ):
+                    break
+                with self._lock:
+                    if key in self._cache:
+                        continue
+                self._bg_idle.clear()
+                self._bg_synthesizing.set()
+                try:
+                    res = self._synthesize_to_pcm(text, cancel_event=self.prefetch_cancel)
+                finally:
+                    self._bg_synthesizing.clear()
+                    self._bg_idle.set()
+
+                if (
+                    res is not None
+                    and not self.prefetch_cancel.is_set()
+                    and not self._foreground_active.is_set()
+                    and gen == self._generation
+                ):
+                    pcm, sr = res
+                    if self.put(key, pcm, sr):
+                        self.prefetched += 1
 
 
 @dataclass
@@ -848,6 +1382,11 @@ def write_active_tour_context(
     box: Optional[tuple[float, float]] = None,
     paused: bool = False,
     explain_depth: int = 0,
+    beat_index: int = 0,
+    beat_speech: str = "",
+    concept_id: str = "",
+    lesson_topic: str = "",
+    doubt_mode: bool = False,
 ) -> None:
     """Atomically write active guided tour step context JSON for `live_pty.py` / Hold ⌥Space."""
     if not active:
@@ -872,6 +1411,11 @@ def write_active_tour_context(
         "box": list(box) if box is not None else None,
         "paused": bool(paused),
         "explain_depth": int(explain_depth),
+        "beat_index": int(beat_index),
+        "beat_speech": beat_speech,
+        "concept_id": concept_id,
+        "lesson_topic": lesson_topic,
+        "doubt_mode": bool(doubt_mode),
         "updated_at": round(time.time(), 3),
     }
     _atomic_write_json(context_file, payload)
@@ -975,6 +1519,20 @@ class GuidedTeachingRunner:
         show_ask: bool = False,
         context_file: Optional[str | Path] = None,
         window_bounds_fn: Optional[Callable[[int], Optional[tuple[float, float, float, float]]]] = None,
+        # V3 Sync, Prefetch, Mentor & Adaptive Pacing options
+        lesson_id: str = "",
+        lesson_topic: str = "",
+        lesson_url: str = "",
+        lesson_app_name: str = "",
+        mentor_store: Optional[Any] = None,
+        mentor_vault_sync: Optional[Any] = None,
+        handoff_file: Optional[str | Path] = None,
+        anchor_tracker: Optional[Any] = None,
+        on_feynman_capture: Optional[
+            Callable[[int, GuidedStep, dict[str, Any]], Optional[dict[str, Any]]]
+        ] = None,
+        enable_prefetch: bool = True,
+        prefetch_idle_delay_s: float = DEFAULT_PREFETCH_IDLE_DELAY_S,
     ) -> None:
         self._owns_pointer = pointer is None
         self.pointer: PerlaPointerOverlay = pointer if pointer is not None else PerlaPointerOverlay()
@@ -1019,14 +1577,73 @@ class GuidedTeachingRunner:
         else:
             self._window_bounds_fn = None
 
+        # V3 Unified Study Sync options
+        self.lesson_id = _sanitize_text(lesson_id, 96)
+        self.lesson_topic = _sanitize_text(lesson_topic, 160)
+        self.lesson_url = _sanitize_text(lesson_url, 512)
+        self.lesson_app_name = _sanitize_text(lesson_app_name, 96)
+        self.mentor_store = mentor_store
+        self.mentor_vault_sync = mentor_vault_sync
+        self.handoff_file = Path(handoff_file).expanduser() if handoff_file is not None else None
+        self.anchor_tracker = anchor_tracker
+        self.on_feynman_capture = on_feynman_capture
+        self.enable_prefetch = bool(enable_prefetch)
+        can_prefetch = (
+            self.enable_prefetch
+            and self.tts_engine is not None
+            and (
+                hasattr(self.tts_engine, "synthesize_stream")
+                or hasattr(self.tts_engine, "synthesize")
+            )
+            and self.playback is not None
+        )
+        self._prefetch_cache: Optional[AudioPrefetchCache] = (
+            AudioPrefetchCache(
+                self.tts_engine,
+                idle_delay_s=prefetch_idle_delay_s,
+            )
+            if can_prefetch
+            else None
+        )
+
         # Dual-cancel + interactive IPC state
         self._speech_cancel_event = threading.Event()
         self._action_queue: "queue.Queue[dict[str, Any]]" = queue.Queue()
         self._step_lock = threading.Lock()
         self._current_step_index: Optional[int] = None
+        self._current_step_obj: Optional[GuidedStep] = None
+        self._current_total_steps: int = 0
+        self._current_beat_index: int = 0
+        self._current_beat_speech: str = ""
+        self._current_explain_depth: int = 0
+        self._current_live_coords: tuple[Optional[float], Optional[float], Optional[tuple[float, float]]] = (
+            None,
+            None,
+            None,
+        )
+        self._current_annotations: list[dict[str, Any]] = []
         self._pill_lock = threading.Lock()
         self._pill_bounds: Optional[tuple[float, float, float, float]] = None
         self._pill_hovered: bool = False
+
+        # V3 Adaptive CFI pacing, Doubt Mode & Session telemetry
+        self.explain_clicks: int = 0
+        self.prev_rewinds: int = 0
+        self.quiz_wrong_or_doubts: int = 0
+        self.manual_pauses: int = 0
+        self.steps_seen: int = 0
+        self.adaptive_mode: str = "balanced"
+        self.prereq_detour_hint: Optional[dict[str, Any]] = None
+        self._doubt_active = threading.Event()
+        self._doubt_mode_event = self._doubt_active
+        self._doubt_resume_event = threading.Event()
+        self._doubt_resume_event.set()
+        self._doubt_repeat_beat: bool = False
+        self._context_write_lock = threading.Lock()
+        self._session_weak_points: list[str] = []
+        self._logged_deep_explain_steps: set[int] = set()
+        self._steps_snapshot_json: str = ""
+        self._tour_start_ts: float = time.time()
 
         self._last_placed_mouse: Optional[tuple[float, float]] = None
         self._suppress_mouse_override = False
@@ -1053,7 +1670,510 @@ class GuidedTeachingRunner:
         self._set_abort_reason("cancelled")
         self._speech_cancel_event.set()
         self.cancel_event.set()
+        self._doubt_resume_event.set()
+        if self._prefetch_cache is not None:
+            self._prefetch_cache.cancel()
         self._stop_audio_quietly()
+
+    # ------------------------------------------------------------------
+    # V3 Cognitive Friction Index (CFI) & Adaptive Pacing
+    # ------------------------------------------------------------------
+
+    def compute_cognitive_friction_index(self) -> float:
+        """Compute Cognitive Friction Index (0.0..1.0) from per-tour learner struggle signals."""
+        denom = float(max(1, self.steps_seen))
+        explain_rate = min(1.0, self.explain_clicks / denom)
+        prev_rate = min(1.0, self.prev_rewinds / denom)
+        wrong_or_doubt_rate = min(1.0, self.quiz_wrong_or_doubts / denom)
+        pause_rate = min(1.0, self.manual_pauses / denom)
+        cfi = (
+            0.35 * explain_rate
+            + 0.25 * prev_rate
+            + 0.25 * wrong_or_doubt_rate
+            + 0.15 * pause_rate
+        )
+        return round(max(0.0, min(1.0, cfi)), 4)
+
+    def _check_prereq_detour_hint(self, step: Optional[GuidedStep]) -> Optional[dict[str, Any]]:
+        if self.mentor_store is None or step is None or not step.concept_id:
+            return None
+        get_prereqs = getattr(self.mentor_store, "get_prerequisites", None)
+        if not callable(get_prereqs):
+            return None
+        try:
+            prereqs = get_prereqs(step.concept_id) or []
+            for pr in prereqs:
+                if not isinstance(pr, dict):
+                    continue
+                elo = float(pr.get("elo_mastery", 1000.0))
+                if elo < DEFAULT_PREREQ_ELO_THRESHOLD:
+                    return {
+                        "concept_id": str(pr.get("id") or pr.get("concept_id") or ""),
+                        "title": str(pr.get("title") or pr.get("id") or ""),
+                        "elo_mastery": round(elo, 1),
+                    }
+        except Exception as exc:
+            logger.debug("Prerequisite detour lookup failed: %s", exc)
+        return None
+
+    def get_effective_pause_after(
+        self,
+        base_pause: float,
+        step: Optional[GuidedStep] = None,
+    ) -> float:
+        """Adjust `pause_after` based on live Cognitive Friction Index (CFI)."""
+        base = max(0.0, float(base_pause))
+        cfi = self.compute_cognitive_friction_index()
+        if cfi >= DEFAULT_CFI_HIGH_THRESHOLD:
+            self.adaptive_mode = "slow_analogy"
+            hint = self._check_prereq_detour_hint(step)
+            if hint is not None:
+                self.prereq_detour_hint = hint
+            return round(min(MAX_WAIT_S, base + 1.5), 3)
+        if cfi <= DEFAULT_CFI_FLOW_THRESHOLD and self.steps_seen >= 2 and self.quiz_wrong_or_doubts == 0:
+            self.adaptive_mode = "senior_flow"
+            return round(min(base, max(0.5, base - 0.4)), 3)
+        self.adaptive_mode = "balanced"
+        return round(base, 3)
+
+    # ------------------------------------------------------------------
+    # V3 Bidirectional Doubt Mode (in-process voice interrupt / resume)
+    # ------------------------------------------------------------------
+
+    @property
+    def is_in_doubt(self) -> bool:
+        """Return True while the tour is paused inside Bidirectional Doubt Mode."""
+        return self._doubt_active.is_set()
+
+    def doubt_pause(self) -> dict[str, Any]:
+        """Immediately pause active narration & freeze current (step, beat, depth) for a doubt."""
+        self.quiz_wrong_or_doubts += 1
+        self._doubt_active.set()
+        self._doubt_resume_event.clear()
+        self._doubt_repeat_beat = False
+        self._speech_cancel_event.set()
+        if self._prefetch_cache is not None:
+            self._prefetch_cache.cancel()
+        self._stop_audio_quietly()
+
+        with self._step_lock:
+            step_idx = self._current_step_index
+            step_obj = self._current_step_obj
+            total_steps = self._current_total_steps
+            beat_idx = self._current_beat_index
+            beat_speech = self._current_beat_speech
+            depth = self._current_explain_depth
+            lx, ly, lbox = self._current_live_coords
+            active_anns = [dict(a) for a in self._current_annotations]
+
+        concept_id = step_obj.concept_id if step_obj is not None else ""
+        # Switch pointer/pill into amber Doubt Mode immediately
+        update_fn = getattr(self.pointer, "update_pill", None)
+        if callable(update_fn):
+            pill_kw = _filter_supported_kwargs(
+                update_fn,
+                {
+                    "style": "doubt",
+                    "doubt_mode": True,
+                    "paused": True,
+                    "speaking": False,
+                    "auto_advance_s": 0.0,
+                },
+            )
+            try:
+                update_fn(**pill_kw)
+            except Exception as exc:
+                logger.debug("doubt_pause update_pill failed: %s", exc)
+        if step_obj is not None and lx is not None and ly is not None:
+            pt_payload: dict[str, Any] = {
+                "label": format_concise_visual_cue(step_obj.label, beat_speech or step_obj.speech),
+                "badge": step_obj.badge,
+                "duration": 0.0 if self.interactive else STEP_POINTER_DURATION_S,
+                "style": "doubt",
+                "glide": 0.15,
+                "interactive": self.interactive,
+                "paused": True,
+                "speaking": False,
+                "doubt_mode": True,
+                "box": list(lbox) if lbox is not None else None,
+            }
+            if active_anns:
+                pt_payload["annotations"] = active_anns
+            pt_kw = _filter_supported_kwargs(self.pointer.point, pt_payload)
+            try:
+                self.pointer.point(lx, ly, **pt_kw)
+            except Exception as exc:
+                logger.debug("doubt_pause pointer.point failed: %s", exc)
+
+        self._save_context(
+            active=True,
+            step=step_obj,
+            step_index=step_idx,
+            total_steps=total_steps,
+            live_x=lx,
+            live_y=ly,
+            live_box=lbox,
+            paused=True,
+            explain_depth=depth,
+            beat_index=beat_idx,
+            beat_speech=beat_speech,
+            doubt_mode=True,
+        )
+        if step_obj is not None:
+            self._record_mentor_weak_point(
+                step_obj,
+                pattern=f"Doubt raised on {step_obj.label or step_obj.id}",
+                evidence=(beat_speech or step_obj.speech)[:180],
+                severity=2,
+            )
+
+        self._action_queue.put({"action": "doubt_pause"})
+        return {
+            "step_index": step_idx,
+            "beat_index": beat_idx,
+            "explain_depth": depth,
+            "concept_id": concept_id,
+            "beat_speech": beat_speech,
+            "doubt_mode": True,
+        }
+
+    def doubt_resume(self, repeat_last_beat: bool = False) -> None:
+        """Restore teaching style and resume cleanly from the exact interrupted beat."""
+        self._doubt_repeat_beat = bool(repeat_last_beat)
+        self._doubt_active.clear()
+        self._doubt_resume_event.set()
+
+        with self._step_lock:
+            step_idx = self._current_step_index
+            step_obj = self._current_step_obj
+            total_steps = self._current_total_steps
+            beat_idx = self._current_beat_index
+            beat_speech = self._current_beat_speech
+            depth = self._current_explain_depth
+            lx, ly, lbox = self._current_live_coords
+
+        restore_style = step_obj.style if step_obj is not None else "teach"
+        update_fn = getattr(self.pointer, "update_pill", None)
+        if callable(update_fn):
+            pill_kw = _filter_supported_kwargs(
+                update_fn,
+                {
+                    "style": restore_style,
+                    "doubt_mode": False,
+                    "paused": False,
+                },
+            )
+            try:
+                update_fn(**pill_kw)
+            except Exception as exc:
+                logger.debug("doubt_resume update_pill failed: %s", exc)
+        if step_obj is not None:
+            self._save_context(
+                active=True,
+                step=step_obj,
+                step_index=step_idx,
+                total_steps=total_steps,
+                live_x=lx,
+                live_y=ly,
+                live_box=lbox,
+                paused=False,
+                explain_depth=depth,
+                beat_index=beat_idx,
+                beat_speech=beat_speech,
+                doubt_mode=False,
+            )
+
+        self._action_queue.put(
+            {"action": "doubt_resume", "repeat_last_beat": bool(repeat_last_beat)}
+        )
+
+    # ------------------------------------------------------------------
+    # V3 MentorStore, Annotations, Anchor Tracker & Handoff Helpers
+    # ------------------------------------------------------------------
+
+    def _send_annotations(self, annotations: list[dict[str, Any]]) -> None:
+        copied = [dict(a) for a in annotations]
+        with self._step_lock:
+            self._current_annotations = copied
+        fn = getattr(self.pointer, "update_annotations", None)
+        if not callable(fn):
+            return
+        try:
+            fn(list(copied))
+        except Exception as exc:
+            logger.debug("pointer.update_annotations failed: %s", exc)
+
+    def _resolve_mentor_concept_id(self, step: GuidedStep) -> str:
+        raw = (step.concept_id or "").strip()
+        if raw:
+            slug = re.sub(r"[^a-z0-9._-]+", "_", raw.lower()).strip("._-")
+            # Preserve explicit dot-namespaced slugs (e.g. 'db.mvcc_isolation', 'fin.roce_vs_roe')
+            # directly so new lesson concepts don't get hijacked by unrelated FTS fallback matches.
+            if re.match(r"^[a-z]{2,12}\.[a-z0-9_]{2,48}$", slug):
+                return slug
+            if self.mentor_store is not None:
+                resolver = getattr(self.mentor_store, "resolve_concept_id", None)
+                if callable(resolver):
+                    try:
+                        resolved, _mode = resolver(raw, step.label or step.speech[:80])
+                        if resolved:
+                            return str(resolved)
+                    except Exception:
+                        pass
+            if slug and len(slug) >= 2:
+                return slug
+        base = re.sub(r"[^a-z0-9_]+", "_", (step.id or step.label or "step").lower()).strip("_")
+        return f"tour.{base or 'concept'}"
+
+    def _ensure_mentor_card_for_step(self, step: GuidedStep) -> tuple[Optional[int], str]:
+        cid = self._resolve_mentor_concept_id(step)
+        if self.mentor_store is None:
+            return None, cid
+        try:
+            list_cards = getattr(self.mentor_store, "list_cards", None)
+            if callable(list_cards):
+                existing = list_cards(concept_id=cid)
+                if existing:
+                    return int(existing[0]["id"]), cid
+            create_card = getattr(self.mentor_store, "create_card", None)
+            if callable(create_card):
+                q_prompt = (
+                    step.check_question["question"]
+                    if step.check_question and step.check_question.get("question")
+                    else (step.label or step.speech[:140] or f"Explain {cid}")
+                )
+                mental_model = step.memory_trick or step.label or step.speech[:160] or cid
+                created = create_card(
+                    concept_id=cid,
+                    prompt=q_prompt,
+                    expected_points=[mental_model],
+                    mental_model=mental_model,
+                    memory_trick=step.memory_trick,
+                    source="study",
+                )
+                return int(created["id"]), cid
+        except Exception as exc:
+            logger.warning("MentorStore card ensure failed for %s: %s", cid, exc)
+        return None, cid
+
+    def _record_mentor_weak_point(
+        self,
+        step: GuidedStep,
+        *,
+        pattern: str,
+        evidence: str = "",
+        severity: int = 2,
+    ) -> None:
+        clean_pat = _sanitize_text(pattern, 200)
+        if clean_pat and clean_pat not in self._session_weak_points:
+            self._session_weak_points.append(clean_pat)
+        if self.mentor_store is None:
+            return
+        log_wp = getattr(self.mentor_store, "log_weak_point", None)
+        if not callable(log_wp):
+            return
+        cid = self._resolve_mentor_concept_id(step)
+        try:
+            log_wp(
+                cid,
+                clean_pat or f"Struggle on {step.label or step.id}",
+                evidence=_sanitize_text(evidence, 240),
+                severity=severity,
+                create_card=True,
+            )
+        except Exception as exc:
+            logger.warning("MentorStore.log_weak_point failed: %s", exc)
+
+    def _record_mentor_quiz_review(
+        self,
+        step: GuidedStep,
+        *,
+        is_correct: bool,
+        depth: int,
+        quiz_state: dict[str, Any],
+        choice_index: int,
+    ) -> None:
+        options = quiz_state.get("options") or []
+        selected_opt = str(options[choice_index]) if 0 <= choice_index < len(options) else ""
+        correct_idx = int(quiz_state.get("correct_index", 0))
+        correct_opt = str(options[correct_idx]) if 0 <= correct_idx < len(options) else ""
+        if self.mentor_store is not None:
+            card_id, _cid = self._ensure_mentor_card_for_step(step)
+            record_fn = getattr(self.mentor_store, "record_review", None)
+            if card_id is not None and callable(record_fn):
+                rating = 3 if is_correct else 1
+                try:
+                    record_fn(
+                        card_id,
+                        rating,
+                        channel="visual_tour",
+                        hints_used=depth,
+                        user_answer_brief=selected_opt,
+                        error_pattern="" if is_correct else f"Chose '{selected_opt}' instead of '{correct_opt}'",
+                    )
+                except Exception as exc:
+                    logger.warning("MentorStore.record_review failed: %s", exc)
+        if not is_correct:
+            self._record_mentor_weak_point(
+                step,
+                pattern=f"Quiz miss: {quiz_state.get('question', step.label or step.id)}",
+                evidence=f"Chose '{selected_opt}' instead of '{correct_opt}'",
+                severity=2,
+            )
+
+    def _save_mentor_lesson_checkpoint(
+        self,
+        *,
+        step_index: int,
+        beat_index: int,
+        explain_depth: int,
+        completed: bool,
+        fallback_topic: str = "",
+    ) -> None:
+        if self.mentor_store is None:
+            return
+        save_fn = getattr(self.mentor_store, "save_lesson_checkpoint", None)
+        if not callable(save_fn):
+            return
+        lid = self.lesson_id or f"lesson_{int(self._tour_start_ts)}"
+        topic = self.lesson_topic or fallback_topic or lid
+        try:
+            save_fn(
+                lid,
+                topic=topic,
+                app_name=self.lesson_app_name,
+                url=self.lesson_url,
+                steps_json=self._steps_snapshot_json,
+                step_index=step_index,
+                beat_index=beat_index,
+                explain_depth=explain_depth,
+                cognitive_load_score=self.compute_cognitive_friction_index(),
+                completed=completed,
+            )
+        except Exception as exc:
+            logger.warning("MentorStore.save_lesson_checkpoint failed: %s", exc)
+
+    def _write_study_handoff_and_sync(
+        self,
+        normalized: list[GuidedStep],
+        result: Optional[GuidedTourResult],
+    ) -> None:
+        if self.handoff_file is not None and normalized:
+            topic = self.lesson_topic or normalized[0].badge or self.lesson_id or "Visual Lesson"
+            completed_steps = result.completed_steps if result is not None else 0
+            total_steps = result.total_steps if result is not None else len(normalized)
+            reason = result.reason if result is not None else "interrupted"
+            cfi = self.compute_cognitive_friction_index()
+            concepts = [
+                s.concept_id or s.label or s.id
+                for s in normalized[: max(1, completed_steps or 1)]
+                if (s.concept_id or s.label or s.id)
+            ]
+            tricks = [s.memory_trick for s in normalized if s.memory_trick]
+            trick_line = " | ".join(tricks[:3]) if tricks else "Active recall + visual anchoring"
+            weak_line = (
+                "; ".join(self._session_weak_points[:4])
+                if self._session_weak_points
+                else "None — solid mastery!"
+            )
+            lines = [
+                f"# Perla Study Recap — {topic}",
+                f"- **Progress:** {completed_steps}/{total_steps} steps ({reason}) · Mode: {self.adaptive_mode} (CFI {cfi:.2f})",
+                f"- **Concepts:** {', '.join(concepts[:6])}",
+                f"- **Yaad Rakhne Ka Trick:** {trick_line}",
+                f"- **Weak Points / Next Drill:** {weak_line}",
+            ]
+            try:
+                target = self.handoff_file
+                target.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.")
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write("\n".join(lines) + "\n")
+                    os.replace(str(tmp_path), str(target))
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+            except Exception as exc:
+                logger.warning("Failed to write handoff recap %s: %s", self.handoff_file, exc)
+
+        if self.mentor_vault_sync is not None:
+            sync_fn = getattr(self.mentor_vault_sync, "sync_all", None)
+            if callable(sync_fn):
+                try:
+                    sync_fn()
+                except Exception as exc:
+                    logger.warning("MentorVaultSync.sync_all failed: %s", exc)
+
+    def _resolve_step_target(
+        self,
+        step: GuidedStep,
+    ) -> tuple[float, float, Optional[tuple[float, float]], Optional[dict[str, Any]]]:
+        """Resolve live `(x, y, box)` via `anchor_tracker` (if provided) or `window_bounds_fn`.
+
+        Returns `(live_x, live_y, live_box, mismatch_info)` where `mismatch_info` is non-None
+        when `anchor_tracker` detects `status in ('tab_switched', 'app_switched')`.
+        """
+        if self.anchor_tracker is not None and callable(getattr(self.anchor_tracker, "resolve", None)):
+            try:
+                res = self.anchor_tracker.resolve(
+                    step.anchor,
+                    fallback_x=step.x,
+                    fallback_y=step.y,
+                    fallback_box=step.box,
+                )
+                status = str(getattr(res, "status", "") or "").strip().lower()
+                if status in ("tab_switched", "app_switched"):
+                    mismatch = {
+                        "status": status,
+                        "app": str(getattr(res, "tab_mismatch_app", "") or ""),
+                        "url": str(getattr(res, "tab_mismatch_url", "") or ""),
+                    }
+                    return (step.x, step.y, step.box, mismatch)
+                rx = _validate_coord(getattr(res, "x", step.x))
+                ry = _validate_coord(getattr(res, "y", step.y))
+                rbox = _normalize_box(getattr(res, "box", step.box))
+                return (
+                    round(rx, 2) if rx is not None else step.x,
+                    round(ry, 2) if ry is not None else step.y,
+                    rbox if rbox is not None else step.box,
+                    None,
+                )
+            except Exception as exc:
+                logger.debug("anchor_tracker.resolve failed: %s", exc)
+        lx, ly, lbox = resolve_step_coordinates(step, self._window_bounds_fn)
+        return (lx, ly, lbox, None)
+
+    def _build_prefetch_jobs(
+        self,
+        normalized: list[GuidedStep],
+        idx: int,
+        *,
+        current_depth: int = 0,
+    ) -> list[tuple[tuple[str, str, int], str]]:
+        """Build priority-ordered speculative prefetch jobs for the post-synthesis idle window."""
+        jobs: list[tuple[tuple[str, str, int], str]] = []
+        if 0 <= idx < len(normalized):
+            cur = normalized[idx]
+            # Priority 1: Next explain layer (`explain_layers[0]` at depth 0)
+            if current_depth < len(cur.explain_layers):
+                jobs.append(((cur.id, "explain", current_depth + 1), cur.explain_layers[current_depth]))
+            # Priority 2: Next step's speech (or first beat)
+            if idx + 1 < len(normalized):
+                nxt = normalized[idx + 1]
+                if nxt.beats:
+                    jobs.append(((nxt.id, "beat", 0), nxt.beats[0].speech))
+                elif nxt.speech:
+                    jobs.append(((nxt.id, "speech", 0), nxt.speech))
+            # Priority 3: Micro-quiz feedback clips
+            if cur.check_question:
+                fc = cur.check_question.get("feedback_correct") or ""
+                fw = cur.check_question.get("feedback_wrong") or ""
+                if fc:
+                    jobs.append(((cur.id, "quiz_correct", 0), str(fc)))
+                if fw:
+                    jobs.append(((cur.id, "quiz_wrong", 0), str(fw)))
+        return jobs
 
     def _stop_audio_quietly(self) -> None:
         if self.playback is not None and hasattr(self.playback, "stop"):
@@ -1103,7 +2223,17 @@ class GuidedTeachingRunner:
             self._stop_audio_quietly()
             return
 
-        if action in ("next", "prev", "explain", "pause", "resume", "ask", "quiz_answer"):
+        if action in (
+            "next",
+            "prev",
+            "explain",
+            "pause",
+            "resume",
+            "ask",
+            "quiz_answer",
+            "feynman_done",
+            "reveal",
+        ):
             raw_step = payload.get("step_index")
             if raw_step is not None and not isinstance(raw_step, bool):
                 try:
@@ -1318,10 +2448,38 @@ class GuidedTeachingRunner:
         *,
         step_cancel: threading.Event,
         step_label: str = "",
+        cache_key: Optional[tuple[str, str, int]] = None,
+        prefetch_jobs: Optional[list[tuple[tuple[str, str, int], str]]] = None,
     ) -> bool:
         """Synthesize and play `text` using `self.tts_engine` + `self.playback`, passing `step_cancel`."""
         tts = self.tts_engine
         pb = self.playback
+        pcache = self._prefetch_cache
+
+        # 0. Check MLX-safe speculative prefetch cache for 0ms synthesis latency hit
+        if pcache is not None and pb is not None:
+            if cache_key is not None:
+                cached = pcache.get(cache_key)
+                if cached is not None:
+                    pcm, sr = cached
+                    if prefetch_jobs:
+                        pcache.mark_foreground_synthesis_done(prefetch_jobs)
+                    if hasattr(pb, "play_pcm_stream"):
+                        play_stream = pb.play_pcm_stream
+                        res = (
+                            play_stream(iter([(pcm, sr)]), cancel_event=step_cancel)
+                            if _accepts_kwarg(play_stream, "cancel_event")
+                            else play_stream(iter([(pcm, sr)]))
+                        )
+                        if step_cancel.is_set() or self.cancel_event.is_set() or res is False:
+                            return False
+                        return True
+                    return self._play_samples(pcm, sr, step_cancel=step_cancel)
+            # Cache miss OR unkeyed foreground synthesis (`cache_key is None`):
+            # ALWAYS preempt any active background prefetch BEFORE touching TTS engine!
+            pcache.mark_foreground_start()
+
+        synthesis_scheduled = False
         try:
             # 1. Streaming TTS + streaming PCM playback (Qwen3 / Edge + AudioPlayback)
             if (
@@ -1330,11 +2488,36 @@ class GuidedTeachingRunner:
                 and hasattr(pb, "play_pcm_stream")
             ):
                 synth_stream = tts.synthesize_stream
-                chunks = (
+                raw_chunks = (
                     synth_stream(text, cancel_event=step_cancel)
                     if _accepts_kwarg(synth_stream, "cancel_event")
                     else synth_stream(text)
                 )
+
+                def _monitored_chunks() -> Any:
+                    nonlocal synthesis_scheduled
+                    try:
+                        for item in raw_chunks:
+                            yield item
+                    finally:
+                        if hasattr(raw_chunks, "close"):
+                            try:
+                                raw_chunks.close()
+                            except Exception:
+                                pass
+                    # Foreground synthesis finished cleanly -> trigger idle-window prefetch!
+                    if (
+                        pcache is not None
+                        and not step_cancel.is_set()
+                        and not self.cancel_event.is_set()
+                    ):
+                        synthesis_scheduled = True
+                        if prefetch_jobs:
+                            pcache.mark_foreground_synthesis_done(prefetch_jobs)
+                        else:
+                            pcache.mark_foreground_ended_without_schedule()
+
+                chunks = _monitored_chunks() if pcache is not None else raw_chunks
                 play_stream = pb.play_pcm_stream
                 res = (
                     play_stream(chunks, cancel_event=step_cancel)
@@ -1355,6 +2538,12 @@ class GuidedTeachingRunner:
                 )
                 if step_cancel.is_set() or self.cancel_event.is_set():
                     return False
+                if pcache is not None:
+                    synthesis_scheduled = True
+                    if prefetch_jobs:
+                        pcache.mark_foreground_synthesis_done(prefetch_jobs)
+                    else:
+                        pcache.mark_foreground_ended_without_schedule()
                 if isinstance(out, tuple) and len(out) >= 2:
                     samples, sr = out[0], int(out[1])
                 else:
@@ -1382,6 +2571,12 @@ class GuidedTeachingRunner:
                         parts.append(arr.reshape(-1))
                 if step_cancel.is_set() or self.cancel_event.is_set():
                     return False
+                if pcache is not None:
+                    synthesis_scheduled = True
+                    if prefetch_jobs:
+                        pcache.mark_foreground_synthesis_done(prefetch_jobs)
+                    else:
+                        pcache.mark_foreground_ended_without_schedule()
                 if parts:
                     combined = parts[0] if len(parts) == 1 else np.concatenate(parts)
                     return self._play_samples(combined, sr, step_cancel=step_cancel)
@@ -1401,6 +2596,9 @@ class GuidedTeachingRunner:
         except Exception as exc:
             logger.warning("Guided tour speech failed on step (%s): %s", step_label or "step", exc)
             return not (step_cancel.is_set() or self.cancel_event.is_set())
+        finally:
+            if pcache is not None and not synthesis_scheduled:
+                pcache.mark_foreground_ended_without_schedule()
 
         return not (step_cancel.is_set() or self.cancel_event.is_set())
 
@@ -1469,7 +2667,14 @@ class GuidedTeachingRunner:
             if monitor_thread is not None:
                 monitor_thread.join(timeout=0.5)
 
-    def _speak_text_interactive(self, text: str, *, step_label: str = "") -> str:
+    def _speak_text_interactive(
+        self,
+        text: str,
+        *,
+        step_label: str = "",
+        cache_key: Optional[tuple[str, str, int]] = None,
+        prefetch_jobs: Optional[list[tuple[tuple[str, str, int], str]]] = None,
+    ) -> str:
         """Speak `text` in interactive mode with dual-cancel (`cancel_event` vs `_speech_cancel_event`).
 
         Returns `'completed'`, `'speech_barged'`, or `'tour_cancelled'`.
@@ -1513,6 +2718,8 @@ class GuidedTeachingRunner:
                 cleaned,
                 step_cancel=self._speech_cancel_event,
                 step_label=step_label,
+                cache_key=cache_key,
+                prefetch_jobs=prefetch_jobs,
             )
             if self.cancel_event.is_set():
                 return "tour_cancelled"
@@ -1522,6 +2729,419 @@ class GuidedTeachingRunner:
         finally:
             watcher_stop.set()
             watcher.join(timeout=0.3)
+
+    def _apply_beat_visuals(
+        self,
+        step: GuidedStep,
+        *,
+        idx: int,
+        beat_idx: int,
+        beat: GuidedBeat,
+        total_steps: int,
+        live_x: float,
+        live_y: float,
+        live_box: Optional[tuple[float, float]],
+        depth: int,
+        paused: bool,
+        quiz_state: Optional[dict[str, Any]],
+        base_annotations: list[dict[str, Any]],
+    ) -> None:
+        bx = beat.x if beat.x is not None else live_x
+        by = beat.y if beat.y is not None else live_y
+        bbox = beat.box if beat.box is not None else live_box
+        beat_label = (
+            beat.label
+            if beat.label is not None and beat.label != ""
+            else format_concise_visual_cue(step.label, beat.speech)
+        )
+        merged_anns = [*base_annotations, *beat.annotations]
+        with self._step_lock:
+            self._current_beat_index = beat_idx
+            self._current_beat_speech = beat.speech
+            self._current_live_coords = (bx, by, bbox)
+            if merged_anns:
+                self._current_annotations = [dict(a) for a in merged_anns]
+
+        if self.interactive:
+            self._point_interactive(
+                step,
+                idx=idx,
+                total_steps=total_steps,
+                live_x=bx,
+                live_y=by,
+                live_box=bbox,
+                speaking=True,
+                paused=paused,
+                depth=depth,
+                label=beat_label,
+                auto_advance_s=0.0,
+                quiz=quiz_state,
+                glide_override=beat.glide,
+                annotations=merged_anns if merged_anns else None,
+            )
+            self._update_pill_interactive(
+                step,
+                idx=idx,
+                total_steps=total_steps,
+                speaking=True,
+                paused=paused,
+                depth=depth,
+                label=beat_label,
+                auto_advance_s=0.0,
+                quiz=quiz_state,
+                highlight_phrase=beat.label or "",
+            )
+        else:
+            pt_payload: dict[str, Any] = {
+                "label": beat_label,
+                "badge": step.badge,
+                "duration": STEP_POINTER_DURATION_S,
+                "style": step.style,
+                "glide": beat.glide,
+                "box": list(bbox) if bbox is not None else None,
+            }
+            if merged_anns:
+                pt_payload["annotations"] = [dict(a) for a in merged_anns]
+            pt_kw = _filter_supported_kwargs(self.pointer.point, pt_payload)
+            self.pointer.point(bx, by, **pt_kw)
+
+        if merged_anns:
+            self._send_annotations(merged_anns)
+
+        self._save_context(
+            active=True,
+            step=step,
+            step_index=idx,
+            total_steps=total_steps,
+            live_x=bx,
+            live_y=by,
+            live_box=bbox,
+            paused=paused,
+            explain_depth=depth,
+            label=beat_label,
+            beat_index=beat_idx,
+            beat_speech=beat.speech,
+            doubt_mode=self._doubt_active.is_set(),
+        )
+
+    def _speak_step_beats(
+        self,
+        step: GuidedStep,
+        *,
+        idx: int,
+        total_steps: int,
+        live_x: float,
+        live_y: float,
+        live_box: Optional[tuple[float, float]],
+        depth: int,
+        paused: bool,
+        quiz_state: Optional[dict[str, Any]],
+        base_annotations: list[dict[str, Any]],
+        normalized: list[GuidedStep],
+        start_beat_idx: int = 0,
+    ) -> str:
+        """Speak sub-step `step.beats` with hardware sample-index marker sync or clean fallback."""
+        beats = step.beats
+        if not beats or start_beat_idx >= len(beats):
+            return "completed"
+
+        step_cancel = self._speech_cancel_event if self.interactive else self.cancel_event
+        tts = self.tts_engine
+        pb = self.playback
+        pcache = self._prefetch_cache
+        prefetch_jobs = self._build_prefetch_jobs(normalized, idx, current_depth=depth)
+
+        # Path A: Hardware-synced `_TurnAudioStream` with sample-index markers
+        begin_turn_fn = getattr(pb, "begin_turn_stream", None) if pb is not None else None
+        if (
+            callable(begin_turn_fn)
+            and tts is not None
+            and (hasattr(tts, "synthesize_stream") or hasattr(tts, "synthesize"))
+        ):
+            turn_stream = None
+            try:
+                turn_stream = (
+                    begin_turn_fn(cancel_event=step_cancel)
+                    if _accepts_kwarg(begin_turn_fn, "cancel_event")
+                    else begin_turn_fn()
+                )
+            except Exception as exc:
+                logger.debug("begin_turn_stream unavailable, falling back to sequential beats: %s", exc)
+                turn_stream = None
+
+            if (
+                turn_stream is not None
+                and hasattr(turn_stream, "schedule_marker")
+                and hasattr(turn_stream, "feed_clause")
+            ):
+                if pcache is not None:
+                    pcache.mark_foreground_start()
+                aborted = False
+                try:
+                    for b_idx in range(start_beat_idx, len(beats)):
+                        if self.cancel_event.is_set() or step_cancel.is_set():
+                            aborted = True
+                            break
+                        beat = beats[b_idx]
+                        pre_shift_ms = min(140.0, float(beat.glide) * 300.0)
+
+                        def _make_reach_cb(
+                            _bi: int = b_idx,
+                            _b: GuidedBeat = beat,
+                        ) -> Callable[[], None]:
+                            def _on_reach() -> None:
+                                if self.cancel_event.is_set() or step_cancel.is_set():
+                                    return
+                                self._apply_beat_visuals(
+                                    step,
+                                    idx=idx,
+                                    beat_idx=_bi,
+                                    beat=_b,
+                                    total_steps=total_steps,
+                                    live_x=live_x,
+                                    live_y=live_y,
+                                    live_box=live_box,
+                                    depth=depth,
+                                    paused=paused,
+                                    quiz_state=quiz_state,
+                                    base_annotations=base_annotations,
+                                )
+
+                            return _on_reach
+
+                        # Build chunk iterator for this beat (checking prefetch cache first)
+                        beat_key = (step.id, "beat", b_idx)
+                        cached = pcache.get(beat_key) if pcache is not None else None
+                        if cached is not None:
+                            chunk_iter: Any = iter([cached])
+                        elif hasattr(tts, "synthesize_stream"):
+                            synth_stream = tts.synthesize_stream
+                            chunk_iter = (
+                                synth_stream(beat.speech, cancel_event=step_cancel)
+                                if _accepts_kwarg(synth_stream, "cancel_event")
+                                else synth_stream(beat.speech)
+                            )
+                        else:
+                            synth = tts.synthesize
+                            out = (
+                                synth(beat.speech, cancel_event=step_cancel)
+                                if _accepts_kwarg(synth, "cancel_event")
+                                else synth(beat.speech)
+                            )
+                            if isinstance(out, tuple) and len(out) >= 2:
+                                chunk_iter = iter([(out[0], int(out[1]))])
+                            else:
+                                chunk_iter = iter([(out, 24000)])
+
+                        prev_pause_ms = (
+                            beats[b_idx - 1].pause_after_ms if b_idx > start_beat_idx else 0
+                        )
+                        feed_kw = _filter_supported_kwargs(
+                            turn_stream.feed_clause,
+                            {
+                                "cancel_event": step_cancel,
+                                "pause_ms": prev_pause_ms,
+                                "on_playback_reach": _make_reach_cb(),
+                                "marker_pre_shift_ms": pre_shift_ms,
+                            },
+                        )
+                        ok = turn_stream.feed_clause(chunk_iter, **feed_kw)
+                        if not ok or self.cancel_event.is_set() or step_cancel.is_set():
+                            aborted = True
+                            break
+
+                    if not aborted and pcache is not None:
+                        if prefetch_jobs:
+                            pcache.mark_foreground_synthesis_done(prefetch_jobs)
+                        else:
+                            pcache.mark_foreground_ended_without_schedule()
+                finally:
+                    if aborted and pcache is not None:
+                        pcache.mark_foreground_ended_without_schedule()
+                    try:
+                        turn_stream.finish(aborted=aborted or self.cancel_event.is_set() or step_cancel.is_set())
+                    except Exception:
+                        pass
+
+                if self.cancel_event.is_set():
+                    return "tour_cancelled"
+                if aborted or step_cancel.is_set():
+                    return "speech_barged"
+                return "completed"
+
+        # Path B: Clean sequential fallback for mock/simple playback or no-TTS mode
+        for b_idx in range(start_beat_idx, len(beats)):
+            if self.cancel_event.is_set():
+                return "tour_cancelled"
+            if self.interactive and (self._speech_cancel_event.is_set() or not self._action_queue.empty()):
+                return "speech_barged"
+            beat = beats[b_idx]
+            self._apply_beat_visuals(
+                step,
+                idx=idx,
+                beat_idx=b_idx,
+                beat=beat,
+                total_steps=total_steps,
+                live_x=live_x,
+                live_y=live_y,
+                live_box=live_box,
+                depth=depth,
+                paused=paused,
+                quiz_state=quiz_state,
+                base_annotations=base_annotations,
+            )
+            is_last_beat = b_idx == (len(beats) - 1)
+            beat_prefetch = prefetch_jobs if is_last_beat else None
+            if self.interactive:
+                res = self._speak_text_interactive(
+                    beat.speech,
+                    step_label=beat.label or step.label,
+                    cache_key=(step.id, "beat", b_idx),
+                    prefetch_jobs=beat_prefetch,
+                )
+                if res != "completed":
+                    return res
+            else:
+                if self.tts_engine is None:
+                    if self._interruptible_wait(self.no_tts_wait_s):
+                        return "tour_cancelled"
+                elif beat.speech:
+                    ok = self._dispatch_tts_playback(
+                        beat.speech,
+                        step_cancel=self.cancel_event,
+                        step_label=beat.label or step.label,
+                        cache_key=(step.id, "beat", b_idx),
+                        prefetch_jobs=beat_prefetch,
+                    )
+                    if not ok:
+                        return "tour_cancelled"
+
+            if not is_last_beat and beat.pause_after_ms > 0:
+                pause_s = beat.pause_after_ms / 1000.0
+                if self.interactive:
+                    wres = self._interactive_wait_for_glide_or_action(pause_s)
+                    if wres == "tour_cancelled":
+                        return "tour_cancelled"
+                    if wres == "action":
+                        return "speech_barged"
+                else:
+                    if self._interruptible_wait(pause_s):
+                        return "tour_cancelled"
+
+        return "completed"
+
+    def _run_feynman_checkin(
+        self,
+        step: GuidedStep,
+        *,
+        idx: int,
+        total_steps: int,
+        depth: int,
+        current_label: str,
+        quiz_state: Optional[dict[str, Any]],
+    ) -> str:
+        """Run a Voice Feynman Check-In after a step, restoring the pill cleanly afterward."""
+        cfg = step.feynman_check
+        if not cfg:
+            return "completed"
+        duration_s = float(cfg.get("duration_s", 25.0))
+        prompt = str(cfg.get("prompt") or "Explain this concept in your own words!")
+        self._update_pill_interactive(
+            step,
+            idx=idx,
+            total_steps=total_steps,
+            speaking=False,
+            paused=False,
+            depth=depth,
+            label=prompt,
+            auto_advance_s=0.0,
+            quiz=quiz_state,
+            feynman_mode=True,
+            feynman_remaining_s=duration_s,
+        )
+        try:
+            if self.on_feynman_capture is not None:
+                try:
+                    eval_res = self.on_feynman_capture(idx, step, dict(cfg))
+                except Exception as exc:
+                    logger.warning("on_feynman_capture failed on step %d: %s", idx, exc)
+                    eval_res = None
+                if isinstance(eval_res, dict):
+                    raw_rating = eval_res.get("rating")
+                    if isinstance(raw_rating, int) and not isinstance(raw_rating, bool):
+                        rating = max(1, min(4, raw_rating))
+                        if rating <= 2:
+                            self.quiz_wrong_or_doubts += 1
+                        if self.mentor_store is not None:
+                            card_id, _cid = self._ensure_mentor_card_for_step(step)
+                            record_fn = getattr(self.mentor_store, "record_review", None)
+                            if card_id is not None and callable(record_fn):
+                                try:
+                                    record_fn(
+                                        card_id,
+                                        rating,
+                                        channel="visual_tour",
+                                        hints_used=depth,
+                                        missing_points=eval_res.get("missing_points") or [],
+                                        error_pattern=str(eval_res.get("error_pattern") or ""),
+                                        user_answer_brief=str(
+                                            eval_res.get("transcript") or eval_res.get("summary") or ""
+                                        ),
+                                    )
+                                except Exception as exc:
+                                    logger.warning("Feynman MentorStore.record_review failed: %s", exc)
+                        if rating <= 2:
+                            err_pat = str(eval_res.get("error_pattern") or "")
+                            if not err_pat and eval_res.get("missing_points"):
+                                err_pat = f"Feynman missed: {eval_res['missing_points'][0]}"
+                            if err_pat:
+                                self._record_mentor_weak_point(
+                                    step,
+                                    pattern=err_pat,
+                                    evidence=str(eval_res.get("transcript") or "")[:180],
+                                    severity=2,
+                                )
+                    fb_speech = str(eval_res.get("feedback_speech") or "").strip()
+                    if fb_speech and not self.cancel_event.is_set():
+                        self._speech_cancel_event.clear()
+                        sp_res = self._speak_text_interactive(fb_speech, step_label=current_label or step.label)
+                        if sp_res == "tour_cancelled":
+                            return "tour_cancelled"
+                return "tour_cancelled" if self.cancel_event.is_set() else "completed"
+
+            # No capture callback: wait cleanly for feynman_done / next / stop or timeout
+            deadline = time.monotonic() + duration_s
+            while time.monotonic() < deadline and not self.cancel_event.is_set():
+                rem = max(0.01, min(0.05, deadline - time.monotonic()))
+                try:
+                    item = self._action_queue.get(timeout=rem)
+                except queue.Empty:
+                    continue
+                act = str(item.get("action") or "").strip().lower()
+                if act == "stop":
+                    self._set_abort_reason("user_stopped")
+                    self.cancel_event.set()
+                    return "tour_cancelled"
+                if act in ("feynman_done", "next"):
+                    return "completed"
+                # Re-queue unrelated actions for main loop
+                self._action_queue.put(item)
+                return "completed"
+            return "tour_cancelled" if self.cancel_event.is_set() else "completed"
+        finally:
+            self._update_pill_interactive(
+                step,
+                idx=idx,
+                total_steps=total_steps,
+                speaking=False,
+                paused=False,
+                depth=depth,
+                label=current_label,
+                auto_advance_s=0.0,
+                quiz=quiz_state,
+                feynman_mode=False,
+                feynman_remaining_s=0.0,
+            )
 
     def _compute_explain_btn_title(self, step: GuidedStep, depth: int) -> str:
         max_depth = len(step.explain_layers)
@@ -1545,13 +3165,16 @@ class GuidedTeachingRunner:
         label: str,
         auto_advance_s: float,
         quiz: Optional[dict[str, Any]],
+        style_override: Optional[str] = None,
+        glide_override: Optional[float] = None,
+        annotations: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         v2_kwargs: dict[str, Any] = {
             "label": label,
             "badge": step.badge,
             "duration": 0.0,
-            "style": step.style,
-            "glide": step.glide,
+            "style": style_override if style_override is not None else step.style,
+            "glide": glide_override if glide_override is not None else step.glide,
             "interactive": True,
             "step_id": step.id,
             "step_index": idx,
@@ -1570,6 +3193,8 @@ class GuidedTeachingRunner:
             "show_ask": self.show_ask,
             "quiz": quiz,
         }
+        if annotations is not None:
+            v2_kwargs["annotations"] = [dict(a) for a in annotations]
         filtered = _filter_supported_kwargs(self.pointer.point, v2_kwargs)
         self.pointer.point(live_x, live_y, **filtered)
 
@@ -1586,6 +3211,11 @@ class GuidedTeachingRunner:
         auto_advance_s: float,
         quiz: Optional[dict[str, Any]],
         explain_btn_title_override: Optional[str] = None,
+        style_override: Optional[str] = None,
+        highlight_phrase: Optional[str] = None,
+        doubt_mode: Optional[bool] = None,
+        feynman_mode: Optional[bool] = None,
+        feynman_remaining_s: Optional[float] = None,
     ) -> None:
         update_fn = getattr(self.pointer, "update_pill", None)
         if not callable(update_fn):
@@ -1612,6 +3242,16 @@ class GuidedTeachingRunner:
             "show_ask": self.show_ask,
             "quiz": quiz,
         }
+        if style_override is not None:
+            pill_kwargs["style"] = style_override
+        if highlight_phrase is not None:
+            pill_kwargs["highlight_phrase"] = highlight_phrase
+        if doubt_mode is not None:
+            pill_kwargs["doubt_mode"] = bool(doubt_mode)
+        if feynman_mode is not None:
+            pill_kwargs["feynman_mode"] = bool(feynman_mode)
+        if feynman_remaining_s is not None:
+            pill_kwargs["feynman_remaining_s"] = round(max(0.0, float(feynman_remaining_s)), 2)
         filtered = _filter_supported_kwargs(update_fn, pill_kwargs)
         try:
             update_fn(**filtered)
@@ -1654,30 +3294,43 @@ class GuidedTeachingRunner:
         paused: bool = False,
         explain_depth: int = 0,
         label: Optional[str] = None,
+        beat_index: Optional[int] = None,
+        beat_speech: Optional[str] = None,
+        doubt_mode: bool = False,
     ) -> None:
         if self.context_file is None:
             return
-        try:
-            if not active or step is None:
-                write_active_tour_context(self.context_file, active=False)
-            else:
-                write_active_tour_context(
-                    self.context_file,
-                    active=True,
-                    step_index=step_index,
-                    total_steps=total_steps,
-                    step_id=step.id,
-                    badge=step.badge,
-                    label=step.label if label is None else label,
-                    speech=step.speech,
-                    x=step.x if live_x is None else live_x,
-                    y=step.y if live_y is None else live_y,
-                    box=step.box if live_box is None else live_box,
-                    paused=paused,
-                    explain_depth=explain_depth,
-                )
-        except Exception as exc:
-            logger.warning("Failed to write active tour context %s: %s", self.context_file, exc)
+        with self._context_write_lock:
+            try:
+                if not active or step is None:
+                    write_active_tour_context(self.context_file, active=False)
+                else:
+                    eff_doubt = bool(doubt_mode or self._doubt_active.is_set())
+                    eff_paused = bool(paused or eff_doubt)
+                    b_idx = self._current_beat_index if beat_index is None else int(beat_index)
+                    b_speech = self._current_beat_speech if beat_speech is None else str(beat_speech)
+                    write_active_tour_context(
+                        self.context_file,
+                        active=True,
+                        step_index=step_index,
+                        total_steps=total_steps,
+                        step_id=step.id,
+                        badge=step.badge,
+                        label=step.label if label is None else label,
+                        speech=step.speech,
+                        x=step.x if live_x is None else live_x,
+                        y=step.y if live_y is None else live_y,
+                        box=step.box if live_box is None else live_box,
+                        paused=eff_paused,
+                        explain_depth=explain_depth,
+                        beat_index=b_idx,
+                        beat_speech=b_speech,
+                        concept_id=step.concept_id,
+                        lesson_topic=self.lesson_topic or step.badge,
+                        doubt_mode=eff_doubt,
+                    )
+            except Exception as exc:
+                logger.warning("Failed to write active tour context %s: %s", self.context_file, exc)
 
     def _drain_action_queue(self) -> None:
         while True:
@@ -1713,13 +3366,22 @@ class GuidedTeachingRunner:
         *,
         start: int,
     ) -> GuidedTourResult:
-        """Interactive Tier 1 + Tier 2 state machine with dual-cancel, Explain layers, Quiz & Ask."""
+        """Interactive Tier 1 + Tier 2 + V3 state machine with beats, prefetch, CFI, doubt, Feynman & Mentor sync."""
         total_steps = len(normalized)
         completed_indices: set[int] = set(range(start))
         last_completed_step: Optional[int] = (start - 1) if start > 0 else None
         self._clear_abort_reason()
         self._speech_cancel_event.clear()
         self._drain_action_queue()
+        self._doubt_active.clear()
+        self._doubt_resume_event.set()
+        self._logged_deep_explain_steps.clear()
+        self._session_weak_points.clear()
+        self._tour_start_ts = time.time()
+        try:
+            self._steps_snapshot_json = json.dumps([asdict(s) for s in normalized], ensure_ascii=False)
+        except Exception:
+            self._steps_snapshot_json = ""
         with self._pill_lock:
             self._pill_bounds = None
             self._pill_hovered = False
@@ -1751,34 +3413,94 @@ class GuidedTeachingRunner:
                     return result
 
                 step = normalized[idx]
-                live_x, live_y, live_box = resolve_step_coordinates(step, self._window_bounds_fn)
-
-                with self._step_lock:
-                    self._current_step_index = idx
-                self._drain_stale_actions(idx)
+                live_x, live_y, live_box, anchor_mismatch = self._resolve_step_target(step)
+                self.steps_seen += 1
 
                 depth = 0
-                paused = False
-                current_label = step.label
+                paused = anchor_mismatch is not None
+                doubt_mode = False
+                current_label = (
+                    format_concise_visual_cue(step.label, step.speech)
+                    if (len(step.label) > 110 and step.speech)
+                    else step.label
+                )
+                if anchor_mismatch is not None:
+                    mm_target = anchor_mismatch.get("app") or anchor_mismatch.get("url") or "another window"
+                    current_label = (
+                        f"Paused ({anchor_mismatch['status']}: {mm_target}) — return & click ▶ Resume"
+                    )
                 quiz_state: Optional[dict[str, Any]] = (
                     dict(step.check_question) if step.check_question is not None else None
                 )
                 quiz_answered = False
+                feynman_done = False
+                occlusion_active = step.challenge_mode == "predict" and live_box is not None
+                occlusion_revealed = False
                 step_completed_notified = False
+                beats_completed = not bool(step.beats)
+
+                with self._step_lock:
+                    self._current_step_index = idx
+                    self._current_step_obj = step
+                    self._current_total_steps = total_steps
+                    self._current_beat_index = 0
+                    self._current_beat_speech = step.beats[0].speech if step.beats else step.speech
+                    self._current_explain_depth = 0
+                    self._current_live_coords = (live_x, live_y, live_box)
+                    self._current_annotations = []
+                self._drain_stale_actions(idx)
                 if self._action_queue.empty():
                     self._speech_cancel_event.clear()
+
+                base_annotations = [dict(a) for a in step.annotations]
+                occlusion_ann: Optional[dict[str, Any]] = None
+                if occlusion_active and live_box is not None:
+                    occlusion_ann = {
+                        "type": "occlusion",
+                        "id": f"occ_{step.id}",
+                        "x": live_x,
+                        "y": live_y,
+                        "w": live_box[0],
+                        "h": live_box[1],
+                        "prompt": "Predict?",
+                        "revealed": False,
+                    }
+
+                def _reveal_occlusion(is_correct: bool = True) -> None:
+                    nonlocal occlusion_revealed
+                    if not occlusion_active or occlusion_revealed or occlusion_ann is None:
+                        return
+                    occlusion_revealed = True
+                    rev_occ = {**occlusion_ann, "revealed": True}
+                    stamp = {
+                        "type": "stamp",
+                        "id": f"stamp_{step.id}",
+                        "kind": "green_flag" if is_correct else "red_flag",
+                        "x": live_x,
+                        "y": live_y,
+                        "text": "GREEN FLAG" if is_correct else "RED FLAG",
+                    }
+                    self._send_annotations([*base_annotations, rev_occ, stamp])
 
                 def _mark_step_completed() -> None:
                     nonlocal last_completed_step, step_completed_notified
                     completed_indices.add(idx)
                     if last_completed_step is None or idx > last_completed_step:
                         last_completed_step = idx
+                    is_all_done = len(completed_indices) >= total_steps
                     self._save_state(
                         last_completed_step=last_completed_step,
                         total_steps=total_steps,
-                        completed=(len(completed_indices) >= total_steps),
+                        completed=is_all_done,
                         interrupted_at=None,
-                        reason="in_progress" if len(completed_indices) < total_steps else "completed",
+                        reason="in_progress" if not is_all_done else "completed",
+                    )
+                    self._save_mentor_lesson_checkpoint(
+                        step_index=idx,
+                        beat_index=self._current_beat_index,
+                        explain_depth=depth,
+                        completed=is_all_done,
+                        fallback_topic=step.badge,
                     )
                     if not step_completed_notified:
                         step_completed_notified = True
@@ -1802,9 +3524,12 @@ class GuidedTeachingRunner:
                     live_x=live_x,
                     live_y=live_y,
                     live_box=live_box,
-                    paused=False,
+                    paused=paused,
                     explain_depth=0,
                     label=current_label,
+                    beat_index=0,
+                    beat_speech=step.beats[0].speech if step.beats else step.speech,
+                    doubt_mode=False,
                 )
 
                 # Show interactive persistent pill (duration=0.0 -> stays open until hidden)
@@ -1815,16 +3540,26 @@ class GuidedTeachingRunner:
                     live_x=live_x,
                     live_y=live_y,
                     live_box=live_box,
-                    speaking=bool(step.speech or self.tts_engine is None),
-                    paused=False,
+                    speaking=bool(not paused and (step.speech or step.beats or self.tts_engine is None)),
+                    paused=paused,
                     depth=0,
                     label=current_label,
                     auto_advance_s=0.0,
                     quiz=quiz_state,
                 )
 
+                # Emit initial step annotations (including predict-mode occlusion veil before question)
+                if occlusion_ann is not None:
+                    self._send_annotations([*base_annotations, occlusion_ann])
+                elif base_annotations and not step.beats:
+                    self._send_annotations(base_annotations)
+
                 # Wait for pointer glide (interruptible by cancel or interactive click)
-                glide_res = self._interactive_wait_for_glide_or_action(min(step.glide, MAX_GLIDE_WAIT_S))
+                glide_res = (
+                    "elapsed"
+                    if paused
+                    else self._interactive_wait_for_glide_or_action(min(step.glide, MAX_GLIDE_WAIT_S))
+                )
                 if glide_res == "tour_cancelled":
                     reason = self.aborted_reason or "cancelled"
                     self._set_abort_reason(reason)
@@ -1837,8 +3572,8 @@ class GuidedTeachingRunner:
                     )
                     return result
 
-                # Optional real left-click before narrating (unless already interrupted by an action)
-                if glide_res == "elapsed" and step.click and self.allow_clicks:
+                # Optional real left-click before narrating (unless paused or interrupted by an action)
+                if not paused and glide_res == "elapsed" and step.click and self.allow_clicks:
                     clicked = self._invoke_click(live_x, live_y)
                     if clicked:
                         pos = self._read_mouse_position()
@@ -1868,9 +3603,39 @@ class GuidedTeachingRunner:
                             )
                             return result
 
-                # Initial narration (if no pill action already queued during glide/click)
-                if self._action_queue.empty() and not self._speech_cancel_event.is_set():
-                    speak_res = self._speak_text_interactive(step.speech, step_label=step.label)
+                # Initial narration (sub-step beats OR single speech, unless paused or already barged)
+                initial_narrated = False
+                if not paused and self._action_queue.empty() and not self._speech_cancel_event.is_set():
+                    initial_narrated = True
+                    if step.beats:
+                        speak_res = self._speak_step_beats(
+                            step,
+                            idx=idx,
+                            total_steps=total_steps,
+                            live_x=live_x,
+                            live_y=live_y,
+                            live_box=live_box,
+                            depth=depth,
+                            paused=paused,
+                            quiz_state=quiz_state,
+                            base_annotations=(
+                                [*base_annotations, occlusion_ann]
+                                if (occlusion_ann is not None and not occlusion_revealed)
+                                else base_annotations
+                            ),
+                            normalized=normalized,
+                            start_beat_idx=0,
+                        )
+                        if speak_res == "completed":
+                            beats_completed = True
+                    else:
+                        prefetch_jobs = self._build_prefetch_jobs(normalized, idx, current_depth=0)
+                        speak_res = self._speak_text_interactive(
+                            step.speech,
+                            step_label=step.label,
+                            cache_key=(step.id, "speech", 0),
+                            prefetch_jobs=prefetch_jobs,
+                        )
                     if speak_res == "tour_cancelled":
                         reason = self.aborted_reason or "cancelled"
                         self._set_abort_reason(reason)
@@ -1884,6 +3649,9 @@ class GuidedTeachingRunner:
                         return result
                     if speak_res == "completed":
                         _mark_step_completed()
+                    if self._doubt_active.is_set():
+                        paused = True
+                        doubt_mode = True
 
                 # Interactive post-narration & action loop for step `idx`
                 next_idx: Optional[int] = None
@@ -1900,6 +3668,10 @@ class GuidedTeachingRunner:
                         )
                         return result
 
+                    if self._doubt_active.is_set():
+                        paused = True
+                        doubt_mode = True
+
                     action_payload: Optional[dict[str, Any]] = None
                     try:
                         action_payload = self._action_queue.get_nowait()
@@ -1907,14 +3679,46 @@ class GuidedTeachingRunner:
                         action_payload = None
 
                     if action_payload is None:
+                        # Trigger Voice Feynman Check-In once narration & quiz are complete
                         has_unanswered_quiz = quiz_state is not None and not quiz_answered
+                        if (
+                            step.feynman_check is not None
+                            and not feynman_done
+                            and not paused
+                            and not doubt_mode
+                            and not has_unanswered_quiz
+                        ):
+                            feynman_done = True
+                            feyn_res = self._run_feynman_checkin(
+                                step,
+                                idx=idx,
+                                total_steps=total_steps,
+                                depth=depth,
+                                current_label=current_label,
+                                quiz_state=quiz_state,
+                            )
+                            if feyn_res == "tour_cancelled":
+                                reason = self.aborted_reason or "cancelled"
+                                self._set_abort_reason(reason)
+                                result = GuidedTourResult(
+                                    completed=False,
+                                    completed_steps=len(completed_indices),
+                                    total_steps=total_steps,
+                                    interrupted_at=idx,
+                                    reason=reason,
+                                )
+                                return result
+                            continue
+
                         can_auto_advance = (
                             not paused
+                            and not doubt_mode
                             and self.pace == "auto"
                             and not step.wait_for_user
                             and not has_unanswered_quiz
                         )
-                        auto_s = step.pause_after if can_auto_advance else 0.0
+                        effective_pause = self.get_effective_pause_after(step.pause_after, step)
+                        auto_s = effective_pause if can_auto_advance else 0.0
                         self._update_pill_interactive(
                             step,
                             idx=idx,
@@ -1925,6 +3729,8 @@ class GuidedTeachingRunner:
                             label=current_label,
                             auto_advance_s=auto_s,
                             quiz=quiz_state,
+                            doubt_mode=doubt_mode,
+                            style_override="doubt" if doubt_mode else None,
                         )
                         self._save_context(
                             active=True,
@@ -1937,11 +3743,12 @@ class GuidedTeachingRunner:
                             paused=paused,
                             explain_depth=depth,
                             label=current_label,
+                            doubt_mode=doubt_mode,
                         )
 
                         if can_auto_advance:
-                            # Hover-paused auto-advance countdown
-                            target_s = max(0.0, float(step.pause_after))
+                            # Hover-paused auto-advance countdown (adapted by CFI)
+                            target_s = max(0.0, float(effective_pause))
                             elapsed_s = 0.0
                             poll_s = 0.025
                             last_tick = time.monotonic()
@@ -1961,11 +3768,13 @@ class GuidedTeachingRunner:
                             if self.cancel_event.is_set():
                                 continue
                             if action_payload is None:
+                                if occlusion_active and not occlusion_revealed:
+                                    _reveal_occlusion(is_correct=True)
                                 _mark_step_completed()
                                 next_idx = idx + 1
                                 break
                         else:
-                            # Manual pace / paused / wait_for_user / quiz pending: wait for an action
+                            # Manual pace / paused / doubt / wait_for_user / quiz pending: wait for action
                             while action_payload is None and not self.cancel_event.is_set():
                                 try:
                                     action_payload = self._action_queue.get(timeout=0.05)
@@ -1978,7 +3787,7 @@ class GuidedTeachingRunner:
                     act = str(action_payload.get("action") or "").strip().lower()
                     act_step = action_payload.get("step_index")
                     if (
-                        act != "stop"
+                        act not in ("stop", "doubt_pause", "doubt_resume")
                         and act_step is not None
                         and not isinstance(act_step, bool)
                     ):
@@ -2002,15 +3811,155 @@ class GuidedTeachingRunner:
                         return result
 
                     if act == "next":
+                        if occlusion_active and not occlusion_revealed:
+                            _reveal_occlusion(is_correct=True)
                         _mark_step_completed()
                         next_idx = idx + 1
                         break
 
                     if act == "prev":
+                        self.prev_rewinds += 1
                         next_idx = max(0, idx - 1)
                         break
 
+                    if act == "reveal":
+                        _reveal_occlusion(is_correct=True)
+                        self._speech_cancel_event.clear()
+                        continue
+
+                    if act == "doubt_pause":
+                        paused = True
+                        doubt_mode = True
+                        self._speech_cancel_event.clear()
+                        self._update_pill_interactive(
+                            step,
+                            idx=idx,
+                            total_steps=total_steps,
+                            speaking=False,
+                            paused=True,
+                            depth=depth,
+                            label=current_label,
+                            auto_advance_s=0.0,
+                            quiz=quiz_state,
+                            style_override="doubt",
+                            doubt_mode=True,
+                        )
+                        self._save_context(
+                            active=True,
+                            step=step,
+                            step_index=idx,
+                            total_steps=total_steps,
+                            live_x=live_x,
+                            live_y=live_y,
+                            live_box=live_box,
+                            paused=True,
+                            explain_depth=depth,
+                            label=current_label,
+                            doubt_mode=True,
+                        )
+                        continue
+
+                    if act == "doubt_resume" or (act == "resume" and doubt_mode):
+                        repeat_last = bool(action_payload.get("repeat_last_beat", False))
+                        paused = False
+                        doubt_mode = False
+                        self._doubt_active.clear()
+                        self._doubt_resume_event.set()
+                        self._speech_cancel_event.clear()
+                        if current_label == ASK_LISTENING_LABEL:
+                            current_label = step.label
+                        with self._step_lock:
+                            resume_anns = [dict(a) for a in self._current_annotations]
+                        self._point_interactive(
+                            step,
+                            idx=idx,
+                            total_steps=total_steps,
+                            live_x=live_x,
+                            live_y=live_y,
+                            live_box=live_box,
+                            speaking=False,
+                            paused=False,
+                            depth=depth,
+                            label=current_label,
+                            auto_advance_s=0.0,
+                            quiz=quiz_state,
+                            style_override=step.style,
+                            annotations=resume_anns if resume_anns else None,
+                        )
+                        self._update_pill_interactive(
+                            step,
+                            idx=idx,
+                            total_steps=total_steps,
+                            speaking=False,
+                            paused=False,
+                            depth=depth,
+                            label=current_label,
+                            auto_advance_s=0.0,
+                            quiz=quiz_state,
+                            style_override=step.style,
+                            doubt_mode=False,
+                        )
+                        self._save_context(
+                            active=True,
+                            step=step,
+                            step_index=idx,
+                            total_steps=total_steps,
+                            live_x=live_x,
+                            live_y=live_y,
+                            live_box=live_box,
+                            paused=False,
+                            explain_depth=depth,
+                            label=current_label,
+                            doubt_mode=False,
+                        )
+                        # Resume interrupted beats (or repeat last beat/speech if requested)
+                        if step.beats and (not beats_completed or repeat_last):
+                            resume_b = max(0, min(len(step.beats) - 1, self._current_beat_index))
+                            speak_res = self._speak_step_beats(
+                                step,
+                                idx=idx,
+                                total_steps=total_steps,
+                                live_x=live_x,
+                                live_y=live_y,
+                                live_box=live_box,
+                                depth=depth,
+                                paused=False,
+                                quiz_state=quiz_state,
+                                base_annotations=base_annotations,
+                                normalized=normalized,
+                                start_beat_idx=resume_b,
+                            )
+                            if speak_res == "tour_cancelled":
+                                reason = self.aborted_reason or "cancelled"
+                                self._set_abort_reason(reason)
+                                result = GuidedTourResult(
+                                    completed=False,
+                                    completed_steps=len(completed_indices),
+                                    total_steps=total_steps,
+                                    interrupted_at=idx,
+                                    reason=reason,
+                                )
+                                return result
+                            if speak_res == "completed":
+                                beats_completed = True
+                                _mark_step_completed()
+                        elif repeat_last and step.speech:
+                            sp_res = self._speak_text_interactive(step.speech, step_label=step.label)
+                            if sp_res == "tour_cancelled":
+                                reason = self.aborted_reason or "cancelled"
+                                self._set_abort_reason(reason)
+                                result = GuidedTourResult(
+                                    completed=False,
+                                    completed_steps=len(completed_indices),
+                                    total_steps=total_steps,
+                                    interrupted_at=idx,
+                                    reason=reason,
+                                )
+                                return result
+                        continue
+
                     if act == "pause":
+                        self.manual_pauses += 1
                         paused = True
                         self._speech_cancel_event.clear()
                         self._update_pill_interactive(
@@ -2039,8 +3988,9 @@ class GuidedTeachingRunner:
                         continue
 
                     if act == "resume":
+                        was_anchor_paused = current_label.startswith("Paused (")
                         paused = False
-                        if current_label == ASK_LISTENING_LABEL:
+                        if current_label == ASK_LISTENING_LABEL or was_anchor_paused:
                             current_label = step.label
                         self._speech_cancel_event.clear()
                         self._save_context(
@@ -2055,9 +4005,49 @@ class GuidedTeachingRunner:
                             explain_depth=depth,
                             label=current_label,
                         )
+                        if was_anchor_paused and not initial_narrated:
+                            initial_narrated = True
+                            if step.beats:
+                                sp_res = self._speak_step_beats(
+                                    step,
+                                    idx=idx,
+                                    total_steps=total_steps,
+                                    live_x=live_x,
+                                    live_y=live_y,
+                                    live_box=live_box,
+                                    depth=depth,
+                                    paused=False,
+                                    quiz_state=quiz_state,
+                                    base_annotations=base_annotations,
+                                    normalized=normalized,
+                                    start_beat_idx=0,
+                                )
+                                if sp_res == "completed":
+                                    beats_completed = True
+                            else:
+                                sp_res = self._speak_text_interactive(
+                                    step.speech,
+                                    step_label=step.label,
+                                    cache_key=(step.id, "speech", 0),
+                                    prefetch_jobs=self._build_prefetch_jobs(normalized, idx, current_depth=0),
+                                )
+                            if sp_res == "tour_cancelled":
+                                reason = self.aborted_reason or "cancelled"
+                                self._set_abort_reason(reason)
+                                result = GuidedTourResult(
+                                    completed=False,
+                                    completed_steps=len(completed_indices),
+                                    total_steps=total_steps,
+                                    interrupted_at=idx,
+                                    reason=reason,
+                                )
+                                return result
+                            if sp_res == "completed":
+                                _mark_step_completed()
                         continue
 
                     if act == "ask":
+                        self.quiz_wrong_or_doubts += 1
                         paused = True
                         current_label = ASK_LISTENING_LABEL
                         self._speech_cancel_event.clear()
@@ -2084,6 +4074,12 @@ class GuidedTeachingRunner:
                             auto_advance_s=0.0,
                             quiz=quiz_state,
                         )
+                        self._record_mentor_weak_point(
+                            step,
+                            pattern=f"Doubt raised on {step.label or step.id}",
+                            evidence=step.speech[:180],
+                            severity=2,
+                        )
                         if self.on_ask_hook is not None:
                             try:
                                 self.on_ask_hook(idx, step)
@@ -2092,6 +4088,7 @@ class GuidedTeachingRunner:
                         continue
 
                     if act == "explain":
+                        self.explain_clicks += 1
                         next_depth = depth + 1
                         explain_text = ""
                         if next_depth <= len(step.explain_layers):
@@ -2106,6 +4103,16 @@ class GuidedTeachingRunner:
 
                         if explain_text:
                             depth = next_depth
+                            with self._step_lock:
+                                self._current_explain_depth = depth
+                            if depth >= 2 and idx not in self._logged_deep_explain_steps:
+                                self._logged_deep_explain_steps.add(idx)
+                                self._record_mentor_weak_point(
+                                    step,
+                                    pattern=f"Needed deep explanation (depth {depth}): {step.label or step.id}",
+                                    evidence=step.speech[:180],
+                                    severity=2,
+                                )
                             if 0 <= (depth - 1) < len(step.explain_labels) and step.explain_labels[depth - 1]:
                                 current_label = step.explain_labels[depth - 1]
                             paused = False
@@ -2134,9 +4141,14 @@ class GuidedTeachingRunner:
                             )
                             if self._action_queue.empty():
                                 self._speech_cancel_event.clear()
+                                next_prefetch = self._build_prefetch_jobs(
+                                    normalized, idx, current_depth=depth
+                                )
                                 exp_res = self._speak_text_interactive(
                                     explain_text,
                                     step_label=current_label or step.label,
+                                    cache_key=(step.id, "explain", depth),
+                                    prefetch_jobs=next_prefetch,
                                 )
                                 if exp_res == "tour_cancelled":
                                     reason = self.aborted_reason or "cancelled"
@@ -2187,6 +4199,8 @@ class GuidedTeachingRunner:
                             ):
                                 paused = False
                                 is_correct = choice == int(quiz_state["correct_index"])
+                                if not is_correct:
+                                    self.quiz_wrong_or_doubts += 1
                                 fb_text = (
                                     quiz_state["feedback_correct"]
                                     if is_correct
@@ -2201,6 +4215,17 @@ class GuidedTeachingRunner:
                                         "text": fb_text,
                                     },
                                 }
+                                # Reveal occlusion + green/red flag stamp in predict challenge mode
+                                if occlusion_active and not occlusion_revealed:
+                                    _reveal_occlusion(is_correct=is_correct)
+                                # Record FSRS-6 review + Elo + weak point on MentorStore
+                                self._record_mentor_quiz_review(
+                                    step,
+                                    is_correct=is_correct,
+                                    depth=depth,
+                                    quiz_state=quiz_state,
+                                    choice_index=choice,
+                                )
                                 self._update_pill_interactive(
                                     step,
                                     idx=idx,
@@ -2214,9 +4239,15 @@ class GuidedTeachingRunner:
                                 )
                                 if fb_text and self._action_queue.empty():
                                     self._speech_cancel_event.clear()
+                                    fb_key = (
+                                        step.id,
+                                        "quiz_correct" if is_correct else "quiz_wrong",
+                                        0,
+                                    )
                                     fb_res = self._speak_text_interactive(
                                         fb_text,
                                         step_label=current_label or step.label,
+                                        cache_key=fb_key,
                                     )
                                     if fb_res == "tour_cancelled":
                                         reason = self.aborted_reason or "cancelled"
@@ -2253,8 +4284,12 @@ class GuidedTeachingRunner:
             )
             return result
         finally:
+            if self._prefetch_cache is not None:
+                self._prefetch_cache.stop_worker(timeout=1.0)
             with self._step_lock:
                 self._current_step_index = None
+                self._current_step_obj = None
+                self._current_annotations = []
             if registered_cb and callable(set_cb):
                 try:
                     set_cb(None)
@@ -2275,6 +4310,19 @@ class GuidedTeachingRunner:
                     interrupted_at=result.interrupted_at,
                     reason=result.reason,
                 )
+                ckpt_step = (
+                    result.interrupted_at
+                    if result.interrupted_at is not None
+                    else (last_completed_step if last_completed_step is not None else 0)
+                )
+                self._save_mentor_lesson_checkpoint(
+                    step_index=ckpt_step,
+                    beat_index=self._current_beat_index,
+                    explain_depth=self._current_explain_depth,
+                    completed=result.completed,
+                    fallback_topic=normalized[0].badge if normalized else "",
+                )
+                self._write_study_handoff_and_sync(normalized, result)
 
     def run_steps(
         self,
@@ -2327,12 +4375,38 @@ class GuidedTeachingRunner:
         last_completed_step: Optional[int] = (start - 1) if start > 0 else None
         self._clear_abort_reason()
         self._last_placed_mouse = self._read_mouse_position()
+        self._tour_start_ts = time.time()
+        try:
+            self._steps_snapshot_json = json.dumps([asdict(s) for s in normalized], ensure_ascii=False)
+        except Exception:
+            self._steps_snapshot_json = ""
         result: Optional[GuidedTourResult] = None
 
         try:
             for idx in range(start, total_steps):
                 step = normalized[idx]
-                live_x, live_y, live_box = resolve_step_coordinates(step, self._window_bounds_fn)
+                live_x, live_y, live_box, anchor_mismatch = self._resolve_step_target(step)
+                if anchor_mismatch is not None:
+                    mm_reason = anchor_mismatch["status"]
+                    self._set_abort_reason(mm_reason)
+                    result = GuidedTourResult(
+                        completed=False,
+                        completed_steps=completed_steps,
+                        total_steps=total_steps,
+                        interrupted_at=idx,
+                        reason=mm_reason,
+                    )
+                    return result
+
+                self.steps_seen += 1
+                with self._step_lock:
+                    self._current_step_index = idx
+                    self._current_step_obj = step
+                    self._current_total_steps = total_steps
+                    self._current_beat_index = 0
+                    self._current_beat_speech = step.beats[0].speech if step.beats else step.speech
+                    self._current_explain_depth = 0
+                    self._current_live_coords = (live_x, live_y, live_box)
 
                 # 1. Check cancellation or human mouse override before starting step
                 abort_reason = self._check_abort_reason()
@@ -2446,7 +4520,27 @@ class GuidedTeachingRunner:
                         return result
 
                 # 5. Speak synchronized narration (blocks until finished, barge-in cancel, or mouse override)
-                if not self._speak_step(step):
+                if step.beats:
+                    beat_res = self._speak_step_beats(
+                        step,
+                        idx=idx,
+                        total_steps=total_steps,
+                        live_x=live_x,
+                        live_y=live_y,
+                        live_box=live_box,
+                        depth=0,
+                        paused=False,
+                        quiz_state=None,
+                        base_annotations=[dict(a) for a in step.annotations],
+                        normalized=normalized,
+                        start_beat_idx=0,
+                    )
+                    spoke_ok = beat_res == "completed"
+                else:
+                    if step.annotations:
+                        self._send_annotations([dict(a) for a in step.annotations])
+                    spoke_ok = self._speak_step(step)
+                if not spoke_ok:
                     reason = self._check_abort_reason() or "cancelled"
                     self._set_abort_reason(reason)
                     result = GuidedTourResult(
@@ -2467,6 +4561,13 @@ class GuidedTeachingRunner:
                     completed=(completed_steps >= total_steps),
                     interrupted_at=None,
                     reason="in_progress" if completed_steps < total_steps else "completed",
+                )
+                self._save_mentor_lesson_checkpoint(
+                    step_index=idx,
+                    beat_index=self._current_beat_index,
+                    explain_depth=0,
+                    completed=(completed_steps >= total_steps),
+                    fallback_topic=step.badge,
                 )
                 if self.on_step_complete is not None:
                     try:
@@ -2497,6 +4598,12 @@ class GuidedTeachingRunner:
             )
             return result
         finally:
+            if self._prefetch_cache is not None:
+                self._prefetch_cache.stop_worker(timeout=1.0)
+            with self._step_lock:
+                self._current_step_index = None
+                self._current_step_obj = None
+                self._current_annotations = []
             self._save_context(active=False)
             if result is None or not result.completed:
                 self._stop_audio_quietly()
@@ -2512,9 +4619,27 @@ class GuidedTeachingRunner:
                     interrupted_at=result.interrupted_at,
                     reason=result.reason,
                 )
+                ckpt_step = (
+                    result.interrupted_at
+                    if result.interrupted_at is not None
+                    else (last_completed_step if last_completed_step is not None else 0)
+                )
+                self._save_mentor_lesson_checkpoint(
+                    step_index=ckpt_step,
+                    beat_index=self._current_beat_index,
+                    explain_depth=0,
+                    completed=result.completed,
+                    fallback_topic=normalized[0].badge if normalized else "",
+                )
+                self._write_study_handoff_and_sync(normalized, result)
 
     def close(self) -> None:
-        """Stop owned pointer overlay (if created internally)."""
+        """Stop prefetch worker and owned pointer overlay (if created internally)."""
+        if self._prefetch_cache is not None:
+            try:
+                self._prefetch_cache.close()
+            except Exception:
+                pass
         if self._owns_pointer:
             try:
                 self.pointer.stop()

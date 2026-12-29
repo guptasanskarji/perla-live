@@ -27,6 +27,25 @@ private struct PointerStep: Decodable {
     let glide: Double?
 }
 
+private struct AnnotationPayload: Decodable {
+    let type: String?
+    let from: [Double]?
+    let to: [Double]?
+    let label: String?
+    let animated: Bool?
+    let x: Double?
+    let y: Double?
+    let color: String?
+    let number: Int?
+    let text: String?
+    let kind: String?
+    let w: Double?
+    let h: Double?
+    let prompt: String?
+    let revealed: Bool?
+    let countdown_s: Double?
+}
+
 private struct PointerCommand: Decodable {
     let cmd: String
     let x: Double?
@@ -57,9 +76,18 @@ private struct PointerCommand: Decodable {
     let show_ask: Bool?
     let quiz: QuizPayload?
 
-    // Presence flags so `update_pill` can distinguish explicit null vs omitted
+    // V3 Live Annotations, Doubt Mode & Feynman Check-In fields
+    let annotations: [AnnotationPayload]?
+    let doubt_mode: Bool?
+    let feynman_mode: Bool?
+    let feynman_remaining_s: Double?
+    let audio_level: Double?
+    let highlight_phrase: String?
+
+    // Presence flags so `update_pill` / `point` can distinguish explicit null vs omitted
     let quizPresent: Bool
     let boxPresent: Bool
+    let annotationsPresent: Bool
 
     private enum CodingKeys: String, CodingKey {
         case cmd, x, y, badge, label, duration, style, glide, steps
@@ -67,6 +95,7 @@ private struct PointerCommand: Decodable {
         case box, dim_backdrop, speaking, paused
         case explain_depth, max_explain_depth, explain_btn_title, allow_dynamic_explain
         case has_prev, has_next, auto_advance_s, show_ask, quiz
+        case annotations, doubt_mode, feynman_mode, feynman_remaining_s, audio_level, highlight_phrase
     }
 
     init(from decoder: Decoder) throws {
@@ -99,8 +128,16 @@ private struct PointerCommand: Decodable {
         show_ask = try c.decodeIfPresent(Bool.self, forKey: .show_ask)
         quiz = try c.decodeIfPresent(QuizPayload.self, forKey: .quiz)
 
+        annotations = try c.decodeIfPresent([AnnotationPayload].self, forKey: .annotations)
+        doubt_mode = try c.decodeIfPresent(Bool.self, forKey: .doubt_mode)
+        feynman_mode = try c.decodeIfPresent(Bool.self, forKey: .feynman_mode)
+        feynman_remaining_s = try c.decodeIfPresent(Double.self, forKey: .feynman_remaining_s)
+        audio_level = try c.decodeIfPresent(Double.self, forKey: .audio_level)
+        highlight_phrase = try c.decodeIfPresent(String.self, forKey: .highlight_phrase)
+
         quizPresent = c.contains(.quiz)
         boxPresent = c.contains(.box)
+        annotationsPresent = c.contains(.annotations)
     }
 }
 
@@ -125,6 +162,7 @@ private enum PointerStyle: String {
     case teach = "teach"
     case spotlight = "spotlight"
     case pilot = "pilot"
+    case doubt = "doubt"
 
     init(raw: String?) {
         switch (raw ?? "teach").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -132,82 +170,167 @@ private enum PointerStyle: String {
             self = .pilot
         case "spotlight":
             self = .spotlight
+        case "doubt":
+            self = .doubt
         default:
             self = .teach
         }
     }
 
     var isPilot: Bool { self == .pilot }
+    var isDoubt: Bool { self == .doubt }
 
     var defaultBadge: String {
-        isPilot ? "PERLA · PILOT MODE" : "PERLA · TEACH MODE"
+        switch self {
+        case .pilot:
+            return "PERLA · PILOT MODE"
+        case .doubt:
+            return "DOUBT MODE · LISTENING"
+        case .teach, .spotlight:
+            return "PERLA · TEACH MODE"
+        }
     }
 
     var modeTag: String {
-        isPilot ? "PILOT MODE" : "TEACH MODE"
+        switch self {
+        case .pilot:
+            return "PILOT MODE"
+        case .doubt:
+            return "DOUBT MODE"
+        case .teach, .spotlight:
+            return "TEACH MODE"
+        }
     }
 
     func ringColor(alpha: CGFloat) -> NSColor {
-        if isPilot {
+        switch self {
+        case .pilot:
             // Warm Coral / Amber (#FF8A3D)
             return NSColor(calibratedRed: 1.0, green: 0.54, blue: 0.24, alpha: alpha)
+        case .doubt:
+            // Warm Amber Halo (#FAB82E)
+            return NSColor(calibratedRed: 0.98, green: 0.72, blue: 0.18, alpha: alpha)
+        case .teach, .spotlight:
+            // Pearl-Cyan (#38DBFF)
+            return NSColor(calibratedRed: 0.22, green: 0.86, blue: 1.0, alpha: alpha)
         }
-        // Pearl-Cyan (#38DBFF)
-        return NSColor(calibratedRed: 0.22, green: 0.86, blue: 1.0, alpha: alpha)
     }
 
     var haloColor: NSColor {
-        ringColor(alpha: 0.22)
+        isDoubt ? ringColor(alpha: 0.28) : ringColor(alpha: 0.22)
     }
 
     var dotColor: NSColor {
-        if isPilot {
+        switch self {
+        case .pilot:
             return NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.44, alpha: 0.95)
+        case .doubt:
+            return NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.34, alpha: 0.98)
+        case .teach, .spotlight:
+            return NSColor(calibratedRed: 0.35, green: 0.94, blue: 1.0, alpha: 0.95)
         }
-        return NSColor(calibratedRed: 0.35, green: 0.94, blue: 1.0, alpha: 0.95)
     }
 
     var arrowFillColor: NSColor {
-        if isPilot {
+        switch self {
+        case .pilot:
             return NSColor(calibratedRed: 1.0, green: 0.54, blue: 0.24, alpha: 1.0)
+        case .doubt:
+            return NSColor(calibratedRed: 0.98, green: 0.72, blue: 0.18, alpha: 1.0)
+        case .teach, .spotlight:
+            return NSColor(calibratedRed: 0.20, green: 0.86, blue: 1.0, alpha: 1.0)
         }
-        return NSColor(calibratedRed: 0.20, green: 0.86, blue: 1.0, alpha: 1.0)
     }
 
     var arrowGlowColor: NSColor {
-        if isPilot {
+        switch self {
+        case .pilot:
             return NSColor(calibratedRed: 1.0, green: 0.48, blue: 0.16, alpha: 0.95)
+        case .doubt:
+            return NSColor(calibratedRed: 0.98, green: 0.66, blue: 0.12, alpha: 0.95)
+        case .teach, .spotlight:
+            return NSColor(calibratedRed: 0.15, green: 0.82, blue: 1.0, alpha: 0.95)
         }
-        return NSColor(calibratedRed: 0.15, green: 0.82, blue: 1.0, alpha: 0.95)
     }
 
     var pillFillColor: NSColor {
-        if isPilot {
+        switch self {
+        case .pilot:
             return NSColor(calibratedRed: 0.11, green: 0.08, blue: 0.06, alpha: 0.92)
+        case .doubt:
+            return NSColor(calibratedRed: 0.13, green: 0.10, blue: 0.04, alpha: 0.93)
+        case .teach, .spotlight:
+            return NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.14, alpha: 0.92)
         }
-        return NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.14, alpha: 0.92)
     }
 
     var cardTintColor: NSColor {
-        if isPilot {
+        switch self {
+        case .pilot:
             return NSColor(calibratedRed: 0.10, green: 0.06, blue: 0.04, alpha: 0.44)
+        case .doubt:
+            return NSColor(calibratedRed: 0.12, green: 0.08, blue: 0.02, alpha: 0.46)
+        case .teach, .spotlight:
+            return NSColor(calibratedRed: 0.04, green: 0.07, blue: 0.13, alpha: 0.44)
         }
-        return NSColor(calibratedRed: 0.04, green: 0.07, blue: 0.13, alpha: 0.44)
     }
 
     var pillBorderColor: NSColor {
-        if isPilot {
+        switch self {
+        case .pilot:
             return NSColor(calibratedRed: 1.0, green: 0.56, blue: 0.26, alpha: 0.88)
+        case .doubt:
+            return NSColor(calibratedRed: 0.98, green: 0.72, blue: 0.18, alpha: 0.92)
+        case .teach, .spotlight:
+            return NSColor(calibratedRed: 0.25, green: 0.86, blue: 1.0, alpha: 0.85)
         }
-        return NSColor(calibratedRed: 0.25, green: 0.86, blue: 1.0, alpha: 0.85)
     }
 
     var badgeTextColor: NSColor {
-        if isPilot {
+        switch self {
+        case .pilot:
             return NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.42, alpha: 1.0)
+        case .doubt:
+            return NSColor(calibratedRed: 1.0, green: 0.82, blue: 0.34, alpha: 1.0)
+        case .teach, .spotlight:
+            return NSColor(calibratedRed: 0.35, green: 0.92, blue: 1.0, alpha: 1.0)
         }
-        return NSColor(calibratedRed: 0.35, green: 0.92, blue: 1.0, alpha: 1.0)
     }
+}
+
+// MARK: - Live Annotations V3 Models & Color Helpers
+
+private func annotationColor(named raw: String?, fallback: NSColor = NSColor(calibratedRed: 0.22, green: 0.86, blue: 1.0, alpha: 1.0)) -> NSColor {
+    switch (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "amber":
+        return NSColor(calibratedRed: 0.98, green: 0.72, blue: 0.18, alpha: 1.0)
+    case "red":
+        return NSColor(calibratedRed: 1.0, green: 0.34, blue: 0.36, alpha: 1.0)
+    case "cyan":
+        return NSColor(calibratedRed: 0.22, green: 0.86, blue: 1.0, alpha: 1.0)
+    case "green":
+        return NSColor(calibratedRed: 0.22, green: 0.90, blue: 0.56, alpha: 1.0)
+    case "violet":
+        return NSColor(calibratedRed: 0.68, green: 0.48, blue: 1.0, alpha: 1.0)
+    default:
+        return fallback
+    }
+}
+
+private enum LiveAnnotationKind {
+    case connector(from: CGPoint, to: CGPoint, label: String, color: NSColor, animated: Bool)
+    case badgePin(pos: CGPoint, number: Int, text: String, color: NSColor)
+    case stamp(pos: CGPoint, kind: String, text: String)
+    case occlusion(pos: CGPoint, size: CGSize, prompt: String, revealed: Bool, countdownTotal: Double)
+}
+
+private struct LiveAnnotationState {
+    let key: String
+    var kind: LiveAnnotationKind
+    var addedAt: CFTimeInterval
+    var veilAlpha: CGFloat
+    var countdownRemaining: Double
+    var countdownTotal: Double
 }
 
 // MARK: - Helper: Rounded Mask Image (Eliminates NSVisualEffectView Square Corners)
@@ -257,9 +380,13 @@ private final class PerlaPointerOverlayView: NSView {
     private var highlightBoxSize: CGSize? = nil
     private var dimBackdropAlpha: CGFloat = 0.0
     private var pulsePhase: CGFloat = 0.0
+    private var dashPhase: CGFloat = 0.0
+    private var lastTickTime: CFTimeInterval = CACurrentMediaTime()
+    private var annotations: [LiveAnnotationState] = []
     private var alphaLevel: CGFloat = 0.0
     private var targetAlpha: CGFloat = 0.0
     private var isHiding: Bool = false
+    private var hasPointerTarget: Bool = false
 
     override var isFlipped: Bool { true } // Top-left origin matches CGWindow coordinates
 
@@ -267,6 +394,157 @@ private final class PerlaPointerOverlayView: NSView {
         currentPos = pos
         startPos = pos
         targetPos = pos
+    }
+
+    func setStyle(_ newStyle: PointerStyle) {
+        style = newStyle
+        needsDisplay = true
+    }
+
+    func clearAnnotations() {
+        if !annotations.isEmpty {
+            annotations.removeAll()
+            needsDisplay = true
+        }
+    }
+
+    func setAnnotations(_ payloads: [AnnotationPayload], screenCGOrigin: CGPoint) {
+        let now = CACurrentMediaTime()
+        var existingByKey: [String: LiveAnnotationState] = [:]
+        for ann in annotations {
+            existingByKey[ann.key] = ann
+        }
+
+        var nextList: [LiveAnnotationState] = []
+        nextList.reserveCapacity(min(16, payloads.count))
+
+        for raw in payloads {
+            if nextList.count >= 16 { break }
+            let kindName = (raw.type ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+            switch kindName {
+            case "connector":
+                guard let fromArr = raw.from, fromArr.count >= 2,
+                      let toArr = raw.to, toArr.count >= 2,
+                      fromArr[0].isFinite, fromArr[1].isFinite,
+                      toArr[0].isFinite, toArr[1].isFinite else {
+                    continue
+                }
+                let fromPt = CGPoint(x: CGFloat(fromArr[0]) - screenCGOrigin.x, y: CGFloat(fromArr[1]) - screenCGOrigin.y)
+                let toPt = CGPoint(x: CGFloat(toArr[0]) - screenCGOrigin.x, y: CGFloat(toArr[1]) - screenCGOrigin.y)
+                let lbl = (raw.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let col = annotationColor(named: raw.color, fallback: NSColor(calibratedRed: 0.98, green: 0.72, blue: 0.18, alpha: 1.0))
+                let anim = raw.animated ?? true
+                let key = "connector:\(Int(fromArr[0].rounded())),\(Int(fromArr[1].rounded()))->\(Int(toArr[0].rounded())),\(Int(toArr[1].rounded())):\(lbl)"
+                let prev = existingByKey[key]
+                nextList.append(
+                    LiveAnnotationState(
+                        key: key,
+                        kind: .connector(from: fromPt, to: toPt, label: lbl, color: col, animated: anim),
+                        addedAt: prev?.addedAt ?? now,
+                        veilAlpha: 1.0,
+                        countdownRemaining: 0.0,
+                        countdownTotal: 0.0
+                    )
+                )
+
+            case "badge_pin":
+                guard let rx = raw.x, let ry = raw.y, rx.isFinite, ry.isFinite else { continue }
+                let pos = CGPoint(x: CGFloat(rx) - screenCGOrigin.x, y: CGFloat(ry) - screenCGOrigin.y)
+                let num = max(1, min(99, raw.number ?? 1))
+                let txt = (raw.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let col = annotationColor(named: raw.color, fallback: NSColor(calibratedRed: 0.22, green: 0.86, blue: 1.0, alpha: 1.0))
+                let key = "badge_pin:\(num):\(Int(rx.rounded())),\(Int(ry.rounded()))"
+                let prev = existingByKey[key]
+                nextList.append(
+                    LiveAnnotationState(
+                        key: key,
+                        kind: .badgePin(pos: pos, number: num, text: txt, color: col),
+                        addedAt: prev?.addedAt ?? now,
+                        veilAlpha: 1.0,
+                        countdownRemaining: 0.0,
+                        countdownTotal: 0.0
+                    )
+                )
+
+            case "stamp":
+                guard let rx = raw.x, let ry = raw.y, rx.isFinite, ry.isFinite else { continue }
+                let pos = CGPoint(x: CGFloat(rx) - screenCGOrigin.x, y: CGFloat(ry) - screenCGOrigin.y)
+                let sk = (raw.kind ?? "green_flag").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let txt = (raw.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let key = "stamp:\(sk):\(Int(rx.rounded())),\(Int(ry.rounded())):\(txt)"
+                let prev = existingByKey[key]
+                nextList.append(
+                    LiveAnnotationState(
+                        key: key,
+                        kind: .stamp(pos: pos, kind: sk, text: txt),
+                        addedAt: prev?.addedAt ?? now,
+                        veilAlpha: 1.0,
+                        countdownRemaining: 0.0,
+                        countdownTotal: 0.0
+                    )
+                )
+
+            case "occlusion":
+                guard let rx = raw.x, let ry = raw.y,
+                      let rw = raw.w, let rh = raw.h,
+                      rx.isFinite, ry.isFinite, rw.isFinite, rh.isFinite,
+                      rw > 0.0, rh > 0.0 else {
+                    continue
+                }
+                let pos = CGPoint(x: CGFloat(rx) - screenCGOrigin.x, y: CGFloat(ry) - screenCGOrigin.y)
+                let size = CGSize(width: CGFloat(min(max(16.0, rw), 2048.0)), height: CGFloat(min(max(16.0, rh), 2048.0)))
+                let prompt = (raw.prompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let revealed = raw.revealed ?? false
+                let cdRaw = raw.countdown_s ?? 0.0
+                let cdTotal = (cdRaw.isFinite && cdRaw > 0.0) ? min(cdRaw, 120.0) : 0.0
+                let key = "occlusion:\(Int(rx.rounded())),\(Int(ry.rounded())):\(Int(rw.rounded()))x\(Int(rh.rounded()))"
+                let prev = existingByKey[key]
+                let initialAlpha: CGFloat
+                let initialCountdownRem: Double
+                let initialCountdownTotal: Double
+                if let existing = prev {
+                    initialAlpha = existing.veilAlpha
+                    if !revealed && cdTotal > 0.0 && abs(cdTotal - existing.countdownTotal) > 0.25 {
+                        initialCountdownRem = cdTotal
+                        initialCountdownTotal = cdTotal
+                    } else {
+                        initialCountdownRem = existing.countdownRemaining
+                        initialCountdownTotal = existing.countdownTotal > 0.0 ? existing.countdownTotal : cdTotal
+                    }
+                } else {
+                    initialAlpha = revealed ? 0.0 : 1.0
+                    initialCountdownRem = cdTotal
+                    initialCountdownTotal = cdTotal
+                }
+                nextList.append(
+                    LiveAnnotationState(
+                        key: key,
+                        kind: .occlusion(pos: pos, size: size, prompt: prompt, revealed: revealed, countdownTotal: initialCountdownTotal),
+                        addedAt: prev?.addedAt ?? now,
+                        veilAlpha: initialAlpha,
+                        countdownRemaining: initialCountdownRem,
+                        countdownTotal: initialCountdownTotal
+                    )
+                )
+
+            default:
+                continue
+            }
+        }
+
+        annotations = nextList
+        needsDisplay = true
+    }
+
+    func showAnnotationsOnly() {
+        isHiding = false
+        targetAlpha = 1.0
+        needsDisplay = true
+    }
+
+    func resetPointerTarget() {
+        hasPointerTarget = false
     }
 
     func moveTo(
@@ -300,6 +578,7 @@ private final class PerlaPointerOverlayView: NSView {
         self.interactiveMode = interactive
         self.highlightBoxSize = boxSize
         self.dimBackdropAlpha = dimBackdrop
+        hasPointerTarget = true
         isHiding = false
         targetAlpha = 1.0
         needsDisplay = true
@@ -313,6 +592,9 @@ private final class PerlaPointerOverlayView: NSView {
     /// Advances animation one frame. Returns `true` when fade-out has finished and the window can be hidden.
     func tick() -> Bool {
         let now = CACurrentMediaTime()
+        let dt = min(0.1, max(0.0, now - lastTickTime))
+        lastTickTime = now
+
         let rawT = min(1.0, max(0.0, (now - animStart) / max(animDuration, 0.001)))
         // Smooth cubic ease-in-out
         let t: CGFloat = rawT < 0.5
@@ -324,6 +606,28 @@ private final class PerlaPointerOverlayView: NSView {
             y: startPos.y + (targetPos.y - startPos.y) * t
         )
         pulsePhase = (pulsePhase + 0.035).truncatingRemainder(dividingBy: 1.0)
+        dashPhase = (dashPhase + CGFloat(dt) * 48.0).truncatingRemainder(dividingBy: 15.0)
+
+        // Advance per-annotation timers (occlusion countdown + smooth ~0.35s reveal fade-out)
+        if !annotations.isEmpty {
+            let fadeStep = CGFloat(dt / 0.35)
+            for idx in 0..<annotations.count {
+                if case .occlusion(_, _, _, let revealed, _) = annotations[idx].kind {
+                    if revealed {
+                        if annotations[idx].veilAlpha > 0.0 {
+                            annotations[idx].veilAlpha = max(0.0, annotations[idx].veilAlpha - fadeStep)
+                        }
+                    } else {
+                        if annotations[idx].veilAlpha < 1.0 {
+                            annotations[idx].veilAlpha = min(1.0, annotations[idx].veilAlpha + fadeStep)
+                        }
+                        if annotations[idx].countdownTotal > 0.0 && annotations[idx].countdownRemaining > 0.0 {
+                            annotations[idx].countdownRemaining = max(0.0, annotations[idx].countdownRemaining - dt)
+                        }
+                    }
+                }
+            }
+        }
 
         if alphaLevel < targetAlpha {
             alphaLevel = min(targetAlpha, alphaLevel + 0.14)
@@ -335,9 +639,396 @@ private final class PerlaPointerOverlayView: NSView {
         if isHiding && alphaLevel <= 0.01 {
             alphaLevel = 0.0
             isHiding = false
+            annotations.removeAll()
             return true
         }
         return false
+    }
+
+    // MARK: - Live Annotations V3 Drawing (100% Click-Through CGContext)
+
+    private func drawAnnotations(in ctx: CGContext, now: CFTimeInterval) {
+        guard !annotations.isEmpty else { return }
+        for ann in annotations {
+            switch ann.kind {
+            case .occlusion(let pos, let size, let prompt, _, _):
+                drawOcclusion(in: ctx, pos: pos, size: size, prompt: prompt, state: ann)
+            case .connector(let from, let to, let label, let color, let animated):
+                drawConnector(in: ctx, from: from, to: to, label: label, color: color, animated: animated)
+            case .badgePin(let pos, let number, let text, let color):
+                drawBadgePin(in: ctx, pos: pos, number: number, text: text, color: color)
+            case .stamp(let pos, let kind, let text):
+                drawStamp(in: ctx, pos: pos, kind: kind, text: text, addedAt: ann.addedAt, now: now)
+            }
+        }
+    }
+
+    private func drawOcclusion(in ctx: CGContext, pos: CGPoint, size: CGSize, prompt: String, state: LiveAnnotationState) {
+        guard state.veilAlpha > 0.008 else { return }
+        let rect = CGRect(
+            x: pos.x - size.width / 2.0,
+            y: pos.y - size.height / 2.0,
+            width: size.width,
+            height: size.height
+        )
+        let cr = min(10.0, min(rect.width, rect.height) / 3.5)
+        let path = CGPath(roundedRect: rect, cornerWidth: cr, cornerHeight: cr, transform: nil)
+        let accent = NSColor(calibratedRed: 0.28, green: 0.88, blue: 1.0, alpha: 1.0)
+        let breathe = 0.5 + 0.5 * sin(pulsePhase * .pi * 2.0)
+
+        ctx.saveGState()
+        ctx.setAlpha(alphaLevel * state.veilAlpha)
+
+        // Opaque-dark frosted glass veil
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: 4), blur: 14.0, color: NSColor.black.withAlphaComponent(0.55).cgColor)
+        ctx.addPath(path)
+        ctx.setFillColor(NSColor(calibratedRed: 0.06, green: 0.08, blue: 0.13, alpha: 0.95).cgColor)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        // Subtle frosted glass sheen & diagonal glaze clipped inside veil
+        ctx.saveGState()
+        ctx.addPath(path)
+        ctx.clip()
+        let sheenRect = CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height * 0.45)
+        ctx.setFillColor(NSColor.white.withAlphaComponent(0.06).cgColor)
+        ctx.fill(sheenRect)
+
+        // Animated thin countdown progress bar along bottom edge
+        if state.countdownTotal > 0.0 {
+            let frac = CGFloat(min(1.0, max(0.0, state.countdownRemaining / state.countdownTotal)))
+            let barH: CGFloat = 3.0
+            let barY = rect.maxY - barH
+            ctx.setFillColor(NSColor.white.withAlphaComponent(0.12).cgColor)
+            ctx.fill(CGRect(x: rect.minX, y: barY, width: rect.width, height: barH))
+            ctx.setFillColor(accent.withAlphaComponent(0.95).cgColor)
+            ctx.fill(CGRect(x: rect.minX, y: barY, width: rect.width * frac, height: barH))
+        }
+        ctx.restoreGState()
+
+        // Glowing border
+        ctx.saveGState()
+        ctx.setShadow(offset: .zero, blur: 10.0, color: accent.withAlphaComponent(0.75).cgColor)
+        ctx.addPath(path)
+        ctx.setStrokeColor(accent.withAlphaComponent(0.72 + 0.24 * breathe).cgColor)
+        ctx.setLineWidth(1.8)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // Crisp prompt text centered inside veil
+        if !prompt.isEmpty {
+            let para = NSMutableParagraphStyle()
+            para.alignment = .center
+            para.lineBreakMode = .byTruncatingTail
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: min(12.5, max(10.0, rect.height * 0.36)), weight: .bold),
+                .foregroundColor: NSColor.white.withAlphaComponent(0.96),
+                .paragraphStyle: para,
+            ]
+            let ns = prompt as NSString
+            let textSize = ns.boundingRect(
+                with: NSSize(width: max(20.0, rect.width - 12.0), height: max(14.0, rect.height - 6.0)),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: attrs
+            )
+            let drawRect = NSRect(
+                x: rect.minX + 6.0,
+                y: rect.midY - ceil(textSize.height) / 2.0 - (state.countdownTotal > 0.0 ? 1.5 : 0.0),
+                width: max(8.0, rect.width - 12.0),
+                height: ceil(textSize.height) + 2.0
+            )
+            ns.draw(with: drawRect, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs)
+        }
+
+        ctx.restoreGState()
+    }
+
+    private func drawConnector(in ctx: CGContext, from: CGPoint, to: CGPoint, label: String, color: NSColor, animated: Bool) {
+        let dx = to.x - from.x
+        let dy = to.y - from.y
+        let dist = hypot(dx, dy)
+        guard dist > 4.0 else { return }
+
+        let mid = CGPoint(x: (from.x + to.x) * 0.5, y: (from.y + to.y) * 0.5)
+        var nx = -dy / dist
+        var ny = dx / dist
+        // Prefer graceful upward arch when roughly horizontal
+        if ny > 0.25 {
+            nx = -nx
+            ny = -ny
+        }
+        let bend = min(68.0, max(18.0, dist * 0.18))
+        let ctrl = CGPoint(x: mid.x + nx * bend, y: mid.y + ny * bend)
+
+        // Pull endpoint back slightly so line doesn't poke past arrowhead tip
+        let tanX = to.x - ctrl.x
+        let tanY = to.y - ctrl.y
+        let tanLen = max(1.0, hypot(tanX, tanY))
+        let ux = tanX / tanLen
+        let uy = tanY / tanLen
+        let lineEnd = CGPoint(x: to.x - ux * 8.0, y: to.y - uy * 8.0)
+
+        let curve = CGMutablePath()
+        curve.move(to: from)
+        curve.addQuadCurve(to: lineEnd, control: ctrl)
+
+        ctx.saveGState()
+        // Soft drop glow under curve
+        ctx.saveGState()
+        ctx.setShadow(offset: .zero, blur: 10.0, color: color.withAlphaComponent(0.85).cgColor)
+        ctx.addPath(curve)
+        ctx.setStrokeColor(color.withAlphaComponent(0.35).cgColor)
+        ctx.setLineWidth(5.0)
+        ctx.setLineCap(.round)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // Main smooth quadratic Bézier stroke (marching dashes when animated)
+        ctx.saveGState()
+        ctx.addPath(curve)
+        ctx.setStrokeColor(color.withAlphaComponent(0.96).cgColor)
+        ctx.setLineWidth(2.6)
+        ctx.setLineCap(.round)
+        if animated {
+            ctx.setLineDash(phase: -dashPhase, lengths: [9.0, 6.0])
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // Subtle origin anchor dot at `from`
+        ctx.setFillColor(color.cgColor)
+        ctx.fillEllipse(in: CGRect(x: from.x - 4.0, y: from.y - 4.0, width: 8.0, height: 8.0))
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.9).cgColor)
+        ctx.setLineWidth(1.2)
+        ctx.strokeEllipse(in: CGRect(x: from.x - 4.0, y: from.y - 4.0, width: 8.0, height: 8.0))
+
+        // Crisp directional arrowhead at `to`
+        let headLen: CGFloat = 13.0
+        let headHalfW: CGFloat = 5.8
+        let px = -uy
+        let py = ux
+        let baseCenter = CGPoint(x: to.x - ux * headLen, y: to.y - uy * headLen)
+        let leftWing = CGPoint(x: baseCenter.x + px * headHalfW, y: baseCenter.y + py * headHalfW)
+        let rightWing = CGPoint(x: baseCenter.x - px * headHalfW, y: baseCenter.y - py * headHalfW)
+        let notch = CGPoint(x: to.x - ux * (headLen * 0.72), y: to.y - uy * (headLen * 0.72))
+
+        let headPath = CGMutablePath()
+        headPath.move(to: to)
+        headPath.addLine(to: leftWing)
+        headPath.addLine(to: notch)
+        headPath.addLine(to: rightWing)
+        headPath.closeSubpath()
+
+        ctx.saveGState()
+        ctx.setShadow(offset: .zero, blur: 8.0, color: color.withAlphaComponent(0.9).cgColor)
+        ctx.addPath(headPath)
+        ctx.setFillColor(color.cgColor)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        // Compact dark-glass midpoint pill tag if label is non-empty
+        if !label.isEmpty {
+            let qMid = CGPoint(
+                x: 0.25 * from.x + 0.5 * ctrl.x + 0.25 * to.x,
+                y: 0.25 * from.y + 0.5 * ctrl.y + 0.25 * to.y
+            )
+            drawCompactPillTag(in: ctx, center: qMid, text: label, borderColor: color, fillColor: NSColor(calibratedRed: 0.07, green: 0.09, blue: 0.14, alpha: 0.92))
+        }
+
+        ctx.restoreGState()
+    }
+
+    private func drawBadgePin(in ctx: CGContext, pos: CGPoint, number: Int, text: String, color: NSColor) {
+        let radius: CGFloat = 13.0
+        let pulseR = radius + pulsePhase * 12.0
+        let pulseAlpha = (1.0 - pulsePhase) * 0.65
+
+        ctx.saveGState()
+        // Subtle pulse ring
+        ctx.setStrokeColor(color.withAlphaComponent(pulseAlpha).cgColor)
+        ctx.setLineWidth(1.8)
+        ctx.strokeEllipse(in: CGRect(x: pos.x - pulseR, y: pos.y - pulseR, width: pulseR * 2.0, height: pulseR * 2.0))
+
+        // Circular badge body
+        let circleRect = CGRect(x: pos.x - radius, y: pos.y - radius, width: radius * 2.0, height: radius * 2.0)
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: 3), blur: 10.0, color: color.withAlphaComponent(0.75).cgColor)
+        ctx.setFillColor(NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.14, alpha: 0.94).cgColor)
+        ctx.fillEllipse(in: circleRect)
+        ctx.restoreGState()
+
+        ctx.setStrokeColor(color.cgColor)
+        ctx.setLineWidth(2.2)
+        ctx.strokeEllipse(in: circleRect)
+
+        // Centered bold number
+        let numStr = "\(number)" as NSString
+        let para = NSMutableParagraphStyle()
+        para.alignment = .center
+        let numAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12.5, weight: .heavy),
+            .foregroundColor: NSColor.white,
+            .paragraphStyle: para,
+        ]
+        let numBounds = numStr.boundingRect(with: NSSize(width: radius * 2.0, height: radius * 2.0), options: [.usesLineFragmentOrigin], attributes: numAttrs)
+        numStr.draw(
+            with: NSRect(
+                x: pos.x - radius,
+                y: pos.y - ceil(numBounds.height) / 2.0 - 0.5,
+                width: radius * 2.0,
+                height: ceil(numBounds.height) + 2.0
+            ),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: numAttrs
+        )
+
+        // Optional short pill caption beside badge
+        if !text.isEmpty {
+            let textAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+                .foregroundColor: NSColor.white.withAlphaComponent(0.96),
+            ]
+            let ns = text as NSString
+            let tb = ns.boundingRect(with: NSSize(width: 220.0, height: 26.0), options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: textAttrs)
+            let pillW = ceil(tb.width) + 16.0
+            let pillH = max(22.0, ceil(tb.height) + 8.0)
+            var pillX = pos.x + radius + 7.0
+            if pillX + pillW > bounds.width - 12.0 {
+                pillX = max(12.0, pos.x - radius - 7.0 - pillW)
+            }
+            let pillY = min(max(8.0, pos.y - pillH / 2.0), max(8.0, bounds.height - pillH - 8.0))
+            let pillRect = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
+            let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 9.0, cornerHeight: 9.0, transform: nil)
+
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: 3), blur: 10.0, color: NSColor.black.withAlphaComponent(0.50).cgColor)
+            ctx.addPath(pillPath)
+            ctx.setFillColor(NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.14, alpha: 0.90).cgColor)
+            ctx.fillPath()
+            ctx.restoreGState()
+
+            ctx.addPath(pillPath)
+            ctx.setStrokeColor(color.withAlphaComponent(0.75).cgColor)
+            ctx.setLineWidth(1.3)
+            ctx.strokePath()
+
+            ns.draw(
+                with: NSRect(x: pillX + 8.0, y: pillY + (pillH - ceil(tb.height)) / 2.0, width: pillW - 16.0, height: ceil(tb.height) + 2.0),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: textAttrs
+            )
+        }
+
+        ctx.restoreGState()
+    }
+
+    private func drawStamp(in ctx: CGContext, pos: CGPoint, kind: String, text: String, addedAt: CFTimeInterval, now: CFTimeInterval) {
+        let themeColor: NSColor
+        let bgFill: NSColor
+        let defaultText: String
+        let prefix: String
+        switch kind {
+        case "red_flag":
+            themeColor = NSColor(calibratedRed: 1.0, green: 0.34, blue: 0.36, alpha: 1.0)
+            bgFill = NSColor(calibratedRed: 0.22, green: 0.05, blue: 0.07, alpha: 0.90)
+            defaultText = "RED FLAG"
+            prefix = "🚩"
+        case "warning":
+            themeColor = NSColor(calibratedRed: 0.98, green: 0.72, blue: 0.18, alpha: 1.0)
+            bgFill = NSColor(calibratedRed: 0.20, green: 0.13, blue: 0.03, alpha: 0.90)
+            defaultText = "EDGE CASE"
+            prefix = "⚠️"
+        default:
+            themeColor = NSColor(calibratedRed: 0.22, green: 0.90, blue: 0.56, alpha: 1.0)
+            bgFill = NSColor(calibratedRed: 0.04, green: 0.18, blue: 0.11, alpha: 0.90)
+            defaultText = "GREEN FLAG"
+            prefix = "🟢"
+        }
+
+        let rawText = text.isEmpty ? defaultText : text
+        let displayText: String
+        if rawText.hasPrefix("🟢") || rawText.hasPrefix("🚩") || rawText.hasPrefix("⚠") || rawText.hasPrefix("✅") {
+            displayText = rawText
+        } else {
+            displayText = "\(prefix) \(rawText)"
+        }
+
+        // Subtle spring-in scale animation when newly added (~0.42s)
+        let age = max(0.0, now - addedAt)
+        let scale: CGFloat
+        if age < 0.45 {
+            let s = 1.0 - exp(-9.5 * age) * cos(14.5 * age)
+            scale = CGFloat(max(0.2, min(1.16, s)))
+        } else {
+            scale = 1.0
+        }
+
+        ctx.saveGState()
+        ctx.translateBy(x: pos.x, y: pos.y)
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: -pos.x, y: -pos.y)
+
+        drawCompactPillTag(
+            in: ctx,
+            center: pos,
+            text: displayText,
+            borderColor: themeColor,
+            fillColor: bgFill,
+            fontSize: 12.0,
+            textColor: NSColor.white
+        )
+
+        ctx.restoreGState()
+    }
+
+    private func drawCompactPillTag(
+        in ctx: CGContext,
+        center: CGPoint,
+        text: String,
+        borderColor: NSColor,
+        fillColor: NSColor,
+        fontSize: CGFloat = 11.5,
+        textColor: NSColor = .white
+    ) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: fontSize, weight: .bold),
+            .foregroundColor: textColor,
+        ]
+        let ns = text as NSString
+        let tb = ns.boundingRect(with: NSSize(width: 240.0, height: 28.0), options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs)
+        let pillW = ceil(tb.width) + 18.0
+        let pillH = max(24.0, ceil(tb.height) + 10.0)
+        let clampedX = min(max(10.0, center.x - pillW / 2.0), max(10.0, bounds.width - pillW - 10.0))
+        let clampedY = min(max(10.0, center.y - pillH / 2.0), max(10.0, bounds.height - pillH - 10.0))
+        let pillRect = CGRect(x: clampedX, y: clampedY, width: pillW, height: pillH)
+        let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 10.0, cornerHeight: 10.0, transform: nil)
+
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: 4), blur: 12.0, color: NSColor.black.withAlphaComponent(0.55).cgColor)
+        ctx.addPath(pillPath)
+        ctx.setFillColor(fillColor.cgColor)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        ctx.saveGState()
+        ctx.setShadow(offset: .zero, blur: 6.0, color: borderColor.withAlphaComponent(0.60).cgColor)
+        ctx.addPath(pillPath)
+        ctx.setStrokeColor(borderColor.withAlphaComponent(0.90).cgColor)
+        ctx.setLineWidth(1.6)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        ns.draw(
+            with: NSRect(
+                x: clampedX + 9.0,
+                y: clampedY + (pillH - ceil(tb.height)) / 2.0,
+                width: pillW - 18.0,
+                height: ceil(tb.height) + 2.0
+            ),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: attrs
+        )
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -374,6 +1065,14 @@ private final class PerlaPointerOverlayView: NSView {
             ctx.setFillColor(NSColor(calibratedWhite: 0.0, alpha: dimBackdropAlpha).cgColor)
             ctx.fillPath(using: .evenOdd)
             ctx.restoreGState()
+        }
+
+        // 0.25. On-Screen Live Annotations V3 (100% click-through)
+        drawAnnotations(in: ctx, now: CACurrentMediaTime())
+
+        if !hasPointerTarget {
+            ctx.restoreGState()
+            return
         }
 
         // 0.5. Optional Glowing Bounding Highlight Box with Corner Accents
@@ -728,6 +1427,21 @@ private struct InteractivePillState {
     var showAsk: Bool = false
     var quiz: QuizPayload? = nil
 
+    // V3 Doubt Mode, Feynman Check-In & Active Beat Highlight
+    var doubtMode: Bool = false
+    var feynmanMode: Bool = false
+    var feynmanRemainingSeconds: Double = 0.0
+    var audioLevel: Double = 0.0
+    var highlightPhrase: String = ""
+
+    var isDoubtActive: Bool {
+        doubtMode || style == .doubt
+    }
+
+    var effectiveStyle: PointerStyle {
+        isDoubtActive ? .doubt : style
+    }
+
     var canExplain: Bool {
         allowDynamicExplain || explainDepth < maxExplainDepth
     }
@@ -784,6 +1498,10 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
     private var progressTrackLayer: CALayer?
     private var progressFillLayer: CALayer?
     private var bodyField: NSTextField?
+    private var feynmanContainerView: FlippedCardContentView?
+    private var feynmanTitleField: NSTextField?
+    private var feynmanDoneButton: FirstClickPillButton?
+    private var feynmanLevelBars: [CALayer] = []
     private var quizContainerView: FlippedCardContentView?
     private var quizQuestionField: NSTextField?
     private var quizFeedbackField: NSTextField?
@@ -806,9 +1524,11 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
     private var lastTargetScreen: NSScreen? = nil
     private var programmaticPanelMoveDepth: Int = 0
 
-    // Countdown & speaking-dot animation tracking
+    // Countdown, Feynman audio-level & speaking-dot animation tracking
     private var countdownTotal: Double = 0.0
     private var countdownRemaining: Double = 0.0
+    private var displayedAudioLevel: Double = 0.0
+    private var feynmanLastDisplayedSec: Int = -1
     private var lastTickMediaTime: CFTimeInterval = CACurrentMediaTime()
     private var speakingDotPhase: CGFloat = 0.0
 
@@ -990,6 +1710,43 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
         bodyLbl.maximumNumberOfLines = 6
         content.addSubview(bodyLbl)
 
+        // 2.5. Voice Feynman Check-In Mode Strip (V3)
+        let feynmanBox = FlippedCardContentView(frame: .zero)
+        feynmanBox.wantsLayer = true
+        feynmanBox.layer?.backgroundColor = NSColor(calibratedRed: 0.08, green: 0.25, blue: 0.30, alpha: 0.42).cgColor
+        feynmanBox.layer?.cornerRadius = 10.0
+        feynmanBox.layer?.borderWidth = 1.1
+        feynmanBox.layer?.borderColor = NSColor(calibratedRed: 0.26, green: 0.90, blue: 0.78, alpha: 0.75).cgColor
+        feynmanBox.isHidden = true
+
+        let feynmanLbl = NSTextField(labelWithString: "🎙 Explain Back")
+        feynmanLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .bold)
+        feynmanLbl.textColor = NSColor(calibratedRed: 0.38, green: 0.98, blue: 0.84, alpha: 1.0)
+        feynmanLbl.lineBreakMode = .byTruncatingTail
+        feynmanLbl.usesSingleLineMode = true
+        feynmanBox.addSubview(feynmanLbl)
+
+        let feynmanBtn = FirstClickPillButton(frame: NSRect(x: 0, y: 0, width: 114, height: 24))
+        feynmanBtn.layer?.cornerRadius = 7.0
+        feynmanBtn.normalBgColor = NSColor(calibratedRed: 0.16, green: 0.78, blue: 0.56, alpha: 0.30)
+        feynmanBtn.highlightBgColor = NSColor(calibratedRed: 0.16, green: 0.78, blue: 0.56, alpha: 0.52)
+        feynmanBtn.normalBorderColor = NSColor(calibratedRed: 0.28, green: 0.94, blue: 0.72, alpha: 0.80)
+        feynmanBtn.highlightBorderColor = NSColor.white.withAlphaComponent(0.90)
+        feynmanBtn.toolTip = "Finish Voice Explain-Back"
+        feynmanBtn.target = self
+        feynmanBtn.action = #selector(onFeynmanDoneClicked)
+        feynmanBox.addSubview(feynmanBtn)
+
+        var levelBars: [CALayer] = []
+        for _ in 0..<16 {
+            let bar = CALayer()
+            bar.cornerRadius = 1.5
+            bar.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+            feynmanBox.layer?.addSublayer(bar)
+            levelBars.append(bar)
+        }
+        content.addSubview(feynmanBox)
+
         // 3. Optional Micro-Quiz Container
         let quizBox = FlippedCardContentView(frame: .zero)
         quizBox.wantsLayer = true
@@ -1088,6 +1845,10 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
         self.progressTrackLayer = pTrack
         self.progressFillLayer = pFill
         self.bodyField = bodyLbl
+        self.feynmanContainerView = feynmanBox
+        self.feynmanTitleField = feynmanLbl
+        self.feynmanDoneButton = feynmanBtn
+        self.feynmanLevelBars = levelBars
         self.quizContainerView = quizBox
         self.quizQuestionField = qLbl
         self.quizFeedbackField = fbLbl
@@ -1106,6 +1867,13 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
 
     private func formatHeaderBadge() -> String {
         let rawBadge = pillState.badge.trimmingCharacters(in: .whitespacesAndNewlines)
+        if pillState.isDoubtActive {
+            let status = "DOUBT MODE · LISTENING"
+            if rawBadge.isEmpty || rawBadge.uppercased().contains("DOUBT MODE") {
+                return status
+            }
+            return "\(status) · \(rawBadge)"
+        }
         if let idx = pillState.stepIndex, let total = pillState.totalSteps, total > 0 {
             let stepPrefix = "STEP \(idx + 1) / \(total)"
             if rawBadge.isEmpty {
@@ -1117,7 +1885,91 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
             }
             return "\(stepPrefix) · \(rawBadge)"
         }
-        return rawBadge.isEmpty ? pillState.style.defaultBadge : rawBadge
+        return rawBadge.isEmpty ? pillState.effectiveStyle.defaultBadge : rawBadge
+    }
+
+    private func formatFeynmanTitle() -> String {
+        let rem = max(0.0, pillState.feynmanRemainingSeconds)
+        if rem > 0.05 {
+            let secs = Int(ceil(rem))
+            return "🎙 Explain Back · \(secs)s"
+        }
+        return "🎙 Explain Back"
+    }
+
+    private func updateFeynmanAudioMeterVisual() {
+        guard let feynmanBox = feynmanContainerView, !feynmanBox.isHidden, !feynmanLevelBars.isEmpty else {
+            return
+        }
+        let padX: CGFloat = 10.0
+        let barCount = feynmanLevelBars.count
+        let availW = max(20.0, feynmanBox.bounds.width - padX * 2.0)
+        let gap: CGFloat = 3.0
+        let barW = max(2.0, (availW - gap * CGFloat(barCount - 1)) / CGFloat(barCount))
+        let maxBarH: CGFloat = 14.0
+        let baseY: CGFloat = feynmanBox.bounds.height - 9.0
+        let level = min(1.0, max(0.0, displayedAudioLevel))
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (i, bar) in feynmanLevelBars.enumerated() {
+            let posFrac = CGFloat(i) / CGFloat(max(1, barCount - 1))
+            let wave = 0.5 + 0.5 * sin(speakingDotPhase * 1.4 + CGFloat(i) * 0.65)
+            let threshold = Double(i + 1) / Double(barCount)
+            let isLit = level >= (threshold - 0.04) && level > 0.02
+            let shaped = isLit ? (0.35 + 0.65 * (0.65 + 0.35 * Double(wave))) : (0.16 + 0.10 * Double(wave))
+            let barH = max(3.0, min(maxBarH, maxBarH * CGFloat(shaped * max(0.25, isLit ? max(0.55, level) : 0.28))))
+            let bx = padX + CGFloat(i) * (barW + gap)
+            bar.frame = CGRect(x: bx, y: baseY - barH, width: barW, height: barH)
+            if isLit {
+                if posFrac > 0.78 {
+                    bar.backgroundColor = NSColor(calibratedRed: 0.98, green: 0.72, blue: 0.18, alpha: 0.95).cgColor
+                } else {
+                    bar.backgroundColor = NSColor(calibratedRed: 0.26, green: 0.96, blue: 0.78, alpha: 0.95).cgColor
+                }
+            } else {
+                bar.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+            }
+        }
+        CATransaction.commit()
+    }
+
+    private func buildBodyAttributedString(bodyText: String, highlightPhrase: String, accentColor: NSColor) -> (NSAttributedString, String) {
+        let baseFont = NSFont.systemFont(ofSize: 13.0, weight: .medium)
+        let boldFont = NSFont.systemFont(ofSize: 13.0, weight: .bold)
+        let para = NSMutableParagraphStyle()
+        para.lineBreakMode = .byWordWrapping
+
+        let baseAttrs: [NSAttributedString.Key: Any] = [
+            .font: baseFont,
+            .foregroundColor: NSColor.white.withAlphaComponent(0.95),
+            .paragraphStyle: para,
+        ]
+        let hiAttrs: [NSAttributedString.Key: Any] = [
+            .font: boldFont,
+            .foregroundColor: accentColor,
+            .paragraphStyle: para,
+        ]
+
+        if highlightPhrase.isEmpty {
+            return (NSAttributedString(string: bodyText, attributes: baseAttrs), bodyText)
+        }
+        if bodyText.isEmpty {
+            return (NSAttributedString(string: highlightPhrase, attributes: hiAttrs), highlightPhrase)
+        }
+
+        let nsBody = bodyText as NSString
+        let range = nsBody.range(of: highlightPhrase, options: [.caseInsensitive])
+        if range.location != NSNotFound {
+            let attr = NSMutableAttributedString(string: bodyText, attributes: baseAttrs)
+            attr.addAttributes(hiAttrs, range: range)
+            return (attr, bodyText)
+        }
+
+        let combined = "\(highlightPhrase)\n\(bodyText)"
+        let attr = NSMutableAttributedString(string: highlightPhrase, attributes: hiAttrs)
+        attr.append(NSAttributedString(string: "\n\(bodyText)", attributes: baseAttrs))
+        return (attr, combined)
     }
 
     private func formatExplainTitle() -> String {
@@ -1277,6 +2129,9 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
               let pTrack = progressTrackLayer,
               let pFill = progressFillLayer,
               let bodyLbl = bodyField,
+              let feynmanBox = feynmanContainerView,
+              let feynmanLbl = feynmanTitleField,
+              let feynmanBtn = feynmanDoneButton,
               let quizBox = quizContainerView,
               let prevBtn = prevButton,
               let explainBtn = explainButton,
@@ -1288,7 +2143,8 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
             return NSSize(width: cardWidth, height: 120)
         }
 
-        let style = pillState.style
+        let style = pillState.effectiveStyle
+        let isDoubt = pillState.isDoubtActive
         let padX: CGFloat = 14.0
         let contentW = cardWidth - padX * 2.0
         var y: CGFloat = 12.0
@@ -1321,17 +2177,23 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
         }
         CATransaction.commit()
 
-        // 2. Body Text
+        // 2. Body Text (with optional V3 active-beat highlight_phrase)
         let bodyText = pillState.label.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !bodyText.isEmpty {
+        let highlightPhrase = pillState.highlightPhrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !bodyText.isEmpty || !highlightPhrase.isEmpty {
             y += 9.0
+            let (attrBody, measureStr) = buildBodyAttributedString(
+                bodyText: bodyText,
+                highlightPhrase: highlightPhrase,
+                accentColor: style.badgeTextColor
+            )
             let bodyH = measureTextHeight(
-                bodyText,
-                font: NSFont.systemFont(ofSize: 13.0, weight: .medium),
+                measureStr,
+                font: NSFont.systemFont(ofSize: 13.0, weight: .semibold),
                 maxWidth: contentW,
                 maxLines: 6
             )
-            bodyLbl.stringValue = bodyText
+            bodyLbl.attributedStringValue = attrBody
             bodyLbl.preferredMaxLayoutWidth = contentW
             bodyLbl.frame = NSRect(x: padX, y: y, width: contentW, height: bodyH)
             bodyLbl.isHidden = false
@@ -1339,6 +2201,25 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
         } else {
             bodyLbl.stringValue = ""
             bodyLbl.isHidden = true
+        }
+
+        // 2.5. Voice Feynman Check-In Strip (V3)
+        if pillState.feynmanMode {
+            y += 9.0
+            let feynmanH: CGFloat = 58.0
+            feynmanBox.isHidden = false
+            feynmanBox.frame = NSRect(x: padX, y: y, width: contentW, height: feynmanH)
+            let fPad: CGFloat = 10.0
+            let doneW: CGFloat = 114.0
+            feynmanLbl.stringValue = formatFeynmanTitle()
+            feynmanLastDisplayedSec = Int(ceil(max(0.0, pillState.feynmanRemainingSeconds)))
+            feynmanLbl.frame = NSRect(x: fPad, y: 11.0, width: contentW - fPad * 2.0 - doneW - 8.0, height: 16.0)
+            feynmanBtn.frame = NSRect(x: contentW - fPad - doneW, y: 7.0, width: doneW, height: 24.0)
+            feynmanBtn.attributedTitle = styledButtonTitle("Done Speaking ✓", size: 11.0, weight: .bold, color: .white)
+            updateFeynmanAudioMeterVisual()
+            y += feynmanH
+        } else {
+            feynmanBox.isHidden = true
         }
 
         // 3. Optional Micro-Quiz Row (Tier 2)
@@ -1352,13 +2233,36 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
         // 4. Action Toolbar Row
         y += 11.0
         let btnH: CGFloat = 28.0
-        let gap: CGFloat = 6.0
+        let gap: CGFloat = isDoubt && pillState.showAsk ? 5.0 : 6.0
 
-        prevBtn.frame = NSRect(x: padX, y: y, width: 30.0, height: btnH)
+        let prevW: CGFloat = isDoubt && pillState.showAsk ? 28.0 : 30.0
+        prevBtn.frame = NSRect(x: padX, y: y, width: prevW, height: btnH)
         prevBtn.attributedTitle = styledButtonTitle("←", size: 13.0, weight: .bold, color: .white)
         prevBtn.isEnabled = pillState.hasPrev
 
-        let explainW: CGFloat = pillState.showAsk ? 108.0 : 134.0
+        let explainW: CGFloat
+        let pauseW: CGFloat
+        let askW: CGFloat
+        let nextW: CGFloat
+        if isDoubt {
+            if pillState.showAsk {
+                explainW = 84.0
+                pauseW = 76.0
+                askW = 54.0
+                nextW = 66.0
+            } else {
+                explainW = 120.0
+                pauseW = 84.0
+                askW = 0.0
+                nextW = 76.0
+            }
+        } else {
+            explainW = pillState.showAsk ? 108.0 : 134.0
+            pauseW = 30.0
+            askW = 60.0
+            nextW = 76.0
+        }
+
         explainBtn.frame = NSRect(x: prevBtn.frame.maxX + gap, y: y, width: explainW, height: btnH)
         explainBtn.attributedTitle = styledButtonTitle(formatExplainTitle(), size: 11.5, weight: .semibold, color: .white)
         explainBtn.isEnabled = pillState.canExplain
@@ -1367,26 +2271,32 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
         explainBtn.normalBorderColor = style.ringColor(alpha: 0.35)
         explainBtn.highlightBorderColor = style.pillBorderColor
 
-        pauseBtn.frame = NSRect(x: explainBtn.frame.maxX + gap, y: y, width: 30.0, height: btnH)
-        let pauseGlyph = pillState.paused ? "▶" : "⏸"
-        pauseBtn.attributedTitle = styledButtonTitle(pauseGlyph, size: 12.0, weight: .semibold, color: .white)
-        if pillState.paused {
-            pauseBtn.normalBgColor = NSColor.systemOrange.withAlphaComponent(0.28)
-            pauseBtn.normalBorderColor = NSColor.systemOrange.withAlphaComponent(0.75)
+        pauseBtn.frame = NSRect(x: explainBtn.frame.maxX + gap, y: y, width: pauseW, height: btnH)
+        if isDoubt {
+            pauseBtn.attributedTitle = styledButtonTitle("▶ Resume", size: 11.5, weight: .bold, color: .white)
+            pauseBtn.normalBgColor = NSColor(calibratedRed: 0.98, green: 0.72, blue: 0.18, alpha: 0.32)
+            pauseBtn.highlightBgColor = NSColor(calibratedRed: 0.98, green: 0.72, blue: 0.18, alpha: 0.52)
+            pauseBtn.normalBorderColor = NSColor(calibratedRed: 0.98, green: 0.72, blue: 0.18, alpha: 0.88)
         } else {
-            pauseBtn.normalBgColor = NSColor.white.withAlphaComponent(0.11)
-            pauseBtn.normalBorderColor = NSColor.white.withAlphaComponent(0.18)
+            let pauseGlyph = pillState.paused ? "▶" : "⏸"
+            pauseBtn.attributedTitle = styledButtonTitle(pauseGlyph, size: 12.0, weight: .semibold, color: .white)
+            if pillState.paused {
+                pauseBtn.normalBgColor = NSColor.systemOrange.withAlphaComponent(0.28)
+                pauseBtn.normalBorderColor = NSColor.systemOrange.withAlphaComponent(0.75)
+            } else {
+                pauseBtn.normalBgColor = NSColor.white.withAlphaComponent(0.11)
+                pauseBtn.normalBorderColor = NSColor.white.withAlphaComponent(0.18)
+            }
         }
 
         if pillState.showAsk {
             askBtn.isHidden = false
-            askBtn.frame = NSRect(x: pauseBtn.frame.maxX + gap, y: y, width: 60.0, height: btnH)
-            askBtn.attributedTitle = styledButtonTitle("🎙 Ask", size: 11.5, weight: .semibold, color: .white)
+            askBtn.frame = NSRect(x: pauseBtn.frame.maxX + gap, y: y, width: askW, height: btnH)
+            askBtn.attributedTitle = styledButtonTitle("🎙 Ask", size: 11.0, weight: .semibold, color: .white)
         } else {
             askBtn.isHidden = true
         }
 
-        let nextW: CGFloat = 76.0
         nextBtn.frame = NSRect(x: cardWidth - padX - nextW, y: y, width: nextW, height: btnH)
         let nextTitle = pillState.hasNext ? "Next →" : "Done ✓"
         nextBtn.attributedTitle = styledButtonTitle(nextTitle, size: 12.0, weight: .bold, color: .white)
@@ -1413,7 +2323,7 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
         CATransaction.commit()
 
         y += btnH + 12.0
-        let totalH = min(440.0, max(86.0, ceil(y)))
+        let totalH = min(500.0, max(86.0, ceil(y)))
         let cardSize = NSSize(width: cardWidth, height: totalH)
 
         CATransaction.begin()
@@ -1433,15 +2343,19 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
         guard let dot = statusDotView else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if pillState.paused {
+        if pillState.isDoubtActive {
+            let pulse = 0.5 + 0.5 * sin(speakingDotPhase)
+            dot.layer?.backgroundColor = NSColor(calibratedRed: 0.98, green: 0.72, blue: 0.18, alpha: 1.0).cgColor
+            dot.layer?.opacity = Float(0.42 + 0.58 * pulse)
+        } else if pillState.paused {
             dot.layer?.backgroundColor = NSColor.systemOrange.cgColor
             dot.layer?.opacity = 1.0
-        } else if pillState.speaking {
+        } else if pillState.speaking || pillState.feynmanMode {
             let pulse = 0.5 + 0.5 * sin(speakingDotPhase)
             dot.layer?.backgroundColor = NSColor(calibratedRed: 0.24, green: 0.96, blue: 0.68, alpha: 1.0).cgColor
             dot.layer?.opacity = Float(0.45 + 0.55 * pulse)
         } else {
-            dot.layer?.backgroundColor = pillState.style.badgeTextColor.withAlphaComponent(0.70).cgColor
+            dot.layer?.backgroundColor = pillState.effectiveStyle.badgeTextColor.withAlphaComponent(0.70).cgColor
             dot.layer?.opacity = 0.85
         }
         CATransaction.commit()
@@ -1714,8 +2628,12 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
     }
 
     @objc private func onPauseResumeClicked() {
-        let act = pillState.paused ? "resume" : "pause"
+        let act = (pillState.paused || pillState.isDoubtActive) ? "resume" : "pause"
         emitPillAction(act)
+    }
+
+    @objc private func onFeynmanDoneClicked() {
+        emitPillAction("feynman_done")
     }
 
     @objc private func onAskClicked() {
@@ -1859,6 +2777,17 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
         return (chosen, CGPoint(x: clampedLocalX, y: clampedLocalY))
     }
 
+    private func currentScreenCGOrigin() -> CGPoint {
+        let ph = primaryScreenHeight()
+        if currentScreenFrame != .zero {
+            return CGPoint(x: currentScreenFrame.minX, y: ph - currentScreenFrame.maxY)
+        }
+        if let scr = lastTargetScreen ?? NSScreen.main ?? NSScreen.screens.first {
+            return CGPoint(x: scr.frame.minX, y: ph - scr.frame.maxY)
+        }
+        return .zero
+    }
+
     // MARK: - Animation Loop & Lifecycle
 
     private func startAnimationTimer() {
@@ -1872,12 +2801,27 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
 
             if self.pillVisible {
                 self.reconcilePillHoverState()
-                if self.pillState.speaking && !self.pillState.paused {
+                let shouldPulse = self.pillState.isDoubtActive || self.pillState.feynmanMode || (self.pillState.speaking && !self.pillState.paused)
+                if shouldPulse {
                     self.speakingDotPhase = (self.speakingDotPhase + CGFloat(dt) * 6.0)
                         .truncatingRemainder(dividingBy: .pi * 2.0)
                     self.updateStatusDotAppearance()
                 }
-                if self.countdownTotal > 0.0 && !self.isPillHovered && !self.pillState.paused {
+                if self.pillState.feynmanMode {
+                    if !self.pillState.paused && self.pillState.feynmanRemainingSeconds > 0.0 {
+                        self.pillState.feynmanRemainingSeconds = max(0.0, self.pillState.feynmanRemainingSeconds - dt)
+                        let secInt = Int(ceil(self.pillState.feynmanRemainingSeconds))
+                        if secInt != self.feynmanLastDisplayedSec {
+                            self.feynmanLastDisplayedSec = secInt
+                            self.feynmanTitleField?.stringValue = self.formatFeynmanTitle()
+                        }
+                    }
+                    let targetLvl = min(1.0, max(0.0, self.pillState.audioLevel))
+                    let smooth = min(1.0, dt * 16.0)
+                    self.displayedAudioLevel += (targetLvl - self.displayedAudioLevel) * smooth
+                    self.updateFeynmanAudioMeterVisual()
+                }
+                if self.countdownTotal > 0.0 && !self.isPillHovered && !self.pillState.paused && !self.pillState.isDoubtActive {
                     self.countdownRemaining = max(0.0, self.countdownRemaining - dt)
                     self.updateCountdownBarVisual()
                 }
@@ -1908,6 +2852,8 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
 
     private func finishHidingWindow() {
         stopAnimationTimer()
+        overlayView?.clearAnnotations()
+        overlayView?.resetPointerTarget()
         window?.orderOut(nil)
         hideTutorPanel(immediate: true)
         isVisible = false
@@ -2002,7 +2948,9 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
             tourGeneration &+= 1
             cancelPendingTimers()
             guard let x = cmd.x, let y = cmd.y, x.isFinite, y.isFinite else { return }
-            let style = PointerStyle(raw: cmd.style)
+            let baseStyle = PointerStyle(raw: cmd.style)
+            let isDoubt = (cmd.doubt_mode ?? false) || baseStyle == .doubt
+            let style: PointerStyle = isDoubt ? .doubt : baseStyle
             let label = (cmd.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let rawBadge = (cmd.badge ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let interactive = cmd.interactive ?? false
@@ -2024,12 +2972,16 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
                     dimBackdrop: dimAlpha
                 )
 
+                if cmd.annotationsPresent {
+                    overlayView?.setAnnotations(cmd.annotations ?? [], screenCGOrigin: currentScreenCGOrigin())
+                }
+
                 pillState.stepId = (cmd.step_id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 pillState.stepIndex = cmd.step_index
                 pillState.totalSteps = cmd.total_steps
                 pillState.badge = badge
                 pillState.label = label
-                pillState.style = style
+                pillState.style = baseStyle
                 pillState.speaking = cmd.speaking ?? false
                 pillState.paused = cmd.paused ?? false
                 pillState.explainDepth = max(0, cmd.explain_depth ?? 0)
@@ -2041,6 +2993,14 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
                 pillState.autoAdvanceSeconds = max(0.0, cmd.auto_advance_s ?? 0.0)
                 pillState.showAsk = cmd.show_ask ?? false
                 pillState.quiz = cmd.quiz
+                pillState.doubtMode = cmd.doubt_mode ?? (baseStyle == .doubt)
+                pillState.feynmanMode = cmd.feynman_mode ?? false
+                let rawFeynmanS = cmd.feynman_remaining_s ?? 0.0
+                pillState.feynmanRemainingSeconds = (rawFeynmanS.isFinite && rawFeynmanS > 0.0) ? min(rawFeynmanS, 300.0) : 0.0
+                let rawLevel = cmd.audio_level ?? 0.0
+                pillState.audioLevel = rawLevel.isFinite ? min(1.0, max(0.0, rawLevel)) : 0.0
+                displayedAudioLevel = pillState.audioLevel
+                pillState.highlightPhrase = (cmd.highlight_phrase ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 setCountdown(pillState.autoAdvanceSeconds)
 
                 relayoutAndPositionPill(animated: pillVisible, repositionForTarget: true)
@@ -2064,6 +3024,11 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
                     boxSize: boxSize,
                     dimBackdrop: dimAlpha
                 )
+                if cmd.annotationsPresent {
+                    overlayView?.setAnnotations(cmd.annotations ?? [], screenCGOrigin: currentScreenCGOrigin())
+                } else {
+                    overlayView?.clearAnnotations()
+                }
                 if duration > 0.0 {
                     scheduleAutoHide(after: duration)
                 } else if oneshotMode {
@@ -2125,14 +3090,48 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
             if cmd.quizPresent {
                 pillState.quiz = cmd.quiz
             }
+            if let v = cmd.doubt_mode {
+                pillState.doubtMode = v
+            }
+            if let v = cmd.feynman_mode {
+                pillState.feynmanMode = v
+            }
+            if let v = cmd.feynman_remaining_s, v.isFinite {
+                pillState.feynmanRemainingSeconds = min(300.0, max(0.0, v))
+            }
+            if let v = cmd.audio_level, v.isFinite {
+                pillState.audioLevel = min(1.0, max(0.0, v))
+            }
+            if let v = cmd.highlight_phrase {
+                pillState.highlightPhrase = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            // Keep Window A halo/arrow accent synced with doubt_mode / style without restarting glide
+            if cmd.doubt_mode != nil || cmd.style != nil {
+                overlayView?.setStyle(pillState.effectiveStyle)
+            }
             // Update in-place WITHOUT restarting the pointer glide animation
             relayoutAndPositionPill(animated: false, repositionForTarget: false)
+
+        case "update_annotations":
+            let incoming = cmd.annotations ?? []
+            if isVisible, let view = overlayView {
+                view.setAnnotations(incoming, screenCGOrigin: currentScreenCGOrigin())
+                startAnimationTimer()
+            } else if !incoming.isEmpty, let scr = lastTargetScreen ?? NSScreen.main ?? NSScreen.screens.first {
+                let (win, view) = ensureWindow(for: scr)
+                view.setAnnotations(incoming, screenCGOrigin: currentScreenCGOrigin())
+                view.showAnnotationsOnly()
+                win.orderFrontRegardless()
+                isVisible = true
+                startAnimationTimer()
+            }
 
         case "tour":
             tourGeneration &+= 1
             let gen = tourGeneration
             cancelPendingTimers()
             hideTutorPanel(immediate: true)
+            overlayView?.clearAnnotations()
 
             guard let steps = cmd.steps, !steps.isEmpty else {
                 beginSmoothHide()
@@ -2145,6 +3144,7 @@ private final class PointerAppDelegate: NSObject, NSApplicationDelegate, NSWindo
         case "hide":
             tourGeneration &+= 1
             cancelPendingTimers()
+            overlayView?.clearAnnotations()
             beginSmoothHide()
 
         case "quit":

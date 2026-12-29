@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -57,7 +58,7 @@ VALID_CARD_SOURCES: frozenset[str] = frozenset(
     {"seed", "study", "work_friction", "friction", "vault", "manual", "drill"}
 )
 VALID_REVIEW_CHANNELS: frozenset[str] = frozenset(
-    {"voice_drill", "voice_study", "telegram_quiz", "manual", "dashboard"}
+    {"voice_drill", "voice_study", "telegram_quiz", "manual", "dashboard", "visual_tour"}
 )
 
 _RATING_TO_ACTUAL_SCORE: dict[int, float] = {
@@ -335,9 +336,25 @@ class MentorStore:
                         prompted          INTEGER NOT NULL DEFAULT 0
                     );
 
+                    CREATE TABLE IF NOT EXISTS lesson_checkpoints (
+                        lesson_id            TEXT PRIMARY KEY,
+                        topic                TEXT NOT NULL DEFAULT '',
+                        app_name             TEXT NOT NULL DEFAULT '',
+                        url                  TEXT NOT NULL DEFAULT '',
+                        steps_json           TEXT NOT NULL DEFAULT '',
+                        step_index           INTEGER NOT NULL DEFAULT 0,
+                        beat_index           INTEGER NOT NULL DEFAULT 0,
+                        explain_depth        INTEGER NOT NULL DEFAULT 0,
+                        cognitive_load_score REAL NOT NULL DEFAULT 0.0,
+                        completed            INTEGER NOT NULL DEFAULT 0,
+                        updated_at           REAL NOT NULL DEFAULT 0.0
+                    );
+
                     CREATE INDEX IF NOT EXISTS idx_cards_due ON cards(suspended, due_at);
                     CREATE INDEX IF NOT EXISTS idx_reviews_time ON review_logs(reviewed_at);
                     CREATE INDEX IF NOT EXISTS idx_weak_unresolved ON weak_points(resolved, concept_id);
+                    CREATE INDEX IF NOT EXISTS idx_lesson_checkpoints_updated
+                        ON lesson_checkpoints(completed, updated_at DESC);
                     """
                 )
                 # Ensure memory_trick column exists even on older DBs migrated forward
@@ -2159,3 +2176,170 @@ class MentorStore:
             "blind_spots": blind_spots,
             "friction_suggestions": friction_suggestions,
         }
+
+    # ------------------------------------------------------------------
+    # Visual Tour Rich Lesson Checkpoints
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _lesson_checkpoint_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "lesson_id": str(row["lesson_id"]),
+            "topic": str(row["topic"]),
+            "app_name": str(row["app_name"]),
+            "url": str(row["url"]),
+            "steps_json": str(row["steps_json"]),
+            "step_index": int(row["step_index"]),
+            "beat_index": int(row["beat_index"]),
+            "explain_depth": int(row["explain_depth"]),
+            "cognitive_load_score": float(row["cognitive_load_score"]),
+            "completed": bool(row["completed"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def save_lesson_checkpoint(
+        self,
+        lesson_id: str,
+        *,
+        topic: str = "",
+        app_name: str = "",
+        url: str = "",
+        steps_json: str = "",
+        step_index: int = 0,
+        beat_index: int = 0,
+        explain_depth: int = 0,
+        cognitive_load_score: float = 0.0,
+        completed: bool = False,
+    ) -> dict[str, Any]:
+        """Persist or update a visual teaching lesson checkpoint atomically."""
+        clean_id = _guard_secret_and_redact(lesson_id, field_name="lesson_id")
+        if not clean_id:
+            raise ValueError("lesson_id cannot be empty.")
+        clean_topic = _guard_secret_and_redact(topic, field_name="topic")
+        clean_app = _guard_secret_and_redact(app_name, field_name="app_name")
+        clean_url = _guard_secret_and_redact(url, field_name="url")
+        clean_steps_json = redact_mentor_text(str(steps_json or ""))
+
+        eff_step = max(0, int(step_index))
+        eff_beat = max(0, int(beat_index))
+        eff_depth = max(0, int(explain_depth))
+        try:
+            raw_cfi = float(cognitive_load_score)
+        except (TypeError, ValueError):
+            raw_cfi = 0.0
+        eff_cfi = round(min(1.0, max(0.0, raw_cfi)), 4) if math.isfinite(raw_cfi) else 0.0
+        eff_completed = 1 if completed else 0
+        now_ts = time.time()
+
+        with self._lock:
+            with closing(self._connect()) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO lesson_checkpoints (
+                        lesson_id, topic, app_name, url, steps_json,
+                        step_index, beat_index, explain_depth,
+                        cognitive_load_score, completed, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(lesson_id) DO UPDATE SET
+                        topic = excluded.topic,
+                        app_name = excluded.app_name,
+                        url = excluded.url,
+                        steps_json = excluded.steps_json,
+                        step_index = excluded.step_index,
+                        beat_index = excluded.beat_index,
+                        explain_depth = excluded.explain_depth,
+                        cognitive_load_score = excluded.cognitive_load_score,
+                        completed = excluded.completed,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        clean_id,
+                        clean_topic,
+                        clean_app,
+                        clean_url,
+                        clean_steps_json,
+                        eff_step,
+                        eff_beat,
+                        eff_depth,
+                        eff_cfi,
+                        eff_completed,
+                        now_ts,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM lesson_checkpoints WHERE lesson_id = ?",
+                    (clean_id,),
+                ).fetchone()
+                conn.commit()
+            self._ensure_permissions()
+            assert row is not None
+            return self._lesson_checkpoint_row_to_dict(row)
+
+    def get_lesson_checkpoint(self, lesson_id: str) -> Optional[dict[str, Any]]:
+        """Retrieve a saved lesson checkpoint by `lesson_id`, or `None` if absent."""
+        clean_id = str(lesson_id or "").strip()
+        if not clean_id:
+            return None
+        with self._lock:
+            with closing(self._connect()) as conn:
+                row = conn.execute(
+                    "SELECT * FROM lesson_checkpoints WHERE lesson_id = ?",
+                    (clean_id,),
+                ).fetchone()
+                return self._lesson_checkpoint_row_to_dict(row) if row is not None else None
+
+    def get_latest_lesson_checkpoint(
+        self,
+        incomplete_only: bool = True,
+    ) -> Optional[dict[str, Any]]:
+        """Return the most recently updated lesson checkpoint (optionally incomplete only)."""
+        with self._lock:
+            with closing(self._connect()) as conn:
+                if incomplete_only:
+                    row = conn.execute(
+                        """
+                        SELECT * FROM lesson_checkpoints
+                        WHERE completed = 0
+                        ORDER BY updated_at DESC
+                        LIMIT 1
+                        """
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        """
+                        SELECT * FROM lesson_checkpoints
+                        ORDER BY updated_at DESC
+                        LIMIT 1
+                        """
+                    ).fetchone()
+                return self._lesson_checkpoint_row_to_dict(row) if row is not None else None
+
+    def list_lesson_checkpoints(self, limit: int = 10) -> list[dict[str, Any]]:
+        """List saved lesson checkpoints ordered by `updated_at DESC`."""
+        eff_limit = max(1, min(100, int(limit)))
+        with self._lock:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM lesson_checkpoints
+                    ORDER BY updated_at DESC
+                    LIMIT ?
+                    """,
+                    (eff_limit,),
+                ).fetchall()
+                return [self._lesson_checkpoint_row_to_dict(r) for r in rows]
+
+    def clear_lesson_checkpoint(self, lesson_id: str) -> bool:
+        """Delete a lesson checkpoint by `lesson_id`; returns True if a row was removed."""
+        clean_id = str(lesson_id or "").strip()
+        if not clean_id:
+            return False
+        with self._lock:
+            with closing(self._connect()) as conn:
+                cur = conn.execute(
+                    "DELETE FROM lesson_checkpoints WHERE lesson_id = ?",
+                    (clean_id,),
+                )
+                conn.commit()
+            self._ensure_permissions()
+            return cur.rowcount > 0

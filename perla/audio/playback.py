@@ -5,7 +5,9 @@ from __future__ import annotations
 import collections
 import inspect
 import logging
+import math
 import os
+import queue
 import subprocess
 import sys
 import tempfile
@@ -574,6 +576,8 @@ class _CallbackStreamState:
         self.fade_out_samples: int = max(1, int(round(self.sample_rate * float(fade_out_ms) / 1000.0)))
         self.fade_in_samples: int = max(0, int(round(self.sample_rate * float(fade_in_ms) / 1000.0)))
         self.samples_emitted: int = 0
+        self.samples_pushed: int = 0
+        self.dac_latency_samples: int = 0
         self.last_sample: float = 0.0
         self.fade_hold_sample: float = 0.0
         self.fading_out: bool = False
@@ -582,6 +586,74 @@ class _CallbackStreamState:
         self.eof: bool = False
         self.aborted: bool = False
         self.done_event = threading.Event()
+        # Lock-free real-time playback marker queues (callback NEVER acquires locks or runs user code)
+        self._pending_markers: "queue.SimpleQueue[tuple[int, Callable[[], None]]]" = queue.SimpleQueue()
+        self._active_markers: list[tuple[int, Callable[[], None]]] = []
+        self._fired_markers: "queue.SimpleQueue[Optional[Callable[[], None]]]" = queue.SimpleQueue()
+        self._markers_stopped: bool = False
+        self._marker_dispatcher_lock = threading.Lock()
+        self._marker_dispatcher: Optional[threading.Thread] = None
+
+    def _ensure_marker_dispatcher(self) -> None:
+        with self._marker_dispatcher_lock:
+            if self._marker_dispatcher is not None or self._markers_stopped:
+                return
+            t = threading.Thread(
+                target=self._marker_dispatch_loop,
+                name="perla-playback-markers",
+                daemon=True,
+            )
+            self._marker_dispatcher = t
+            t.start()
+
+    def _marker_dispatch_loop(self) -> None:
+        while True:
+            cb = self._fired_markers.get()
+            if cb is None:
+                return
+            if self._markers_stopped:
+                continue
+            try:
+                cb()
+            except Exception:
+                logger.debug("Playback marker callback raised an exception", exc_info=True)
+
+    def add_marker(
+        self,
+        sample_offset: int,
+        callback: Callable[[], None],
+        pre_shift_ms: float = 0.0,
+    ) -> int:
+        """Register a sample-index callback marker without locking the audio callback."""
+        pre_shift_samples = max(
+            0, int(round(self.sample_rate * max(0.0, float(pre_shift_ms)) / 1000.0))
+        )
+        target_sample = max(0, int(sample_offset) - pre_shift_samples)
+        self._ensure_marker_dispatcher()
+        if not self._markers_stopped:
+            self._pending_markers.put((target_sample, callback))
+        return target_sample
+
+    def close_markers(self, *, drain: bool = True, timeout: float = 0.5) -> None:
+        """Cleanly stop the marker dispatcher thread (draining fired markers on normal EOF)."""
+        if not drain:
+            self._markers_stopped = True
+            while True:
+                try:
+                    self._pending_markers.get_nowait()
+                except queue.Empty:
+                    break
+        with self._marker_dispatcher_lock:
+            thread = self._marker_dispatcher
+            if thread is None:
+                self._markers_stopped = True
+                return
+            self._marker_dispatcher = None
+        # Push sentinel AFTER already-enqueued fired markers so drain=True finishes them first
+        self._fired_markers.put(None)
+        if thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=max(0.05, float(timeout)))
+        self._markers_stopped = True
 
     def prepare_fade_locked(self) -> None:
         """Capture up to `fade_out_samples` from queued audio and clear remaining buffer."""
@@ -627,7 +699,41 @@ def _make_audio_callback(
 ) -> Callable[[np.ndarray, int, Any, Any], None]:
     """Build a PortAudio output callback with 20ms cosine barge-in fade-out and 3ms onset fade-in."""
 
+    def _drain_and_fire_markers() -> None:
+        """Lock-free check: enqueue any reached marker callbacks for the dispatcher thread."""
+        while True:
+            try:
+                state._active_markers.append(state._pending_markers.get_nowait())
+            except queue.Empty:
+                break
+        if not state._active_markers:
+            return
+        emitted = state.samples_emitted
+        remaining: list[tuple[int, Callable[[], None]]] = []
+        for target_sample, cb in state._active_markers:
+            if emitted >= target_sample:
+                state._fired_markers.put(cb)
+            else:
+                remaining.append((target_sample, cb))
+        state._active_markers = remaining
+
     def _audio_callback(outdata: np.ndarray, frames: int, _time_info: Any, _status: Any) -> None:
+        if _time_info is not None:
+            try:
+                dac_t = getattr(_time_info, "outputBufferDacTime", None)
+                cur_t = getattr(_time_info, "currentTime", None)
+                if dac_t is not None and cur_t is not None:
+                    diff = float(dac_t) - float(cur_t)
+                    if math.isfinite(diff) and diff > 0.0:
+                        est = int(round(diff * state.sample_rate))
+                        if est < 0:
+                            est = 0
+                        elif est > state.sample_rate:
+                            est = state.sample_rate
+                        state.dac_latency_samples = est
+            except Exception:
+                pass
+
         abort_now = state.aborted or is_aborted_fn()
         if abort_now:
             with state.cond:
@@ -746,6 +852,9 @@ def _make_audio_callback(
                 if state.eof and state.buf_samples == 0:
                     finished = True
 
+        if filled > 0 or finished:
+            _drain_and_fire_markers()
+
         if finished:
             state.done_event.set()
             raise callback_stop_cls()
@@ -790,6 +899,42 @@ class _TurnAudioStream:
         self._pending_pause_ms: Optional[float] = None
         self._pending_crossfade_tail: np.ndarray = np.zeros(0, dtype=np.float32)
         self._pending_crossfade_sr: int = self.sample_rate
+        self._queued_markers: list[tuple[int, Callable[[], None], float]] = []
+        self._total_samples_pushed: int = 0
+
+    @property
+    def samples_pushed(self) -> int:
+        if self._cb_state is not None:
+            return self._cb_state.samples_pushed
+        return self._total_samples_pushed
+
+    @property
+    def samples_emitted(self) -> int:
+        if self._cb_state is not None:
+            return self._cb_state.samples_emitted
+        return 0
+
+    @property
+    def dac_latency_samples(self) -> int:
+        if self._cb_state is not None:
+            return self._cb_state.dac_latency_samples
+        return 0
+
+    def schedule_marker(
+        self,
+        sample_offset: int,
+        callback: Callable[[], None],
+        pre_shift_ms: float = 0.0,
+    ) -> int:
+        """Schedule a lock-free hardware-synced callback when playback reaches `sample_offset`."""
+        if self._cb_state is not None:
+            return self._cb_state.add_marker(sample_offset, callback, pre_shift_ms=pre_shift_ms)
+        pre_shift_samples = max(
+            0, int(round(self.sample_rate * max(0.0, float(pre_shift_ms)) / 1000.0))
+        )
+        target_sample = max(0, int(sample_offset) - pre_shift_samples)
+        self._queued_markers.append((int(sample_offset), callback, float(pre_shift_ms)))
+        return target_sample
 
     def _flush_pending_crossfade_tail(
         self,
@@ -827,6 +972,10 @@ class _TurnAudioStream:
             max_samples=max(2048, int(target_sr * 0.6)),
             sample_rate=target_sr,
         )
+        if self._queued_markers:
+            for sample_offset, marker_cb, pre_shift_ms in self._queued_markers:
+                state.add_marker(sample_offset, marker_cb, pre_shift_ms=pre_shift_ms)
+            self._queued_markers.clear()
         cb = _make_audio_callback(state, self.is_aborted, self._callback_stop_cls)
         kwargs: dict[str, Any] = {
             "samplerate": target_sr,
@@ -847,6 +996,7 @@ class _TurnAudioStream:
                     self._pb._active_cb_state = state
                     self._pb._stream_playing = True
         if aborted_before_start:
+            state.close_markers(drain=False)
             try:
                 new_stream.close()
             except Exception:
@@ -855,6 +1005,7 @@ class _TurnAudioStream:
         try:
             new_stream.start()
         except Exception:
+            state.close_markers(drain=False)
             with self._pb._stream_op_lock:
                 with self._pb._lock:
                     if self._pb._out_stream is new_stream:
@@ -927,6 +1078,8 @@ class _TurnAudioStream:
                 target_stream.close()
             except Exception:
                 pass
+        if state is not None:
+            state.close_markers(drain=not aborted)
 
     def _push_segment(
         self,
@@ -954,6 +1107,8 @@ class _TurnAudioStream:
                 return False
             state.buf.append(np.ascontiguousarray(seg, dtype=np.float32))
             state.buf_samples += seg.size
+            state.samples_pushed += seg.size
+            self._total_samples_pushed += seg.size
             state.cond.notify_all()
         return True
 
@@ -964,6 +1119,8 @@ class _TurnAudioStream:
         on_level: Optional[Callable[[float], None]] = None,
         cancel_event: Optional[threading.Event] = None,
         on_audio_start: Optional[Callable[[], None]] = None,
+        on_playback_reach: Optional[Callable[[], None]] = None,
+        marker_pre_shift_ms: float = 0.0,
         trim_silence: bool = True,
         normalize: bool = True,
         inter_clause_pause_ms: float = 55.0,
@@ -1081,6 +1238,12 @@ class _TurnAudioStream:
                                     cancel_event=cancel_event,
                                 ):
                                     return False
+                if on_playback_reach is not None and self._cb_state is not None:
+                    self.schedule_marker(
+                        self._cb_state.samples_pushed,
+                        on_playback_reach,
+                        pre_shift_ms=marker_pre_shift_ms,
+                    )
                 if on_audio_start is not None:
                     try:
                         on_audio_start()
@@ -1412,6 +1575,8 @@ class AudioPlayback:
         on_level: Optional[Callable[[float], None]] = None,
         cancel_event: Optional[threading.Event] = None,
         on_audio_start: Optional[Callable[[], None]] = None,
+        on_playback_reach: Optional[Callable[[], None]] = None,
+        marker_pre_shift_ms: float = 0.0,
         trim_silence: bool = True,
         normalize: bool = True,
         edge_fade_ms: float = _DEFAULT_CLAUSE_FADE_MS,
@@ -1474,6 +1639,7 @@ class AudioPlayback:
                 on_level=on_level,
                 cancel_event=cancel_event,
                 on_audio_start=on_audio_start,
+                on_playback_reach=on_playback_reach,
                 call_stop_event=call_stop_event,
                 my_gen=my_gen,
             )
@@ -1550,6 +1716,8 @@ class AudioPlayback:
                     target_stream.close()
                 except Exception:
                     pass
+            if state is not None:
+                state.close_markers(drain=not aborted)
 
         def _open_stream(target_sr: int) -> tuple[Any, Optional[_CallbackStreamState]]:
             if use_callback and callback_stop_cls is not None:
@@ -1677,6 +1845,18 @@ class AudioPlayback:
                 seg = seg_data[start : start + sub_block]
                 if not audio_started and seg.size > 0:
                     audio_started = True
+                    if on_playback_reach is not None:
+                        if cb_state is not None:
+                            cb_state.add_marker(
+                                cb_state.samples_pushed,
+                                on_playback_reach,
+                                pre_shift_ms=marker_pre_shift_ms,
+                            )
+                        else:
+                            try:
+                                on_playback_reach()
+                            except Exception:
+                                pass
                     if on_audio_start is not None:
                         try:
                             on_audio_start()
@@ -1698,6 +1878,7 @@ class AudioPlayback:
                             return False
                         cb_state.buf.append(np.ascontiguousarray(seg, dtype=np.float32))
                         cb_state.buf_samples += seg.size
+                        cb_state.samples_pushed += seg.size
                         cb_state.cond.notify_all()
                 else:
                     stream.write(seg.reshape(-1, 1))
@@ -1822,6 +2003,7 @@ class AudioPlayback:
                         on_level=on_level,
                         cancel_event=cancel_event,
                         on_audio_start=on_audio_start,
+                        on_playback_reach=on_playback_reach,
                         call_stop_event=call_stop_event,
                         my_gen=my_gen,
                     )
@@ -1852,6 +2034,7 @@ class AudioPlayback:
         on_level: Optional[Callable[[float], None]] = None,
         cancel_event: Optional[threading.Event] = None,
         on_audio_start: Optional[Callable[[], None]] = None,
+        on_playback_reach: Optional[Callable[[], None]] = None,
         call_stop_event: Optional[threading.Event] = None,
         my_gen: Optional[int] = None,
     ) -> bool:
@@ -1892,6 +2075,11 @@ class AudioPlayback:
         with self._lock:
             self._active_call_stop = fb_stop
             self._stream_stop_event.clear()
+        if on_playback_reach is not None:
+            try:
+                on_playback_reach()
+            except Exception:
+                pass
         if on_audio_start is not None:
             try:
                 on_audio_start()
