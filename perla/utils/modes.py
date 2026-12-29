@@ -17,8 +17,8 @@ class VoiceModeSpec:
     allow_follow_up: bool
     spoken_confirmation: str
     allows_detailed_speech: bool = False
-    speech_max_sentences: Optional[int] = 2
-    speech_max_chars: Optional[int] = 260
+    speech_max_sentences: Optional[int] = 4
+    speech_max_chars: Optional[int] = 520
     tts_rate: Optional[str] = None
     tts_pitch: Optional[str] = None
 
@@ -31,8 +31,8 @@ VOICE_MODES: dict[str, VoiceModeSpec] = {
         allow_follow_up=True,
         spoken_confirmation="Normal mode on ho gaya hai.",
         allows_detailed_speech=False,
-        speech_max_sentences=2,
-        speech_max_chars=260,
+        speech_max_sentences=4,
+        speech_max_chars=520,
         tts_rate=None,
         tts_pitch=None,
     ),
@@ -86,7 +86,7 @@ VOICE_MODES: dict[str, VoiceModeSpec] = {
         spoken_confirmation="Focus mode on — ab main sirf Hey Perla ya orb click par hi sunungi.",
         allows_detailed_speech=False,
         speech_max_sentences=2,
-        speech_max_chars=220,
+        speech_max_chars=300,
         tts_rate=None,
         tts_pitch=None,
     ),

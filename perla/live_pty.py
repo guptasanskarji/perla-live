@@ -29,6 +29,7 @@ import threading
 import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
@@ -67,7 +68,14 @@ from perla.audio.playback import AudioPlayback
 from perla.audio.vad import SileroVAD
 from perla.audio.voiceprint import VoiceprintRegistry, resolve_voiceprints_dir
 from perla.audio.wake_word import StreamingWakeWordDetector
-from perla.brain import StandaloneBrain, is_standalone_backend
+from perla.brain import (
+    FastAgyVoiceBrain,
+    FastVoiceResult,
+    StandaloneBrain,
+    classify_voice_turn_route,
+    is_standalone_backend,
+)
+from perla.brain.fast_agy_voice import DEFAULT_FAST_MODEL, _resolve_agy_binary
 from perla.brain.providers import load_secrets_env, resolve_provider_chain
 from perla.brain.smart_router import SavingsTelemetry
 from perla.brain.streaming_client import OpenAICompatStreamingClient
@@ -171,13 +179,24 @@ from perla.tts.text_cleaner import (
     condense_for_speech,
     split_sentences,
 )
-from perla.ui import GuidedTeachingRunner, PerlaHUD, SelfHealingAnchorTracker
+from perla.ui import (
+    GuidedTeachingRunner,
+    PerlaHUD,
+    SelfHealingAnchorTracker,
+    UIElementCandidate,
+    UniversalLessonPlan,
+    check_explicit_teaching_privacy,
+    discover_live_ui_elements,
+    is_visual_teaching_request,
+    plan_universal_lesson,
+)
 from perla.utils.context import (
     build_context_prompt,
     detect_context_kind,
     gather_context,
     get_active_browser_tab,
     get_frontmost_app,
+    get_frontmost_window_title,
     read_clipboard,
 )
 from perla.utils.latency import LatencyProfiler
@@ -1579,7 +1598,14 @@ class _CompositeCancelEvent:
 
 
 class _PrefetchedClauseStream:
-    """Background 1-clause streaming lookahead prefetch with instant barge-in invalidation."""
+    """Background 1-clause streaming lookahead prefetch with instant barge-in invalidation.
+
+    Supports two modes:
+    - Concurrent lookahead (default, for thread-safe/network TTS engines).
+    - MLX-safe post-synthesis idle-window prefetch when ``wait_for_gate`` / ``synth_lock``
+      are supplied: strictly serializes ``synthesize_stream`` calls across clauses while
+      still pre-synthesizing clause ``i + 1`` during the idle tail playback of clause ``i``.
+    """
 
     def __init__(
         self,
@@ -1591,6 +1617,9 @@ class _PrefetchedClauseStream:
         should_abort: Any,
         rate: Optional[str] = None,
         pitch: Optional[str] = None,
+        wait_for_gate: Optional[threading.Event] = None,
+        synth_lock: Optional[threading.Lock] = None,
+        queue_maxsize: int = 32,
     ) -> None:
         self.text = text
         self._local_cancel = threading.Event()
@@ -1601,32 +1630,61 @@ class _PrefetchedClauseStream:
             parent_cancel=self._parent_cancel,
             should_abort=self._should_abort,
         )
-        self._queue: "queue.Queue[tuple[str, Any]]" = queue.Queue(maxsize=32)
+        self._queue: "queue.Queue[tuple[str, Any]]" = queue.Queue(
+            maxsize=max(1, int(queue_maxsize))
+        )
         self._done = threading.Event()
+        self.synth_done = threading.Event()
         self._is_cancelled = self._effective_cancel.is_set
 
         def _worker() -> None:
             src: Any = None
+            had_error = False
             try:
+                if wait_for_gate is not None:
+                    while not wait_for_gate.is_set():
+                        if self._effective_cancel.is_set():
+                            return
+                        wait_for_gate.wait(timeout=0.015)
                 if self._effective_cancel.is_set():
                     return
-                src = _iter_tts_stream(
-                    tts_engine,
-                    text,
-                    cancel_event=self._effective_cancel,  # type: ignore[arg-type]
-                    rate=rate,
-                    pitch=pitch,
-                )
-                for samples, sr in src:
+
+                def _run_synth() -> None:
+                    nonlocal src
                     if self._effective_cancel.is_set():
                         return
-                    while not self._effective_cancel.is_set():
-                        try:
-                            self._queue.put(("chunk", (samples, sr)), timeout=0.04)
-                            break
-                        except queue.Full:
-                            continue
+                    src = _iter_tts_stream(
+                        tts_engine,
+                        text,
+                        cancel_event=self._effective_cancel,  # type: ignore[arg-type]
+                        rate=rate,
+                        pitch=pitch,
+                    )
+                    try:
+                        for samples, sr in src:
+                            if self._effective_cancel.is_set():
+                                return
+                            while not self._effective_cancel.is_set():
+                                try:
+                                    self._queue.put(("chunk", (samples, sr)), timeout=0.04)
+                                    break
+                                except queue.Full:
+                                    continue
+                    finally:
+                        if src is not None and hasattr(src, "close"):
+                            try:
+                                src.close()
+                            except Exception:
+                                pass
+                            src = None
+
+                if synth_lock is not None:
+                    with synth_lock:
+                        _run_synth()
+                else:
+                    _run_synth()
             except BaseException as exc:
+                had_error = True
                 if not self._effective_cancel.is_set():
                     try:
                         self._queue.put(("error", exc), timeout=0.2)
@@ -1638,6 +1696,8 @@ class _PrefetchedClauseStream:
                         src.close()
                     except Exception:
                         pass
+                if not had_error and not self._effective_cancel.is_set():
+                    self.synth_done.set()
                 self._done.set()
                 try:
                     self._queue.put_nowait(("eof", None))
@@ -1737,6 +1797,19 @@ class PerlaLivePTY:
         self._feynman_capture_active = threading.Event()
         self._mentor_handoff_path: Path = Path.home() / ".perla" / "mentor_session_handoff.md"
         self._screen_watcher: Optional[Any] = None
+        self._study_watcher_enabled: bool = not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        self._screen_watcher_auto_started: bool = False
+        self._fast_voice_brain: Optional[Any] = None
+        self._fast_voice_lock = threading.Lock()
+        self._fast_voice_thread: Optional[threading.Thread] = None
+        self._universal_teach_thread: Optional[threading.Thread] = None
+        self._fast_voice_enabled: bool = (
+            os.environ.get("PERLA_FAST_VOICE_BRAIN", "1").strip().lower()
+            not in ("0", "false", "no", "off")
+        )
+        self._universal_teach_enabled: bool = True
+        self._last_turn_route: str = "pty"
+        self._last_turn_tts_ms: float = 0.0
         self._dictate_event = threading.Event()
         self._dictate_stop_event = threading.Event()
         self._follow_up_event = threading.Event()
@@ -2105,6 +2178,12 @@ class PerlaLivePTY:
         self._pending_voiceprint_sample: Optional[tuple[np.ndarray, str, float]] = None
         # Name of the last voiceprint-verified speaker ("Hey Perla, main kaun hoon?")
         self._last_speaker: str = ""
+        # Active-conversation owner voiceprint grace state (prevents mid-conversation lockouts)
+        self._last_owner_verified_at: float = 0.0
+        self._last_owner_verified_speaker: str = ""
+        self._voiceprint_relax_active_conversation: bool = True
+        self._voiceprint_grace_seconds: float = 25.0
+        self._voiceprint_grace_margin: float = 0.14
         self.smart_turn = SmartTurnDetector(
             enabled=config.stt.smart_turn_enabled,
             model_path=config.stt.smart_turn_model_path,
@@ -3244,6 +3323,43 @@ class PerlaLivePTY:
         if sent:
             time.sleep(0.12)
 
+    def _log_turn_summary(
+        self,
+        *,
+        route: str,
+        stt_ms: Optional[float] = None,
+        llm_ms: Optional[float] = None,
+        tts_ms: Optional[float] = None,
+        total_ms: Optional[float] = None,
+        preview: str = "",
+    ) -> None:
+        """Emit a single-line INFO turn_summary for per-turn latency and routing observability."""
+        stt_i = max(0, int(round(float(stt_ms or 0.0))))
+        llm_i = max(0, int(round(float(llm_ms or 0.0))))
+        tts_i = max(0, int(round(float(tts_ms or 0.0))))
+        if total_ms is None:
+            total_i = stt_i + llm_i + tts_i
+        else:
+            total_i = max(0, int(round(float(total_ms))))
+        clean_preview = re.sub(r"\s+", " ", (preview or "").strip())[:80]
+        logger.info(
+            "turn_summary route=%s stt_ms=%d llm_ms=%d tts_ms=%d total_ms=%d preview=%r",
+            route,
+            stt_i,
+            llm_i,
+            tts_i,
+            total_i,
+            clean_preview,
+        )
+        log_event(
+            "turn_summary",
+            route=route,
+            stt_ms=stt_i,
+            llm_ms=llm_i,
+            tts_ms=tts_i,
+            total_ms=total_i,
+        )
+
     def _record_turn_latency(self, tts_t0: float) -> None:
         """Record STT/LLM/TTS latency once per turn, ignoring stale _turn_sent_ts (>180s)."""
         sent_ts = self._turn_sent_ts
@@ -3260,6 +3376,7 @@ class PerlaLivePTY:
             self._reset_turn_timing()
             return
         tts_first_ms = max(0.0, (now - tts_t0) * 1000.0)
+        self._last_turn_tts_ms = tts_first_ms
         llm_ms = max(0.0, (self._speak_started_at - sent_ts) * 1000.0)
         if llm_ms > (_MAX_TURN_SENT_AGE_SECONDS * 1000.0):
             self._reset_turn_timing()
@@ -3280,6 +3397,16 @@ class PerlaLivePTY:
         lat_parts.append(f"LLM {llm_ms / 1000.0:.1f}s")
         lat_parts.append(f"TTS {int(tts_first_ms)}ms")
         self.hud.update(latency=" · ".join(lat_parts))
+        turn_route = str(getattr(self, "_last_turn_route", "") or self.backend or "pty")
+        if turn_route != "fast_voice":
+            self._log_turn_summary(
+                route=turn_route,
+                stt_ms=stt_ms,
+                llm_ms=llm_ms,
+                tts_ms=tts_first_ms,
+                total_ms=total_ms,
+                preview=self._last_spoken_text,
+            )
         self._reset_turn_timing()
 
     def trigger_barge_in(self, pre_roll: Optional[list[np.ndarray]] = None) -> None:
@@ -4153,6 +4280,20 @@ class PerlaLivePTY:
             elif prev_mode == "drill" and spec.name != "drill" and self.mentor.is_drill_active:
                 self.mentor.stop_drill()
 
+        if spec.name in ("study", "drill"):
+            if (
+                getattr(self, "_study_watcher_enabled", False)
+                and self._screen_watcher is None
+            ):
+                try:
+                    self.enable_low_token_screen_watcher(start_polling=True)
+                    self._screen_watcher_auto_started = True
+                except Exception as exc:
+                    logger.debug("Study mode screen watcher auto-start skipped: %s", exc)
+        elif getattr(self, "_screen_watcher_auto_started", False):
+            self._screen_watcher_auto_started = False
+            self.stop_low_token_screen_watcher()
+
         if not spec.allow_follow_up:
             self._follow_up_event.clear()
         self._hud(
@@ -4441,6 +4582,485 @@ class PerlaLivePTY:
         except Exception as exc:
             logger.debug("Voiceprint auto-learn skipped: %s", exc)
 
+    def _active_backend_kind(self) -> str:
+        """Return normalized active backend name (e.g. 'agy', 'claude', 'ollama')."""
+        return str(getattr(self, "backend", "") or "").strip().lower()
+
+    def _should_use_fast_voice_brain(self) -> bool:
+        """Return True when conversational voice turns should route through FastAgyVoiceBrain."""
+        if not getattr(self, "_fast_voice_enabled", False):
+            return False
+        if getattr(self, "is_standalone", False) or getattr(self, "standalone_brain", False):
+            return False
+        if self._active_backend_kind() != "agy":
+            return False
+        if getattr(self, "_fast_voice_brain", None) is not None:
+            return True
+        inst_dict = getattr(self, "__dict__", {})
+        if "_inject_prompt" in inst_dict or "_write_to_pty" in inst_dict:
+            return False
+        win_pty = getattr(self, "_win_pty", None)
+        win_pid = getattr(win_pty, "pid", None) if win_pty is not None else None
+        has_real_win_pid = (
+            isinstance(win_pid, int) and not isinstance(win_pid, bool) and win_pid > 0
+        )
+        if getattr(self, "_child_pid", None) is None and not has_real_win_pid:
+            return False
+        if not self._has_active_pty():
+            return False
+        return _resolve_agy_binary("agy") is not None
+
+    def _get_or_create_fast_voice_brain(self) -> Optional[Any]:
+        """Lazily initialize the persistent FastAgyVoiceBrain only on first fast_voice turn."""
+        existing = getattr(self, "_fast_voice_brain", None)
+        if existing is not None:
+            return existing
+        if not self._should_use_fast_voice_brain():
+            return None
+        lock = getattr(self, "_fast_voice_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._fast_voice_lock = lock
+        with lock:
+            if self._fast_voice_brain is not None:
+                return self._fast_voice_brain
+            model = os.environ.get("PERLA_FAST_VOICE_MODEL", "").strip() or DEFAULT_FAST_MODEL
+            self._fast_voice_brain = FastAgyVoiceBrain(model=model)
+            return self._fast_voice_brain
+
+    def _get_active_window_metadata(self) -> dict[str, Any]:
+        """Collect frontmost app, window title, active browser tab URL, window_id & bounds."""
+        app_name = ""
+        window_title = ""
+        tab_url = ""
+        window_bounds: Optional[tuple[float, float, float, float]] = None
+        window_id: Optional[int] = None
+        try:
+            app_name = (get_frontmost_app() or "").strip()
+        except Exception:
+            app_name = ""
+        try:
+            window_title = (get_frontmost_window_title() or "").strip()
+        except Exception:
+            window_title = ""
+        try:
+            _bname, tab_title, url = get_active_browser_tab(
+                frontmost_app=app_name,
+                only_if_frontmost=True,
+            )
+            if url:
+                tab_url = url.strip()
+            if tab_title and not window_title:
+                window_title = tab_title.strip()
+        except Exception:
+            pass
+        if sys.platform == "darwin" and app_name:
+            try:
+                import Quartz  # type: ignore[import-not-found]
+
+                opts = (
+                    Quartz.kCGWindowListOptionOnScreenOnly
+                    | Quartz.kCGWindowListExcludeDesktopElements
+                )
+                wins = Quartz.CGWindowListCopyWindowInfo(opts, Quartz.kCGNullWindowID) or []
+                app_low = app_name.lower()
+                for win in wins:
+                    owner = str(win.get("kCGWindowOwnerName") or "").strip().lower()
+                    layer = int(win.get("kCGWindowLayer") or 0)
+                    if layer != 0 or not owner:
+                        continue
+                    if owner == app_low or app_low in owner:
+                        b = win.get("kCGWindowBounds") or {}
+                        bw = float(b.get("Width", 0.0))
+                        bh = float(b.get("Height", 0.0))
+                        if bw >= 80.0 and bh >= 80.0:
+                            window_bounds = (
+                                float(b.get("X", 0.0)),
+                                float(b.get("Y", 0.0)),
+                                bw,
+                                bh,
+                            )
+                            wid_raw = win.get("kCGWindowNumber")
+                            if isinstance(wid_raw, int) and wid_raw > 0:
+                                window_id = wid_raw
+                            break
+            except Exception:
+                pass
+        return {
+            "app_name": app_name,
+            "window_title": window_title,
+            "tab_url": tab_url,
+            "window_bounds": window_bounds,
+            "window_id": window_id,
+        }
+
+    def handle_universal_guided_teach(
+        self,
+        query: str,
+        *,
+        active_meta: Optional[dict[str, Any]] = None,
+        ui_elements: Optional[Sequence[UIElementCandidate]] = None,
+        llm_plan_fn: Optional[Callable[[str], Any]] = None,
+        background: bool = True,
+        stt_ms: Optional[float] = None,
+    ) -> UniversalLessonPlan:
+        """Handle explicit visual on-screen teaching on ANY app/website with strict privacy gating."""
+        t0 = time.monotonic()
+        meta = dict(active_meta) if active_meta is not None else self._get_active_window_metadata()
+        app_name = str(meta.get("app_name") or "")
+        window_title = str(meta.get("window_title") or "")
+        tab_url = str(meta.get("tab_url") or "")
+        window_bounds = meta.get("window_bounds")
+        window_id = meta.get("window_id")
+
+        decision = check_explicit_teaching_privacy(
+            app_name=app_name,
+            window_title=window_title,
+            tab_url=tab_url,
+        )
+        if not decision.allowed:
+            msg = (
+                decision.reason
+                or "Privacy ke liye main password managers, banking, OTP ya checkout screens par visual guide nahi chalati."
+            )
+            self._reset_turn_timing()
+            self._hud("action", "Perla · Privacy Protected", msg)
+            if not self._muted_event.is_set():
+                self._enqueue_speech(msg, record_latency=False)
+            self._log_turn_summary(
+                route="guided_teach",
+                stt_ms=stt_ms,
+                llm_ms=0.0,
+                tts_ms=0.0,
+                total_ms=(stt_ms or 0.0) + (time.monotonic() - t0) * 1000.0,
+                preview=f"privacy_blocked:{app_name or tab_url}",
+            )
+            return UniversalLessonPlan(
+                goal=query,
+                app_name=app_name,
+                window_title=window_title,
+                tab_url=tab_url,
+                steps=[],
+                planner_mode="privacy_blocked",
+                privacy_allowed=False,
+                privacy_reason=msg,
+            )
+
+        self._hud("processing", "Perla · Visual Guide", f"Scanning {app_name or 'screen'}...")
+        discovered = (
+            list(ui_elements)
+            if ui_elements is not None
+            else discover_live_ui_elements(
+                app_name=app_name,
+                window_title=window_title,
+                tab_url=tab_url,
+                window_bounds=window_bounds,
+                window_id=window_id,
+            )
+        )
+
+        eff_llm_plan_fn = llm_plan_fn
+        if eff_llm_plan_fn is None:
+            fast_brain = getattr(self, "_fast_voice_brain", None)
+            if fast_brain is not None and hasattr(fast_brain, "generate_structured_json"):
+                eff_llm_plan_fn = lambda prompt: fast_brain.generate_structured_json(  # noqa: E731
+                    prompt,
+                    cancel_event=self._barge_in_event,
+                )
+
+        plan = plan_universal_lesson(
+            query,
+            app_name=app_name,
+            window_title=window_title,
+            tab_url=tab_url,
+            window_bounds=window_bounds,
+            ui_elements=discovered,
+            llm_plan_fn=eff_llm_plan_fn,
+            window_id=window_id,
+        )
+        if not plan.privacy_allowed:
+            msg = plan.privacy_reason or "Privacy ke liye is screen par visual guide blocked hai."
+            self._reset_turn_timing()
+            self._hud("action", "Perla · Privacy Protected", msg)
+            if not self._muted_event.is_set():
+                self._enqueue_speech(msg, record_latency=False)
+            return plan
+
+        if plan.steps:
+            lesson_id = f"universal_{int(time.time())}"
+            self.start_guided_tour(
+                plan.steps,
+                lesson_id=lesson_id,
+                lesson_topic=query,
+                lesson_url=tab_url,
+                interactive=True,
+                background=background,
+            )
+            self._hud(
+                "action",
+                "Perla · Visual Guide",
+                f"{len(plan.steps)} steps · {query[:140]}",
+            )
+        else:
+            msg = "Is screen par abhi koi matching UI control nahi mila — sahi page khol kar phir bolo."
+            self._hud("action", "Perla · Visual Guide", msg)
+            if not self._muted_event.is_set():
+                self._enqueue_speech(msg, record_latency=False)
+
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self._log_turn_summary(
+            route="guided_teach",
+            stt_ms=stt_ms,
+            llm_ms=elapsed_ms,
+            tts_ms=0.0,
+            total_ms=(stt_ms or 0.0) + elapsed_ms,
+            preview=f"{plan.planner_mode}:{len(plan.steps)}steps {query}",
+        )
+        self._reset_turn_timing()
+        return plan
+
+    def _start_universal_guided_teach_async(
+        self,
+        query: str,
+        *,
+        stt_ms: Optional[float] = None,
+    ) -> threading.Thread:
+        """Run handle_universal_guided_teach on a background daemon thread so _voice_worker never blocks."""
+
+        def _run() -> None:
+            try:
+                self.handle_universal_guided_teach(query, stt_ms=stt_ms)
+            except Exception as exc:
+                logger.exception("Universal guided teach background worker failed: %s", exc)
+
+        t = threading.Thread(
+            target=_run,
+            name="perla-universal-teach",
+            daemon=True,
+        )
+        self._universal_teach_thread = t
+        self._register_worker_thread(t).start()
+        return t
+
+    def _dispatch_to_pty(self, outgoing: str, *, app_name: str = "") -> None:
+        """Format prompt for current voice mode/persona and inject into interactive PTY."""
+        self._pending_inject_intent = self._last_user_intent
+        try:
+            formatted_prompt = self.modes.format_prompt(
+                outgoing,
+                app_name=app_name,
+                auto_persona=self.config.conversation.auto_persona,
+            )
+            persona_tag = self._format_persona_prompt_prefix()
+            if persona_tag:
+                formatted_prompt = f"{persona_tag} {formatted_prompt}"
+            self._inject_prompt(formatted_prompt)
+        finally:
+            self._pending_inject_intent = None
+
+    def _run_fast_voice_turn(
+        self,
+        query: str,
+        prompt_text: str,
+        *,
+        turn_gen: Optional[int] = None,
+        stt_ms: Optional[float] = None,
+        app_name: str = "",
+        background: bool = True,
+    ) -> bool:
+        """Stream a conversational voice turn via FastAgyVoiceBrain on a non-blocking worker thread.
+
+        Returns True when the fast-voice turn was launched/handled, or False when no fast brain
+        is available and the caller should immediately dispatch to the interactive PTY.
+        """
+        brain = self._get_or_create_fast_voice_brain()
+        if brain is None:
+            return False
+
+        with self._inflight_lock:
+            if turn_gen is None:
+                self._inflight_gen += 1
+                my_gen = self._inflight_gen
+            else:
+                my_gen = turn_gen
+
+        # Cancel any prior in-flight fast/standalone stream cleanly before starting this turn
+        self._brain_cancel_event.set()
+        self._cancel_backchannel()
+        turn_cancel = threading.Event()
+        self._brain_cancel_event = turn_cancel
+        self._barge_in_event.clear()
+        self._manual_stop_event.clear()
+        self._last_turn_route = "fast_voice"
+        self._last_turn_tts_ms = 0.0
+        self._stream_turn_active.set()
+
+        def _is_current() -> bool:
+            with self._inflight_lock:
+                return my_gen == self._inflight_gen
+
+        composite_cancel = _CompositeCancelEvent(
+            turn_cancel,
+            parent_cancel=self._barge_in_event,
+            should_abort=lambda: (
+                self._stop_event.is_set()
+                or self._muted_event.is_set()
+                or not _is_current()
+            ),
+        )
+
+        def _worker() -> None:
+            t0 = time.monotonic()
+            voice_mode = str(getattr(self, "voice_mode", "normal") or "normal")
+            first_clause_seen = False
+            first_clause_ts: Optional[float] = None
+            turn_end_emitted = False
+            streamed_clauses: list[str] = []
+            fallback_triggered = False
+
+            def _on_clause(clause: str) -> None:
+                nonlocal first_clause_seen, first_clause_ts
+                if composite_cancel.is_set() or not _is_current():
+                    return
+                clean_clause = (clause or "").strip()
+                if not clean_clause:
+                    return
+                streamed_clauses.append(clean_clause)
+                if not first_clause_seen:
+                    first_clause_seen = True
+                    first_clause_ts = time.monotonic()
+                    self._clear_inflight_query(gen=my_gen)
+                self._put_speak_queue(("__clause__", clean_clause))
+                self._hud(
+                    "action" if self._speaker_muted_event.is_set() else "speaking",
+                    "Perla" if self._speaker_muted_event.is_set() else "Perla · Speaking",
+                    clean_clause[:220],
+                )
+
+            try:
+                try:
+                    res = brain.stream_turn(
+                        prompt_text,
+                        voice_mode=voice_mode,
+                        on_clause=_on_clause,
+                        cancel_event=composite_cancel,
+                    )
+                except Exception as exc:
+                    logger.warning("FastAgyVoiceBrain turn failed (%s)", exc)
+                    res = FastVoiceResult(
+                        text="",
+                        ok=False,
+                        fallback_to_pty=True,
+                        error=str(exc),
+                        total_ms=(time.monotonic() - t0) * 1000.0,
+                    )
+
+                if res.cancelled or composite_cancel.is_set() or not _is_current():
+                    if _is_current():
+                        self._clear_inflight_query(gen=my_gen)
+                        self._reset_turn_timing()
+                    return
+
+                if not res.ok or res.fallback_to_pty:
+                    if first_clause_seen:
+                        # Already started speaking live clauses: finish cleanly and NEVER double-speak via PTY.
+                        logger.info(
+                            "FastAgyVoiceBrain ended with error after partial clauses (%s); skipping PTY fallback",
+                            res.error or "stream_error",
+                        )
+                        if not turn_end_emitted and not composite_cancel.is_set():
+                            turn_end_emitted = True
+                            self._put_speak_queue(("__turn_end__", ""))
+                        self._reset_turn_timing()
+                        return
+                    if res.fallback_to_pty and not composite_cancel.is_set():
+                        logger.info(
+                            "FastAgyVoiceBrain fallback -> PTY (reason=%s)",
+                            res.error or "unavailable",
+                        )
+                        fallback_triggered = True
+                        self._last_turn_route = "deep_coding_fallback"
+                        self._stream_turn_active.clear()
+                        self._dispatch_to_pty(prompt_text, app_name=app_name)
+                        return
+                    self._clear_inflight_query(gen=my_gen)
+                    self._reset_turn_timing()
+                    return
+
+                final_text = (res.text or " ".join(streamed_clauses)).strip()
+                if final_text and not composite_cancel.is_set() and _is_current():
+                    self._last_written_reply = final_text
+                    if not first_clause_seen and not self._muted_event.is_set():
+                        first_clause_seen = True
+                        first_clause_ts = time.monotonic()
+                        self._clear_inflight_query(gen=my_gen)
+                        self._put_speak_queue(("__clause__", final_text))
+                    self._hud(
+                        "action" if self._speaker_muted_event.is_set() else "speaking",
+                        "Perla" if self._speaker_muted_event.is_set() else "Perla · Speaking",
+                        final_text[:220],
+                    )
+                if (
+                    first_clause_seen
+                    and not turn_end_emitted
+                    and not composite_cancel.is_set()
+                    and _is_current()
+                ):
+                    turn_end_emitted = True
+                    self._put_speak_queue(("__turn_end__", ""))
+                elif _is_current():
+                    self._clear_inflight_query(gen=my_gen)
+
+                elapsed_ms = (
+                    res.total_ms if res.total_ms > 0.0 else (time.monotonic() - t0) * 1000.0
+                )
+                llm_ms = (
+                    float(res.first_delta_ms)
+                    if res.first_delta_ms is not None
+                    else (
+                        (first_clause_ts - t0) * 1000.0
+                        if first_clause_ts is not None
+                        else elapsed_ms
+                    )
+                )
+                tts_ms = float(getattr(self, "_last_turn_tts_ms", 0.0) or 0.0)
+                eff_stt_ms = stt_ms if stt_ms is not None else self._turn_stt_ms
+                total_ms = float(eff_stt_ms or 0.0) + elapsed_ms
+                self._log_turn_summary(
+                    route="fast_voice",
+                    stt_ms=eff_stt_ms,
+                    llm_ms=llm_ms,
+                    tts_ms=tts_ms,
+                    total_ms=total_ms,
+                    preview=final_text or query,
+                )
+                self._reset_turn_timing()
+            finally:
+                if _is_current():
+                    self._stream_turn_active.clear()
+                    if (
+                        first_clause_seen
+                        and not turn_end_emitted
+                        and not composite_cancel.is_set()
+                    ):
+                        self._put_speak_queue(("__turn_end__", ""))
+                    elif not first_clause_seen and not fallback_triggered:
+                        if not composite_cancel.is_set():
+                            self._clear_inflight_query(gen=my_gen)
+                        self._reset_turn_timing()
+
+        if background:
+            t = threading.Thread(
+                target=_worker,
+                name="perla-fast-voice-turn",
+                daemon=True,
+            )
+            self._fast_voice_thread = t
+            self._register_worker_thread(t).start()
+            return True
+        _worker()
+        return True
+
     def _dispatch_user_query(self, text: str, stt_ms: Optional[float] = None) -> None:
         """Route user speech: instant local commands (~1ms) -> screen -> fast context -> live LLM PTY."""
         self._barge_in_event.clear()
@@ -4491,6 +5111,15 @@ class PerlaLivePTY:
                     elif self.config.conversation.continuous_mode and self.modes.allow_follow_up:
                         self._follow_up_event.set()
                 return
+
+            if getattr(self, "_universal_teach_enabled", False):
+                cur_voice_mode = str(getattr(self, "voice_mode", "normal") or "normal")
+                pre_route = classify_voice_turn_route(text, voice_mode=cur_voice_mode)
+                if pre_route == "guided_teach" or is_visual_teaching_request(text):
+                    self._last_turn_route = "guided_teach"
+                    self._turn_stt_ms = stt_ms
+                    self._start_universal_guided_teach_async(text, stt_ms=stt_ms)
+                    return
 
             if is_screen_request(text):
                 self._turn_stt_ms = stt_ms
@@ -4666,6 +5295,7 @@ class PerlaLivePTY:
                         low_token_ctx_text = _sanitize_tour_text(lt_ctx.text_context)[:600]
 
             if self.is_standalone:
+                self._last_turn_route = "standalone"
                 base_mode_prefix = self.modes.current.prompt_prefix
                 prefix_parts = [p for p in (tour_ctx, handoff_ctx, low_token_ctx_text, base_mode_prefix) if p]
                 effective_mode_prefix = " ".join(prefix_parts).strip()
@@ -4706,19 +5336,25 @@ class PerlaLivePTY:
                 )
                 if mem_ctx:
                     outgoing = f"{mem_ctx} {outgoing}"
-            self._pending_inject_intent = self._last_user_intent
-            try:
-                formatted_prompt = self.modes.format_prompt(
+            cur_voice_mode = str(getattr(self, "voice_mode", "normal") or "normal")
+            turn_route = classify_voice_turn_route(
+                text,
+                active_app=app_name,
+                voice_mode=cur_voice_mode,
+            )
+            self._last_turn_route = turn_route
+            if turn_route == "fast_voice" and self._should_use_fast_voice_brain():
+                if self._run_fast_voice_turn(
+                    text,
                     outgoing,
+                    turn_gen=turn_gen,
+                    stt_ms=stt_ms,
                     app_name=app_name,
-                    auto_persona=self.config.conversation.auto_persona,
-                )
-                persona_tag = self._format_persona_prompt_prefix()
-                if persona_tag:
-                    formatted_prompt = f"{persona_tag} {formatted_prompt}"
-                self._inject_prompt(formatted_prompt)
-            finally:
-                self._pending_inject_intent = None
+                    background=True,
+                ):
+                    return
+                self._last_turn_route = "deep_coding_fallback"
+            self._dispatch_to_pty(outgoing, app_name=app_name)
         finally:
             self.capture.drain_keep_tail(4)
 
@@ -5867,9 +6503,24 @@ class PerlaLivePTY:
                             turn_stream is not None
                             or bool(getattr(self.playback, "supports_lookahead", False))
                         )
+                        supports_concurrent = bool(
+                            getattr(tts_engine, "supports_concurrent_prefetch", True)
+                        )
+                        use_idle_window_prefetch = (
+                            len(chunks) > 1
+                            and (not supports_concurrent)
+                            and bool(getattr(tts_engine, "is_loaded", True))
+                        )
 
-                        if turn_stream is not None or use_lookahead:
-                            pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="perla-tts-pre")
+                        if turn_stream is not None or use_lookahead or use_idle_window_prefetch:
+                            pool = ThreadPoolExecutor(
+                                max_workers=3 if use_idle_window_prefetch else 2,
+                                thread_name_prefix="perla-tts-pre",
+                            )
+                            idle_synth_lock: Optional[threading.Lock] = (
+                                threading.Lock() if use_idle_window_prefetch else None
+                            )
+                            active_idle_futures: list[Any] = []
                             current_pre: Optional[_PrefetchedClauseStream] = None
                             prefetched: Optional[_PrefetchedClauseStream] = None
                             try:
@@ -5881,22 +6532,57 @@ class PerlaLivePTY:
                                     current_pre = prefetched
                                     prefetched = None
                                     if (
-                                        use_lookahead
-                                        and idx + 1 < len(chunks)
-                                        and getattr(tts_engine, "is_loaded", True)
-                                        and getattr(tts_engine, "supports_concurrent_prefetch", True)
+                                        use_idle_window_prefetch
+                                        and current_pre is None
                                         and not _turn_aborted()
                                     ):
-                                        n_rate, n_pitch = self._resolve_clause_prosody(chunks[idx + 1])
-                                        prefetched = _PrefetchedClauseStream(
+                                        current_pre = _PrefetchedClauseStream(
                                             pool,
                                             tts_engine,
-                                            chunks[idx + 1],
+                                            chunk,
                                             parent_cancel=self._barge_in_event,
                                             should_abort=_turn_aborted,
-                                            rate=n_rate,
-                                            pitch=n_pitch,
+                                            rate=c_rate,
+                                            pitch=c_pitch,
+                                            synth_lock=idle_synth_lock,
+                                            queue_maxsize=256,
                                         )
+                                        active_idle_futures.append(current_pre._future)
+                                    if (
+                                        idx + 1 < len(chunks)
+                                        and getattr(tts_engine, "is_loaded", True)
+                                        and not _turn_aborted()
+                                    ):
+                                        if use_idle_window_prefetch and current_pre is not None:
+                                            n_rate, n_pitch = self._resolve_clause_prosody(
+                                                chunks[idx + 1]
+                                            )
+                                            prefetched = _PrefetchedClauseStream(
+                                                pool,
+                                                tts_engine,
+                                                chunks[idx + 1],
+                                                parent_cancel=self._barge_in_event,
+                                                should_abort=_turn_aborted,
+                                                rate=n_rate,
+                                                pitch=n_pitch,
+                                                wait_for_gate=current_pre.synth_done,
+                                                synth_lock=idle_synth_lock,
+                                                queue_maxsize=256,
+                                            )
+                                            active_idle_futures.append(prefetched._future)
+                                        elif use_lookahead and supports_concurrent:
+                                            n_rate, n_pitch = self._resolve_clause_prosody(
+                                                chunks[idx + 1]
+                                            )
+                                            prefetched = _PrefetchedClauseStream(
+                                                pool,
+                                                tts_engine,
+                                                chunks[idx + 1],
+                                                parent_cancel=self._barge_in_event,
+                                                should_abort=_turn_aborted,
+                                                rate=n_rate,
+                                                pitch=n_pitch,
+                                            )
                                     if turn_stream is None:
                                         self._disarm_barge_in(fetching=True)
                                     self._hud("speaking", "Perla · Speaking", chunk)
@@ -5987,6 +6673,13 @@ class PerlaLivePTY:
                                     )
                                     if not finished_ok and self._barge_in_event.is_set():
                                         interrupted = True
+                                if use_idle_window_prefetch and active_idle_futures:
+                                    pending = [f for f in active_idle_futures if not f.done()]
+                                    if pending:
+                                        try:
+                                            wait_futures(pending, timeout=0.6)
+                                        except Exception:
+                                            pass
                                 pool.shutdown(
                                     wait=not (interrupted or _turn_aborted()),
                                     cancel_futures=True,
@@ -7702,6 +8395,8 @@ class PerlaLivePTY:
             ):
                 self._pending_voiceprint_sample = (res.embedding, res.speaker, time.monotonic())
             self._last_speaker = res.speaker
+            self._last_owner_verified_at = time.monotonic()
+            self._last_owner_verified_speaker = res.speaker
             logger.info(
                 "Voiceprint gate accepted %s (context=%s, score=%.3f, engine=%s)",
                 res.speaker or "owner",
@@ -7719,6 +8414,48 @@ class PerlaLivePTY:
             return True
         if res.reason in ("too_short", "not_enrolled", "disabled"):
             return True
+        now_mono = time.monotonic()
+        last_verified_at = float(getattr(self, "_last_owner_verified_at", 0.0) or 0.0)
+        relax_enabled = bool(getattr(self, "_voiceprint_relax_active_conversation", True))
+        grace_window = float(getattr(self, "_voiceprint_grace_seconds", 25.0))
+        grace_margin = float(getattr(self, "_voiceprint_grace_margin", 0.14))
+        if (
+            relax_enabled
+            and context in ("follow_up", "inflight_continuation")
+            and res.reason == "speaker_mismatch"
+            and last_verified_at > 0.0
+            and (now_mono - last_verified_at) <= grace_window
+        ):
+            base_threshold = float(
+                getattr(self.voiceprint, "threshold", self.config.wake.voiceprint_threshold)
+            )
+            relaxed_threshold = max(0.22, base_threshold - grace_margin)
+            if res.score >= relaxed_threshold:
+                speaker_name = (
+                    res.speaker
+                    or getattr(self, "_last_owner_verified_speaker", "")
+                    or self._last_speaker
+                )
+                self._last_speaker = speaker_name
+                self._last_owner_verified_at = now_mono
+                logger.info(
+                    "Voiceprint gate accepted %s via active-conversation grace (context=%s, score=%.3f >= %.3f, base=%.3f, engine=%s)",
+                    speaker_name or "owner",
+                    context,
+                    res.score,
+                    relaxed_threshold,
+                    base_threshold,
+                    res.engine,
+                )
+                log_event(
+                    "voiceprint_accepted",
+                    context=context,
+                    speaker=speaker_name,
+                    score=round(res.score, 3),
+                    engine=res.engine,
+                    grace=True,
+                )
+                return True
         logger.info(
             "Voiceprint gate ignored non-owner audio (context=%s, score=%.3f, closest=%s, reason=%s, engine=%s)",
             context,
@@ -9282,6 +10019,13 @@ class PerlaLivePTY:
         if self.brain is not None and hasattr(self.brain, "close"):
             try:
                 self.brain.close()
+            except Exception:
+                pass
+        fast_brain = getattr(self, "_fast_voice_brain", None)
+        self._fast_voice_brain = None
+        if fast_brain is not None and hasattr(fast_brain, "close"):
+            try:
+                fast_brain.close()
             except Exception:
                 pass
         self.notes_timers.shutdown()

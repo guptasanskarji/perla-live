@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import os
 import re
 import sys
 import threading
@@ -127,9 +128,30 @@ _SILENCE_PHANTOMS: set[str] = {
     "thank you for watching",
     "thank you for watching.",
     "thank you for watching!",
+    "thank you so much for watching",
+    "thank you so much for watching.",
+    "thank you so much for watching!",
     "please subscribe",
+    "please subscribe.",
+    "please subscribe!",
+    "like and subscribe",
+    "like and subscribe.",
+    "like and subscribe!",
     "subscribe",
     "subtitles by",
+    "subtitles by the amara.org community",
+    "amara.org",
+    "i'm going to be doing a little bit of a video",
+    "i'm going to be doing a little bit of a video.",
+    "i'm going to be back",
+    "i'm going to be back.",
+    "see you in the next video",
+    "see you in the next video.",
+    "music",
+    "[music]",
+    "(music)",
+    "applause",
+    "[applause]",
     "you",
     "bye",
     "bye.",
@@ -141,6 +163,39 @@ _SILENCE_PHANTOMS: set[str] = {
     "hmm",
     "...",
 }
+
+# Short low-energy / 30s zero-pad Whisper phantom phrases observed in real logs
+_HALLUCINATION_SUBSTRINGS: tuple[str, ...] = (
+    "i'm going to be doing a little bit of a video",
+    "thanks for watching",
+    "thank you for watching",
+    "please subscribe",
+    "like and subscribe",
+    "subtitles by",
+    "i'm going to be back",
+    "amara.org",
+)
+
+
+def _has_hallucination_substring(text: str, *, max_chars: int = 160) -> bool:
+    """Return True if a short utterance contains a known Whisper silence/YouTube phantom phrase."""
+    norm = re.sub(r"\s+", " ", (text or "").replace("\u2019", "'")).strip().lower()
+    if not norm or len(norm) > max_chars:
+        return False
+    return any(phrase in norm for phrase in _HALLUCINATION_SUBSTRINGS)
+
+
+def _resolve_language_override(configured: Optional[str]) -> Optional[str]:
+    """Apply optional `PERLA_STT_LANGUAGE` env override ('auto'/'null'/'none' -> None)."""
+    raw = os.environ.get("PERLA_STT_LANGUAGE")
+    if raw is None:
+        return configured
+    cleaned = raw.strip()
+    if not cleaned:
+        return configured
+    if cleaned.lower() in ("auto", "null", "none"):
+        return None
+    return cleaned
 
 
 def normalize_speech_audio(audio_f32: np.ndarray, sample_rate: int = 16000) -> np.ndarray:
@@ -311,6 +366,8 @@ def filter_segments(
                     drop = True
                 elif avg_logprob is not None and float(avg_logprob) < -1.5:
                     drop = True
+                elif _has_hallucination_substring(str(seg.get("text", ""))):
+                    drop = True
 
                 if not drop:
                     kept.append(seg)
@@ -330,7 +387,7 @@ def filter_segments(
     if not any(ch.isalnum() for ch in cleaned):
         return ""
 
-    if cleaned.lower().strip() in _SILENCE_PHANTOMS:
+    if cleaned.lower().strip() in _SILENCE_PHANTOMS or _has_hallucination_substring(cleaned):
         return ""
 
     if has_repetition_loop(cleaned):
@@ -350,7 +407,7 @@ def is_hallucination(
         return True
 
     lowered = cleaned.lower().strip()
-    if lowered in _SILENCE_PHANTOMS:
+    if lowered in _SILENCE_PHANTOMS or _has_hallucination_substring(cleaned):
         return True
 
     # Punctuation-only output ("!", "...", "?") is a silence/noise phantom, never real speech
@@ -530,7 +587,7 @@ class WhisperMLXEngine:
         self.model = model
         self.wake_model = wake_model
         self.batch_size = int(batch_size)
-        self.language = language
+        self.language = _resolve_language_override(language)
         self.task = task
         self.romanize_devanagari = bool(romanize_devanagari)
         self.initial_prompt = initial_prompt
@@ -610,8 +667,9 @@ class WhisperMLXEngine:
                         "temperature": 0.0,
                         "condition_on_previous_text": False,
                     }
-                    if self.task != "translate" and self.language:
-                        warm_kwargs["language"] = self.language
+                    effective_lang = _resolve_language_override(self.language)
+                    if self.task != "translate" and effective_lang:
+                        warm_kwargs["language"] = effective_lang
                     self._primary_loaded = True
                     try:
                         with suppress_library_stdio(logger=logger):
@@ -721,6 +779,11 @@ class WhisperMLXEngine:
         audio: np.ndarray,
         sample_rate: int = 16000,
         fast_wake: bool = False,
+        *,
+        temperature: Optional[float] = None,
+        condition_on_previous_text: Optional[bool] = None,
+        no_speech_threshold: Optional[float] = None,
+        compression_ratio_threshold: Optional[float] = None,
     ) -> str:
         """Transcribe int16 or float32 mono audio and apply hallucination + Hinglish filters."""
         with self._stt_lock:
@@ -762,32 +825,43 @@ class WhisperMLXEngine:
 
             audio_f32 = normalize_speech_audio(audio_f32, sample_rate=sample_rate)
 
+            eff_temperature = 0.0 if temperature is None else float(temperature)
+            eff_cond_prev = (
+                False if condition_on_previous_text is None else bool(condition_on_previous_text)
+            )
+            eff_compression_ratio = (
+                2.2 if compression_ratio_threshold is None else float(compression_ratio_threshold)
+            )
+
             if fast_wake:
+                eff_no_speech = 0.85 if no_speech_threshold is None else float(no_speech_threshold)
                 kwargs: dict[str, Any] = {
                     "path_or_hf_repo": self._wake_model_path or self._model_path or self.wake_model or self.model,
                     "language": "en",
                     "task": "transcribe",
-                    "temperature": 0.0,
-                    "condition_on_previous_text": False,
-                    "no_speech_threshold": 0.85,
-                    "compression_ratio_threshold": 2.4,
+                    "temperature": eff_temperature,
+                    "condition_on_previous_text": eff_cond_prev,
+                    "no_speech_threshold": eff_no_speech,
+                    "compression_ratio_threshold": eff_compression_ratio,
                     "logprob_threshold": -1.5,
                 }
                 # Use focused 2-word wake prompt ONLY so whisper-small never hallucinates unrelated words
                 if self.wake_prompt:
                     kwargs["initial_prompt"] = self.wake_prompt
             else:
+                eff_no_speech = 0.75 if no_speech_threshold is None else float(no_speech_threshold)
+                effective_lang = _resolve_language_override(self.language)
                 kwargs = {
                     "path_or_hf_repo": self._model_path or self.model,
                     "task": self.task,
-                    "temperature": 0.0,
-                    "condition_on_previous_text": False,
-                    "no_speech_threshold": 0.6,
-                    "compression_ratio_threshold": 2.4,
+                    "temperature": eff_temperature,
+                    "condition_on_previous_text": eff_cond_prev,
+                    "no_speech_threshold": eff_no_speech,
+                    "compression_ratio_threshold": eff_compression_ratio,
                     "logprob_threshold": -1.0,
                 }
-                if self.task != "translate" and self.language:
-                    kwargs["language"] = self.language
+                if self.task != "translate" and effective_lang:
+                    kwargs["language"] = effective_lang
                 if self.initial_prompt:
                     kwargs["initial_prompt"] = self.initial_prompt
 

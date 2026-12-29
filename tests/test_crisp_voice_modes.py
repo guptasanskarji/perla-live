@@ -251,8 +251,9 @@ class TestCondenseForSpeech:
         )
         normal_prose = condense_for_speech(prose, mode="normal")
         assert "Moving cleanup into the finally block" in normal_prose
-        assert "orphaned pipes" not in normal_prose
-        assert len(normal_prose) <= 260
+        assert "Benchmark variance" in normal_prose
+        assert "Optional follow-ups" not in normal_prose
+        assert len(normal_prose) <= 520
 
         brief_prose = condense_for_speech(prose, mode="brief")
         assert "queue listener stays open" in brief_prose
@@ -276,8 +277,8 @@ class TestVoiceModesStudyFocus:
 
         mgr = VoiceModeManager(initial_mode="normal")
         assert mgr.allows_detailed_speech is False
-        assert mgr.speech_max_sentences == 2
-        assert mgr.speech_max_chars == 260
+        assert mgr.speech_max_sentences == 4
+        assert mgr.speech_max_chars == 520
         assert mgr.format_prompt("Hi") == "Hi"
 
         mgr.set_mode("brief")

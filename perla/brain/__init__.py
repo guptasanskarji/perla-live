@@ -10,6 +10,11 @@ from perla.brain.apple_fm import (
 )
 from perla.brain.clause_splitter import ClauseSplitter
 from perla.brain.engine import BrainTurnResult, StandaloneBrain
+from perla.brain.fast_agy_voice import (
+    FastAgyVoiceBrain,
+    FastVoiceResult,
+    classify_voice_turn_route,
+)
 from perla.brain.providers import (
     DEFAULT_FALLBACK_ORDER,
     PROVIDERS,
@@ -47,6 +52,8 @@ __all__ = [
     "BrainTurnResult",
     "ClauseSplitter",
     "DEFAULT_FALLBACK_ORDER",
+    "FastAgyVoiceBrain",
+    "FastVoiceResult",
     "OpenAICompatStreamingClient",
     "PROVIDERS",
     "ProviderSpec",
@@ -57,6 +64,7 @@ __all__ = [
     "StandaloneBrain",
     "StreamResult",
     "build_system_prompt",
+    "classify_voice_turn_route",
     "compact_messages_to_summary",
     "detect_available_providers",
     "estimate_tokens",

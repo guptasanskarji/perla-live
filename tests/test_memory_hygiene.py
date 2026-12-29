@@ -473,7 +473,7 @@ class TestCrossModuleMemoryHygiene:
         assert dc_cfg.mlx_cache_limit_mb == 64
 
         yaml_cfg = load_config(REPO_ROOT / "config.yaml")
-        assert yaml_cfg.stt.idle_unload_seconds == 300.0
+        assert yaml_cfg.stt.idle_unload_seconds == 1800.0
         assert yaml_cfg.stt.mlx_cache_limit_mb == 64
 
 

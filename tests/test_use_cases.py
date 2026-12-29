@@ -197,7 +197,8 @@ class TestCoreVoicePipelineUseCases:
         assert captured["temperature"] == 0.0
         assert "language" not in captured
         assert captured["initial_prompt"] == "Hey Perla, Perla, agy, Antigravity, Hinglish, batao"
-        assert captured["no_speech_threshold"] == 0.6
+        assert captured["no_speech_threshold"] == 0.75
+        assert captured["compression_ratio_threshold"] == 2.2
 
     def test_hallucination_echo_pty_sanitizer_and_text_cleaner_contracts(self):
         # Hallucinations blocked; real Hinglish/English passes
