@@ -12,6 +12,7 @@ struct HUDUpdate: Decodable {
     let voice: String?          // active edge voice name for menu bar checkmark
     let dry_run: Bool?          // desktop safety dry-run state
     let mode: String?           // active voice mode: normal, brief, study, focus
+    let speaker_muted: Bool?    // independent Perla speaker output mute state
 }
 
 // MARK: - Theme Presets (Pearl / Midnight / Aurora)
@@ -643,12 +644,19 @@ private func hotKeyHandler(
         &hotKeyID
     )
     if status == noErr {
+        let eventKind = GetEventKind(event)
         DispatchQueue.main.async {
+            if eventKind == UInt32(kEventHotKeyReleased) {
+                if hotKeyID.id == 2 {
+                    gHotKeyDelegate?.handleOptionSpaceReleased()
+                }
+                return
+            }
             switch hotKeyID.id {
             case 1:
                 gHotKeyDelegate?.emitAction("toggle_mute")
             case 2:
-                gHotKeyDelegate?.emitAction("push_to_talk")
+                gHotKeyDelegate?.handleOptionSpacePressed()
             case 3:
                 gHotKeyDelegate?.emitAction("stop_now")
             case 4:
@@ -676,7 +684,8 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var emojiBadgeBg: NSView!
     private var emojiLabel: NSTextField!
     private var actionBar: NonDraggableActionBarView!
-    private var muteBtn: NSButton!
+    private var micBtn: NSButton!
+    private var speakerBtn: NSButton!
 
     // Pop-out AI Assistant speech bubble (auto-flips LEFT or RIGHT of the Circle Orb)
     private var bubbleView: InteractiveGlassView!
@@ -687,6 +696,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private var statusItem: NSStatusItem?
     private var muteMenuItem: NSMenuItem?
+    private var speakerMuteMenuItem: NSMenuItem?
     private var dryRunMenuItem: NSMenuItem?
     private var captionsMenuItem: NSMenuItem?
     private var latencyMenuItem: NSMenuItem?
@@ -703,8 +713,12 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var lastSubtitle: String = ""
     private var lastHeaderText: String = "Perla"
     private var isMuted: Bool = false
+    private var isSpeakerMuted: Bool = false
     private var isOrbHovered: Bool = false
     private var isBubbleHovered: Bool = false
+    private var optionSpaceIsHeld: Bool = false
+    private var optionSpacePressedAt: TimeInterval = 0.0
+    private let holdToTalkMinDuration: TimeInterval = 0.30
     private var isDryRun: Bool = false
     private var showBubbleEnabled: Bool = true
     private var bubbleActive: Bool = false
@@ -787,7 +801,8 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 latency: nil,
                 voice: activeVoice,
                 dry_run: false,
-                mode: activeMode
+                mode: activeMode,
+                speaker_muted: false
             )
         )
         startStdinReader()
@@ -1062,12 +1077,12 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         actionBar = NonDraggableActionBarView(frame: NSRect(x: 10, y: (orbDiameter - 30) / 2, width: 124, height: 30))
         actionBar.isHidden = true
-        let talkBtn = makeMiniButton(symbol: "mic.fill", tip: "Talk Now (⌥Space)", action: #selector(onMenuPushToTalk), x: 0)
-        muteBtn = makeMiniButton(symbol: "speaker.slash.fill", tip: "Mute / Unmute (⌥⇧M)", action: #selector(onMenuToggleMute), x: 32)
+        micBtn = makeMiniButton(symbol: "mic.fill", tip: "Mute / Unmute Mic (⌥⇧M)", action: #selector(onMenuToggleMute), x: 0)
+        speakerBtn = makeMiniButton(symbol: "speaker.wave.2.fill", tip: "Mute / Unmute Perla Speaker", action: #selector(onMenuToggleSpeakerMute), x: 32)
         let stopBtn = makeMiniButton(symbol: "stop.fill", tip: "Stop (⌥⇧S)", action: #selector(onMenuStopNow), x: 64)
         let screenBtn = makeMiniButton(symbol: "camera.viewfinder", tip: "Look at Screen", action: #selector(onMenuCaptureScreen), x: 96)
-        actionBar.addSubview(talkBtn)
-        actionBar.addSubview(muteBtn)
+        actionBar.addSubview(micBtn)
+        actionBar.addSubview(speakerBtn)
         actionBar.addSubview(stopBtn)
         actionBar.addSubview(screenBtn)
         glassView.addSubview(actionBar)
@@ -1138,12 +1153,25 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func updateMuteButtonIcon() {
-        let sym = isMuted ? "speaker.wave.2.fill" : "speaker.slash.fill"
-        if let img = NSImage(systemSymbolName: sym, accessibilityDescription: "Mute") {
+        let sym = isMuted ? "mic.slash.fill" : "mic.fill"
+        if let img = NSImage(systemSymbolName: sym, accessibilityDescription: "Mute / Unmute Mic") {
             img.isTemplate = true
-            muteBtn.image = img
-            muteBtn.contentTintColor = isMuted ? .systemOrange : .white
+            micBtn.image = img
+            micBtn.contentTintColor = isMuted
+                ? NSColor(calibratedRed: 1.0, green: 0.36, blue: 0.32, alpha: 1.0)
+                : .white
         }
+    }
+
+    private func updateSpeakerButtonIcon() {
+        let sym = isSpeakerMuted ? "speaker.slash.fill" : "speaker.wave.2.fill"
+        if let img = NSImage(systemSymbolName: sym, accessibilityDescription: "Mute / Unmute Perla Speaker") {
+            img.isTemplate = true
+            speakerBtn.image = img
+            speakerBtn.contentTintColor = isSpeakerMuted ? .systemOrange : .white
+        }
+        speakerMuteMenuItem?.title = isSpeakerMuted ? "Unmute Perla Speaker" : "Mute Perla Speaker"
+        speakerMuteMenuItem?.state = isSpeakerMuted ? .on : .off
     }
 
     private func isCursorInsideGlassView(tolerance: CGFloat = 6.0) -> Bool {
@@ -1529,10 +1557,15 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         dictateItem.target = self
         menu.addItem(dictateItem)
 
-        let muteItem = NSMenuItem(title: "Mute Perla (⌥⇧M)", action: #selector(onMenuToggleMute), keyEquivalent: "")
+        let muteItem = NSMenuItem(title: "Mute Mic (⌥⇧M)", action: #selector(onMenuToggleMute), keyEquivalent: "")
         muteItem.target = self
         self.muteMenuItem = muteItem
         menu.addItem(muteItem)
+
+        let speakerMuteItem = NSMenuItem(title: "Mute Perla Speaker", action: #selector(onMenuToggleSpeakerMute), keyEquivalent: "")
+        speakerMuteItem.target = self
+        self.speakerMuteMenuItem = speakerMuteItem
+        menu.addItem(speakerMuteItem)
 
         let stopItem = NSMenuItem(title: "Stop Speaking (⌥⇧S)", action: #selector(onMenuStopNow), keyEquivalent: "")
         stopItem.target = self
@@ -1621,20 +1654,26 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             button.title = isMuted ? "P✕" : "P"
         }
         button.toolTip = isMuted ? "Perla (Muted — ⌥⇧M)" : "Perla Living Orb (⌥Space talk, ⌥⇧M mute)"
-        muteMenuItem?.title = isMuted ? "Unmute Perla (⌥⇧M)" : "Mute Perla (⌥⇧M)"
+        muteMenuItem?.title = isMuted ? "Unmute Mic (⌥⇧M)" : "Mute Mic (⌥⇧M)"
     }
 
     private func registerGlobalHotKeys() {
         gHotKeyDelegate = self
-        var eventSpec = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
+        var eventSpecs = [
+            EventTypeSpec(
+                eventClass: OSType(kEventClassKeyboard),
+                eventKind: UInt32(kEventHotKeyPressed)
+            ),
+            EventTypeSpec(
+                eventClass: OSType(kEventClassKeyboard),
+                eventKind: UInt32(kEventHotKeyReleased)
+            ),
+        ]
         InstallEventHandler(
             GetApplicationEventTarget(),
             hotKeyHandler,
-            1,
-            &eventSpec,
+            eventSpecs.count,
+            &eventSpecs,
             nil,
             nil
         )
@@ -1642,7 +1681,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let signature = OSType(0x50524C41) // 'PRLA'
         let bindings: [(UInt32, UInt32, UInt32)] = [
             (1, UInt32(kVK_ANSI_M), UInt32(optionKey | shiftKey)), // ⌥⇧M -> toggle_mute
-            (2, UInt32(kVK_Space), UInt32(optionKey)),             // ⌥Space -> push_to_talk
+            (2, UInt32(kVK_Space), UInt32(optionKey)),             // ⌥Space -> tap (auto-VAD) / hold (Hold-to-Talk)
             (3, UInt32(kVK_ANSI_S), UInt32(optionKey | shiftKey)), // ⌥⇧S -> stop_now
             (4, UInt32(kVK_ANSI_D), UInt32(optionKey)),            // ⌥D -> dictate_toggle
         ]
@@ -1663,9 +1702,39 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    func handleOptionSpacePressed() {
+        // Ignore macOS key-repeat while ⌥Space is already held, with stale-hold lockout recovery (>95s)
+        let now = CACurrentMediaTime()
+        if optionSpaceIsHeld {
+            if (now - optionSpacePressedAt) <= 95.0 {
+                return
+            }
+            optionSpaceIsHeld = false
+        }
+        optionSpaceIsHeld = true
+        optionSpacePressedAt = now
+        emitAction("ptt_hold_start")
+    }
+
+    func handleOptionSpaceReleased() {
+        guard optionSpaceIsHeld else { return }
+        optionSpaceIsHeld = false
+        let heldDuration = CACurrentMediaTime() - optionSpacePressedAt
+        if heldDuration >= holdToTalkMinDuration {
+            emitAction("ptt_hold_end")
+        } else {
+            emitAction("ptt_hold_release_to_auto")
+        }
+    }
+
     @objc private func onMenuToggleMute() {
         collapseOrbHoverImmediately()
         emitAction("toggle_mute")
+    }
+
+    @objc private func onMenuToggleSpeakerMute() {
+        collapseOrbHoverImmediately()
+        emitAction("toggle_speaker_mute")
     }
 
     @objc private func onMenuPushToTalk() {
@@ -1793,7 +1862,8 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 latency: nil,
                 voice: nil,
                 dry_run: nil,
-                mode: nil
+                mode: nil,
+                speaker_muted: nil
             )
         )
     }
@@ -1826,6 +1896,10 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             for (mid, item) in modeMenuItems {
                 item.state = (mid == activeMode) ? .on : .off
             }
+        }
+        if let sm = u.speaker_muted {
+            isSpeakerMuted = sm
+            updateSpeakerButtonIcon()
         }
 
         guard let rawState = u.state else { return }

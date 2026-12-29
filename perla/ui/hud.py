@@ -36,8 +36,10 @@ class PerlaHUD:
     Supports two-way JSON IPC:
     - stdin:  Python -> HUD state updates, live captions, real-time mic waveform level,
               latency summary, active voice, and dry-run status.
-    - stdout: HUD -> Python actions (`toggle_mute`, `push_to_talk`, `dictate_toggle`,
-              `stop_now`, `capture_screen`, `set_voice`, `toggle_dry_run`).
+    - stdout: HUD -> Python actions (`toggle_mute`, `toggle_speaker_mute`, `push_to_talk`,
+              `ptt_hold_start`, `ptt_hold_end`, `ptt_hold_release_to_auto`, `dictate_toggle`,
+              `stop_now`, `capture_screen`, `set_voice`, `set_mode`, `toggle_dry_run`,
+              `run_diagnostics`, `quit`).
     """
 
     def __init__(
@@ -198,6 +200,7 @@ class PerlaHUD:
         voice: Optional[str] = None,
         dry_run: Optional[bool] = None,
         mode: Optional[str] = None,
+        speaker_muted: Optional[bool] = None,
     ) -> None:
         """Send a live state / caption / menu-bar metadata update to the floating HUD."""
         payload: dict[str, Any] = {}
@@ -217,6 +220,8 @@ class PerlaHUD:
             payload["dry_run"] = dry_run
         if mode is not None:
             payload["mode"] = mode
+        if speaker_muted is not None:
+            payload["speaker_muted"] = speaker_muted
         if payload:
             self._send(payload)
 

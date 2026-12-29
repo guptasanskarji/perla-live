@@ -1,4 +1,4 @@
-"""Native macOS click-through Visual Teaching Spotlight & Pilot Pointer overlay bridge."""
+"""Native macOS click-through Visual Teaching Spotlight, Interactive Tutor Pill & Pilot Pointer overlay bridge."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import threading
 import time
 import weakref
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from perla.ui.hud import resolve_ui_asset
 from perla.utils.subprocess_utils import close_proc_pipes, win_no_window_kwargs
@@ -33,8 +33,17 @@ MIN_GLIDE_S = 0.05
 MAX_GLIDE_S = 3.0
 DEFAULT_GLIDE_S = 0.65
 
+MAX_DIM_BACKDROP = 0.55
+MAX_AUTO_ADVANCE_S = 60.0
+
 MAX_BADGE_CHARS = 64
 MAX_LABEL_CHARS = 180
+MAX_INTERACTIVE_LABEL_CHARS = 420
+MAX_STEP_ID_CHARS = 64
+MAX_EXPLAIN_BTN_CHARS = 32
+MAX_QUIZ_TEXT_CHARS = 180
+MAX_QUIZ_OPTION_CHARS = 64
+MAX_QUIZ_OPTIONS = 4
 MAX_TOUR_STEPS = 12
 
 COORD_MIN = -32768.0
@@ -42,6 +51,7 @@ COORD_MAX = 32768.0
 
 _CTRL_NEWLINE_RE = re.compile(r"[\r\n\t]+")
 _CTRL_STRIP_RE = re.compile(r"[\x00-\x1f\x7f]")
+_UNSET: Any = object()
 
 
 def _sanitize_text(value: Any, max_len: int) -> str:
@@ -79,6 +89,74 @@ def _clamp_float(value: Any, *, default: float, low: float, high: float) -> floa
     if not math.isfinite(num):
         return default
     return max(low, min(high, num))
+
+
+def _validate_nonneg_int(value: Any, *, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(0, num)
+
+
+def _validate_optional_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_box(box: Any) -> Optional[list[float]]:
+    """Validate and sanitize a `(width, height)` bounding highlight box."""
+    if not isinstance(box, (tuple, list)) or len(box) < 2:
+        return None
+    raw_w, raw_h = box[0], box[1]
+    if isinstance(raw_w, bool) or isinstance(raw_h, bool):
+        return None
+    try:
+        bw = float(raw_w)
+        bh = float(raw_h)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(bw) and math.isfinite(bh)):
+        return None
+    if bw <= 2.0 or bh <= 2.0:
+        return None
+    return [round(min(bw, 4096.0), 2), round(min(bh, 4096.0), 2)]
+
+
+def _sanitize_quiz(quiz: Any) -> Optional[dict[str, Any]]:
+    """Validate and sanitize a Tier 2 micro-quiz payload for the interactive tutor card."""
+    if not isinstance(quiz, dict):
+        return None
+    clean: dict[str, Any] = {}
+    if quiz.get("question") is not None:
+        clean["question"] = _sanitize_text(quiz.get("question"), MAX_QUIZ_TEXT_CHARS)
+    raw_opts = quiz.get("options")
+    if isinstance(raw_opts, list):
+        opts = [
+            _sanitize_text(opt, MAX_QUIZ_OPTION_CHARS)
+            for opt in raw_opts[:MAX_QUIZ_OPTIONS]
+            if _sanitize_text(opt, MAX_QUIZ_OPTION_CHARS)
+        ]
+        clean["options"] = opts
+    raw_fb = quiz.get("feedback")
+    if isinstance(raw_fb, dict):
+        fb: dict[str, Any] = {}
+        sel = _validate_optional_int(raw_fb.get("selected"))
+        if sel is not None and sel >= 0:
+            fb["selected"] = sel
+        if "correct" in raw_fb and isinstance(raw_fb.get("correct"), bool):
+            fb["correct"] = raw_fb["correct"]
+        if raw_fb.get("text") is not None:
+            fb["text"] = _sanitize_text(raw_fb.get("text"), MAX_QUIZ_TEXT_CHARS)
+        if fb:
+            clean["feedback"] = fb
+    return clean if clean else None
 
 
 def normalize_pointer_style(value: Any, *, default: str = DEFAULT_POINTER_STYLE) -> str:
@@ -181,10 +259,11 @@ _normalize_style = normalize_pointer_style
 
 class PerlaPointerOverlay:
     """
-    Lazy-started controller for the native macOS click-through pointer overlay (`ui/perla-pointer`).
+    Lazy-started bidirectional controller for the native macOS pointer & interactive tutor overlay (`ui/perla-pointer`).
 
     - Zero RAM / zero subprocesses until the first `point()` or `tour()` call.
-    - Thread-safe subprocess lifecycle and newline-delimited JSON IPC on stdin.
+    - Thread-safe subprocess lifecycle and bidirectional newline-delimited JSON IPC (stdin commands + stdout events).
+    - Tracks live interactive pill bounds (`get_pill_bounds()`) and hover state (`is_pill_hovered()`).
     - Automatically recovers from a broken pipe by restarting the overlay once.
     - Cross-platform safe: returns `False` cleanly on non-macOS or when the binary is unavailable.
     """
@@ -194,6 +273,7 @@ class PerlaPointerOverlay:
         base_dir: Optional[Path] = None,
         auto_compile: bool = False,
         oneshot: bool = False,
+        on_event: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> None:
         self.base_dir = (
             Path(base_dir)
@@ -204,11 +284,82 @@ class PerlaPointerOverlay:
         self.oneshot = bool(oneshot)
         self.binary_path = self.base_dir / "ui" / "perla-pointer"
         self._proc: Optional[subprocess.Popen[str]] = None
+        self._reader_thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._on_event: Optional[Callable[[dict[str, Any]], None]] = on_event
+        self._pill_bounds: Optional[dict[str, float]] = None
+        self._pill_hovered: bool = False
         self._detached: bool = False
         self._atexit_registered: bool = False
         self._proc_box: dict[str, Any] = {"proc": None, "detached": False}
         self._finalizer: Optional[weakref.finalize] = None
+
+    def set_event_callback(self, cb: Optional[Callable[[dict[str, Any]], None]]) -> None:
+        """Register or replace the callback invoked for every NDJSON event emitted by `ui/perla-pointer`."""
+        with self._state_lock:
+            self._on_event = cb
+
+    def get_pill_bounds(self) -> Optional[dict[str, float]]:
+        """Return the latest floating interactive pill screen bounds `{x, y, w, h}` in top-left CG coords, or `None`."""
+        with self._state_lock:
+            return dict(self._pill_bounds) if self._pill_bounds is not None else None
+
+    def is_pill_hovered(self) -> bool:
+        """Return True while the mouse cursor is hovering over the interactive tutor pill."""
+        with self._state_lock:
+            return self._pill_hovered
+
+    def _clear_pill_state(self) -> None:
+        with self._state_lock:
+            self._pill_hovered = False
+            self._pill_bounds = None
+
+    def _handle_stdout_payload(self, payload: dict[str, Any]) -> None:
+        event_name = payload.get("event")
+        with self._state_lock:
+            if event_name == "pill_bounds":
+                bx = _validate_coord(payload.get("x"))
+                by = _validate_coord(payload.get("y"))
+                bw = _validate_coord(payload.get("w"))
+                bh = _validate_coord(payload.get("h"))
+                if bx is not None and by is not None and bw is not None and bh is not None and bw > 0 and bh > 0:
+                    self._pill_bounds = {"x": bx, "y": by, "w": bw, "h": bh}
+            elif event_name == "pill_hover":
+                self._pill_hovered = bool(payload.get("hovered", False))
+            cb = self._on_event
+
+        if cb is not None:
+            try:
+                cb(payload)
+            except Exception as exc:
+                logger.warning("Pointer overlay event callback error: %s", exc, exc_info=True)
+
+    def _read_events(self, proc: Any) -> None:
+        """Daemon reader thread parsing NDJSON action/event lines from `ui/perla-pointer` stdout."""
+        stdout = getattr(proc, "stdout", None)
+        if stdout is None:
+            return
+        try:
+            for raw_line in stdout:
+                if isinstance(raw_line, bytes):
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                else:
+                    line = str(raw_line).strip()
+                if not line:
+                    continue
+                try:
+                    payload = json.loads(line)
+                except json.JSONDecodeError:
+                    logger.debug("Ignoring malformed pointer overlay stdout line: %r", line[:120])
+                    continue
+                if isinstance(payload, dict):
+                    self._handle_stdout_payload(payload)
+        except (ValueError, OSError):
+            # Pipe closed during shutdown
+            pass
+        except Exception as exc:
+            logger.debug("Pointer overlay event reader stopped: %s", exc)
 
     def _register_cleanup_once(self) -> None:
         if self._atexit_registered:
@@ -275,13 +426,16 @@ class PerlaPointerOverlay:
         """Return True if the native pointer overlay binary can be launched on this host."""
         return self._resolve_existing_binary() is not None
 
-    def _cleanup_proc_locked(self, *, send_quit: bool = False) -> None:
+    def _cleanup_proc_locked(self, *, send_quit: bool = False) -> Optional[threading.Thread]:
         proc = self._proc
+        reader = self._reader_thread
         self._proc = None
+        self._reader_thread = None
         self._proc_box["proc"] = None
-        if proc is None:
-            return
-        _terminate_proc(proc, send_quit=send_quit)
+        self._clear_pill_state()
+        if proc is not None:
+            _terminate_proc(proc, send_quit=send_quit)
+        return reader
 
     def _ensure_started_locked(self) -> bool:
         proc = self._proc
@@ -296,24 +450,37 @@ class PerlaPointerOverlay:
 
         cmd = [str(binary), "--oneshot"] if self.oneshot else [str(binary)]
         try:
-            self._proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,
                 bufsize=1,
                 **win_no_window_kwargs(),
             )
+            self._proc = proc
             self._detached = False
-            self._proc_box["proc"] = self._proc
+            self._proc_box["proc"] = proc
             self._proc_box["detached"] = False
+            if getattr(proc, "stdout", None) is not None:
+                reader = threading.Thread(
+                    target=self._read_events,
+                    args=(proc,),
+                    name="perla-pointer-ipc",
+                    daemon=True,
+                )
+                reader.start()
+                self._reader_thread = reader
+            else:
+                self._reader_thread = None
             self._register_cleanup_once()
-            logger.info("Perla pointer overlay started (pid=%s, oneshot=%s)", self._proc.pid, self.oneshot)
+            logger.info("Perla pointer overlay started (pid=%s, oneshot=%s)", proc.pid, self.oneshot)
             return True
         except Exception as exc:
             logger.warning("Failed to start Perla pointer overlay: %s", exc)
             self._proc = None
+            self._reader_thread = None
             self._proc_box["proc"] = None
             return False
 
@@ -354,21 +521,57 @@ class PerlaPointerOverlay:
         duration: float = DEFAULT_DURATION_S,
         style: str = DEFAULT_POINTER_STYLE,
         glide: float = DEFAULT_GLIDE_S,
+        interactive: bool = False,
+        step_id: str = "",
+        step_index: Optional[int] = None,
+        total_steps: Optional[int] = None,
+        box: Optional[tuple[float, float]] = None,
+        dim_backdrop: float = 0.0,
+        speaking: bool = False,
+        paused: bool = False,
+        explain_depth: int = 0,
+        max_explain_depth: int = 0,
+        explain_btn_title: str = "Explain",
+        allow_dynamic_explain: bool = False,
+        has_prev: bool = False,
+        has_next: bool = True,
+        auto_advance_s: float = 0.0,
+        show_ask: bool = False,
+        quiz: Optional[dict[str, Any]] = None,
     ) -> bool:
-        """Show the glowing pointer & sonar spotlight at top-left screen coordinates `(x, y)`."""
+        """Show the glowing pointer, optional bounding highlight box, and optional interactive tutor pill at `(x, y)`."""
         cx = _validate_coord(x)
         cy = _validate_coord(y)
         if cx is None or cy is None:
             logger.warning("Rejected invalid pointer coordinates: x=%r, y=%r", x, y)
             return False
 
+        is_interactive = bool(interactive)
         clean_style = _normalize_style(style)
-        clean_duration = _clamp_float(
-            duration,
-            default=DEFAULT_DURATION_S,
-            low=MIN_DURATION_S,
-            high=MAX_DURATION_S,
-        )
+
+        # In interactive mode, duration <= 0 means stay visible until next command or `hide`
+        if is_interactive and not isinstance(duration, bool) and duration is not None:
+            try:
+                raw_dur = float(duration)
+            except (TypeError, ValueError):
+                raw_dur = DEFAULT_DURATION_S
+            if math.isfinite(raw_dur) and raw_dur <= 0.0:
+                clean_duration = 0.0
+            else:
+                clean_duration = _clamp_float(
+                    raw_dur,
+                    default=DEFAULT_DURATION_S,
+                    low=MIN_DURATION_S,
+                    high=MAX_DURATION_S,
+                )
+        else:
+            clean_duration = _clamp_float(
+                duration,
+                default=DEFAULT_DURATION_S,
+                low=MIN_DURATION_S,
+                high=MAX_DURATION_S,
+            )
+
         clean_glide = _clamp_float(
             glide,
             default=DEFAULT_GLIDE_S,
@@ -376,7 +579,8 @@ class PerlaPointerOverlay:
             high=MAX_GLIDE_S,
         )
         clean_badge = _sanitize_text(badge, MAX_BADGE_CHARS)
-        clean_label = _sanitize_text(label, MAX_LABEL_CHARS)
+        max_lbl = MAX_INTERACTIVE_LABEL_CHARS if is_interactive else MAX_LABEL_CHARS
+        clean_label = _sanitize_text(label, max_lbl)
 
         payload: dict[str, Any] = {
             "cmd": "point",
@@ -388,7 +592,118 @@ class PerlaPointerOverlay:
             "style": clean_style,
             "glide": round(clean_glide, 3),
         }
+
+        clean_box = _normalize_box(box)
+        if clean_box is not None:
+            payload["box"] = clean_box
+
+        clean_dim = _clamp_float(dim_backdrop, default=0.0, low=0.0, high=MAX_DIM_BACKDROP)
+        if clean_dim > 0.0:
+            payload["dim_backdrop"] = round(clean_dim, 3)
+
+        if is_interactive:
+            payload["interactive"] = True
+            payload["step_id"] = _sanitize_text(step_id, MAX_STEP_ID_CHARS)
+            idx = _validate_optional_int(step_index)
+            if idx is not None and idx >= 0:
+                payload["step_index"] = idx
+            tot = _validate_optional_int(total_steps)
+            if tot is not None and tot > 0:
+                payload["total_steps"] = tot
+            payload["dim_backdrop"] = round(clean_dim, 3)
+            payload["speaking"] = bool(speaking)
+            payload["paused"] = bool(paused)
+            payload["explain_depth"] = _validate_nonneg_int(explain_depth, default=0)
+            payload["max_explain_depth"] = _validate_nonneg_int(max_explain_depth, default=0)
+            btn_title = _sanitize_text(explain_btn_title, MAX_EXPLAIN_BTN_CHARS)
+            payload["explain_btn_title"] = btn_title or "Explain"
+            payload["allow_dynamic_explain"] = bool(allow_dynamic_explain)
+            payload["has_prev"] = bool(has_prev)
+            payload["has_next"] = bool(has_next)
+            payload["auto_advance_s"] = round(
+                _clamp_float(auto_advance_s, default=0.0, low=0.0, high=MAX_AUTO_ADVANCE_S),
+                3,
+            )
+            payload["show_ask"] = bool(show_ask)
+            clean_quiz = _sanitize_quiz(quiz)
+            if clean_quiz is not None:
+                payload["quiz"] = clean_quiz
+        else:
+            # Clear stale interactive pill state when switching back to non-interactive pointer
+            self._clear_pill_state()
+
         return self._send_command(payload, auto_start=True)
+
+    def update_pill(
+        self,
+        *,
+        label: Optional[str] = None,
+        badge: Optional[str] = None,
+        step_id: Optional[str] = None,
+        step_index: Optional[int] = None,
+        total_steps: Optional[int] = None,
+        style: Optional[str] = None,
+        speaking: Optional[bool] = None,
+        paused: Optional[bool] = None,
+        explain_depth: Optional[int] = None,
+        max_explain_depth: Optional[int] = None,
+        explain_btn_title: Optional[str] = None,
+        allow_dynamic_explain: Optional[bool] = None,
+        has_prev: Optional[bool] = None,
+        has_next: Optional[bool] = None,
+        auto_advance_s: Optional[float] = None,
+        show_ask: Optional[bool] = None,
+        quiz: Any = _UNSET,
+    ) -> bool:
+        """Update the interactive tutor pill in-place without restarting the pointer glide animation."""
+        payload: dict[str, Any] = {"cmd": "update_pill"}
+
+        if label is not None:
+            payload["label"] = _sanitize_text(label, MAX_INTERACTIVE_LABEL_CHARS)
+        if badge is not None:
+            payload["badge"] = _sanitize_text(badge, MAX_BADGE_CHARS)
+        if step_id is not None:
+            payload["step_id"] = _sanitize_text(step_id, MAX_STEP_ID_CHARS)
+        if step_index is not None:
+            idx = _validate_optional_int(step_index)
+            if idx is not None and idx >= 0:
+                payload["step_index"] = idx
+        if total_steps is not None:
+            tot = _validate_optional_int(total_steps)
+            if tot is not None and tot > 0:
+                payload["total_steps"] = tot
+        if style is not None:
+            payload["style"] = _normalize_style(style)
+        if speaking is not None:
+            payload["speaking"] = bool(speaking)
+        if paused is not None:
+            payload["paused"] = bool(paused)
+        if explain_depth is not None:
+            payload["explain_depth"] = _validate_nonneg_int(explain_depth, default=0)
+        if max_explain_depth is not None:
+            payload["max_explain_depth"] = _validate_nonneg_int(max_explain_depth, default=0)
+        if explain_btn_title is not None:
+            btn_title = _sanitize_text(explain_btn_title, MAX_EXPLAIN_BTN_CHARS)
+            payload["explain_btn_title"] = btn_title or "Explain"
+        if allow_dynamic_explain is not None:
+            payload["allow_dynamic_explain"] = bool(allow_dynamic_explain)
+        if has_prev is not None:
+            payload["has_prev"] = bool(has_prev)
+        if has_next is not None:
+            payload["has_next"] = bool(has_next)
+        if auto_advance_s is not None:
+            payload["auto_advance_s"] = round(
+                _clamp_float(auto_advance_s, default=0.0, low=0.0, high=MAX_AUTO_ADVANCE_S),
+                3,
+            )
+        if show_ask is not None:
+            payload["show_ask"] = bool(show_ask)
+        if quiz is not _UNSET:
+            payload["quiz"] = None if quiz is None else _sanitize_quiz(quiz)
+
+        if len(payload) <= 1:
+            return False
+        return self._send_command(payload, auto_start=False)
 
     def tour(
         self,
@@ -402,6 +717,7 @@ class PerlaPointerOverlay:
         if not normalized_steps:
             return False
 
+        self._clear_pill_state()
         payload: dict[str, Any] = {
             "cmd": "tour",
             "style": default_style,
@@ -410,7 +726,8 @@ class PerlaPointerOverlay:
         return self._send_command(payload, auto_start=True)
 
     def hide(self) -> bool:
-        """Smoothly hide the active pointer overlay without terminating the helper process."""
+        """Smoothly hide the active pointer overlay and clear interactive pill state."""
+        self._clear_pill_state()
         return self._send_command({"cmd": "hide"}, auto_start=False)
 
     def detach(self) -> None:
@@ -418,9 +735,11 @@ class PerlaPointerOverlay:
         with self._lock:
             proc = self._proc
             self._proc = None
+            self._reader_thread = None
             self._detached = True
             self._proc_box["proc"] = None
             self._proc_box["detached"] = True
+            self._clear_pill_state()
             if proc is not None and proc.stdin is not None:
                 try:
                     proc.stdin.close()
@@ -430,7 +749,9 @@ class PerlaPointerOverlay:
     def stop(self) -> None:
         """Cleanly terminate the native pointer overlay helper and close IPC pipes."""
         with self._lock:
-            self._cleanup_proc_locked(send_quit=True)
+            reader = self._cleanup_proc_locked(send_quit=True)
+        if reader is not None and reader.is_alive() and reader is not threading.current_thread():
+            reader.join(timeout=0.5)
 
     close = stop
 
